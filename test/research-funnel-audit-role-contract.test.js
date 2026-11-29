@@ -42,6 +42,7 @@ function identityRow(overrides = {}) {
     rolcreatedb: false,
     rolreplication: false,
     rolbypassrls: false,
+    rolinherit: false,
     schema_create: false,
     database_create: false,
     ...overrides,
@@ -68,11 +69,30 @@ function db({
   member = true,
   campaign = true,
   environment = "local-read-only",
+  roleMembership = false,
+  columnWrite = false,
+  outsideWrite = false,
+  ownedTables = 0,
 } = {}) {
   const tx = {
     $executeRaw: async () => 0,
+    $queryRawUnsafe: async (sql, params) => tx.$queryRaw(sql),
     $queryRaw: async (query) => {
       const q = String(query);
+      if (q.includes("pg_auth_members")) return [{ no_role_membership: !roleMembership }];
+      if (q.includes("information_schema.columns") && q.includes("has_column_privilege")) {
+        return AUDIT_TABLES.flatMap((table) =>
+          ["id"].map((column_name) => ({
+            table_name: table,
+            column_name,
+            can_write: columnWrite,
+          })),
+        );
+      }
+      if (q.includes("information_schema.tables") && q.includes("has_table_privilege")) {
+        return [...writeRows(outsideWrite ? true : false)];
+      }
+      if (q.includes("pg_tables")) return [{ owned_tables: String(ownedTables) }];
       if (q.includes("information_schema.columns")) return columns;
       if (q.includes("quote_ident")) return wr;
       return [identity];
@@ -124,6 +144,7 @@ test("preflight rejects every elevated role attribute in isolation", async () =>
     { label: "createdb", overrides: { rolcreatedb: true } },
     { label: "replication", overrides: { rolreplication: true } },
     { label: "bypassrls", overrides: { rolbypassrls: true } },
+    { label: "inherit", overrides: { rolinherit: true } },
     { label: "schema create", overrides: { schema_create: true } },
     { label: "database create", overrides: { database_create: true } },
   ];
@@ -138,6 +159,38 @@ test("preflight rejects every elevated role attribute in isolation", async () =>
       `expected ${label} to be rejected`,
     );
   }
+});
+
+test("preflight rejects role membership (SET ROLE escalation path)", async () => {
+  const result = await preflightHistoricalFunnelAudit(
+    db({ roleMembership: true }),
+    SCOPE,
+  );
+  assert.equal(result.code, "AUDIT_ROLE_NOT_RESTRICTED");
+});
+
+test("preflight rejects column-level write privilege on any audit table", async () => {
+  const result = await preflightHistoricalFunnelAudit(
+    db({ columnWrite: true }),
+    SCOPE,
+  );
+  assert.equal(result.code, "AUDIT_ROLE_NOT_RESTRICTED");
+});
+
+test("preflight rejects write privilege outside the audit table set", async () => {
+  const result = await preflightHistoricalFunnelAudit(
+    db({ outsideWrite: true }),
+    SCOPE,
+  );
+  assert.equal(result.code, "AUDIT_ROLE_NOT_RESTRICTED");
+});
+
+test("preflight rejects table ownership", async () => {
+  const result = await preflightHistoricalFunnelAudit(
+    db({ ownedTables: 1 }),
+    SCOPE,
+  );
+  assert.equal(result.code, "AUDIT_ROLE_NOT_RESTRICTED");
 });
 
 test("preflight rejects write-capable audit role on any audit table", async () => {
@@ -193,8 +246,13 @@ test("checkAuditDatabase rejects schema missing a required column", async () => 
   allColumns.splice(idIndex, 1);
   const tx = {
     $executeRaw: async () => 0,
+    $queryRawUnsafe: async (sql, params) => tx.$queryRaw(sql),
     $queryRaw: async (query) => {
       const q = String(query);
+      if (q.includes("pg_auth_members")) return [{ no_role_membership: true }];
+      if (q.includes("information_schema.columns") && q.includes("has_column_privilege")) return [];
+      if (q.includes("information_schema.tables") && q.includes("has_table_privilege")) return writeRows(false);
+      if (q.includes("pg_tables")) return [{ owned_tables: "0" }];
       if (q.includes("information_schema.columns")) return allColumns;
       if (q.includes("quote_ident")) return writeRows(false);
       return [identityRow()];

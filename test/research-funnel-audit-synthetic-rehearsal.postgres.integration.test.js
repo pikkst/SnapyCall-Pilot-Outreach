@@ -19,6 +19,204 @@ const SCOPE = {
   expectedRole: "audit_reader",
 };
 
+async function verifyConnectionTarget(client, expectedDatabase, expectedRole, label) {
+  const [row] = await client.$queryRaw`SELECT current_database() AS database, current_user AS role`;
+  assert.equal(row.database, expectedDatabase, `${label}: unexpected database`);
+  assert.equal(row.role, expectedRole, `${label}: unexpected role`);
+  return row;
+}
+
+async function createSyntheticCampaign(writer, nonce, observationCount = 17) {
+  const user = await writer.partnerUser.create({
+    data: {
+      emailNormalized: `rd02c-${nonce}@example.org`,
+      googleSub: `rd02c-${nonce}`,
+    },
+  });
+  const workspace = await writer.partner.create({
+    data: { name: `RD02C ${nonce}` },
+  });
+  await writer.partnerMembership.create({
+    data: {
+      partnerId: workspace.id,
+      userId: user.id,
+      inviteStatus: "ACCEPTED",
+    },
+  });
+
+  const campaign = await writer.researchCampaign.create({
+    data: {
+      workspaceId: workspace.id,
+      ownerId: user.id,
+      idempotencyKey: `rd02c-${nonce}`,
+      query: "synthetic zero-yield rehearsal",
+      targetCount: observationCount,
+      planVersion: "rd02c-rehearsal",
+      status: "PARTIAL",
+    },
+  });
+
+  const task = await writer.researchCampaignTask.create({
+    data: {
+      campaignId: campaign.id,
+      taskIndex: 0,
+      taskKey: `rd02c-${nonce}`,
+      query: "synthetic",
+      region: "global",
+      facet: "synthetic",
+      resultLimit: 1,
+      status: "COMPLETED",
+      attempts: 1,
+      observedCount: observationCount,
+    },
+  });
+
+  const observedAt = new Date("2026-11-20T00:00:00Z");
+  const observations = [];
+  for (let i = 0; i < observationCount; i++) {
+    observations.push(
+      await writer.researchCampaignObservation.create({
+        data: {
+          campaignId: campaign.id,
+          taskId: task.id,
+          evidenceKey: `rd02c-obs-${nonce}-${i}`,
+          name: `Synthetic Person ${i}`,
+          category: "COACHING",
+          citationUrl: `https://example.invalid/person/${i}`,
+          status: "UNVERIFIED",
+          groundingStatus: "UNCHECKED",
+          emailTriageStatus: "NO_EMAIL",
+          emailTriageCode: null,
+          emailTriageEmail: null,
+          emailTriageDigest: null,
+          emailTriageAt: null,
+          personSourceUrl: null,
+          personSourceProvenance: null,
+          personSourceVerifiedAt: null,
+          candidateId: null,
+          rationale: "synthetic fixture",
+          observedAt,
+        },
+      }),
+    );
+  }
+
+  const res1Id = randomUUID();
+  const res2Id = randomUUID();
+  await writer.researchSpendReservation.create({
+    data: {
+      id: res1Id,
+      ownerId: user.id,
+      workspaceId: workspace.id,
+      monthUtc: new Date("2026-11-20T00:00:00.000Z"),
+      reservedCents: 500,
+      chargedCents: 300,
+      status: "SETTLED",
+    },
+  });
+  await writer.researchSpendReservation.create({
+    data: {
+      id: res2Id,
+      ownerId: user.id,
+      workspaceId: workspace.id,
+      monthUtc: new Date("2026-11-20T00:00:00.000Z"),
+      reservedCents: 200,
+      chargedCents: null,
+      status: "RESERVED",
+    },
+  });
+
+  for (let i = 0; i < 10; i++) {
+    await writer.researchPersonSourceJob.create({
+      data: {
+        campaignId: campaign.id,
+        observationId: observations[i]?.id,
+        spendReservationId: i === 0 ? res1Id : i === 1 ? res2Id : undefined,
+        evidenceFingerprint: DIGEST,
+        reason: "PERSON_SOURCE",
+        status: "COMPLETED",
+        attempts: 1,
+        proposedSourceUrl: `https://example.invalid/source/${i}`,
+        lastErrorCode: "SOURCE_ALL_PAGES_UNAVAILABLE",
+      },
+    });
+  }
+
+  await writer.auditEvent.create({
+    data: {
+      actorId: user.id,
+      action: "research.person-source.attempt.settled",
+      entityId: campaign.id,
+      metadata: {
+        campaignId: campaign.id,
+        workspaceId: workspace.id,
+        sourceInspection: {
+          attempted: 10,
+          accessFailures: { robots: 4, redirect: 0, dns: 0, http: 3, timeout: 0, content: 0, linked: 0, other: 0 },
+        },
+      },
+    },
+  });
+  await writer.auditEvent.create({
+    data: {
+      actorId: user.id,
+      action: "research.full-run.zero-yield.stopped",
+      entityId: campaign.id,
+      metadata: {
+        campaignId: campaign.id,
+        workspaceId: workspace.id,
+        stopCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
+      },
+    },
+  });
+
+  await writer.researchCampaignRun.create({
+    data: {
+      campaignId: campaign.id,
+      workspaceId: workspace.id,
+      ownerId: user.id,
+      provider: "tavily",
+      model: "gemini-3",
+      priceVersion: "rd02c-test",
+      worstCasePerCallCents: 100,
+      maxTasks: 24,
+      maxWorstCaseCents: 500,
+      startedTasks: 1,
+      committedWorstCaseCents: 300,
+      status: "COMPLETED",
+      lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
+      expiresAt: new Date("2026-12-20T00:00:00.000Z"),
+    },
+  });
+
+  // Full-run uses a terminal state (COMPLETED), never SOURCE_RUNNING. The
+  // stop code records why the run ended; a zero-yield early stop is distinct
+  // from continuation-budget exhaustion and is reported as such.
+  await writer.researchFullRun.create({
+    data: {
+      campaignId: campaign.id,
+      workspaceId: workspace.id,
+      ownerId: user.id,
+      provider: "tavily",
+      model: "gemini-3",
+      priceVersion: "rd02c-test",
+      targetQualifiedContacts: 100,
+      maxDiscoveryCalls: 10,
+      maxSourceCalls: 10,
+      maxEmailInspectionPages: 0,
+      maxDiscoveryWorstCaseCents: 10000,
+      maxSourceWorstCaseCents: 25000,
+      maxTotalWorstCaseCents: 50000,
+      publicInspectionAuthorized: false,
+      status: "COMPLETED",
+      lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
+      expiresAt: new Date("2026-12-20T00:00:00.000Z"),
+    },
+  });
+
+  return { user, workspace, campaign, task, observations };
+}
+
 test(
   "synthetic zero-yield campaign: loader + reducer reproduce the known failure pattern",
   { skip: !integration },
@@ -27,196 +225,13 @@ test(
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
-      // --- Provision isolated fixture as the database owner ---
-      const user = await writer.partnerUser.create({
-        data: {
-          emailNormalized: `rd02c-${nonce}@example.org`,
-          googleSub: `rd02c-${nonce}`,
-        },
-      });
-      const workspace = await writer.partner.create({
-        data: { name: `RD02C ${nonce}` },
-      });
-      await writer.partnerMembership.create({
-        data: {
-          partnerId: workspace.id,
-          userId: user.id,
-          inviteStatus: "ACCEPTED",
-        },
-      });
+      // Verify connection targets before any fixture mutation: the writer and
+      // audit connections must target the same database as different roles.
+      // An environment flag alone is not database-isolation evidence.
+      await verifyConnectionTarget(writer, "snapycall_ci", "postgres", "writer");
+      await verifyConnectionTarget(db, "snapycall_ci", "audit_reader", "audit");
 
-      const campaign = await writer.researchCampaign.create({
-        data: {
-          workspaceId: workspace.id,
-          ownerId: user.id,
-          idempotencyKey: `rd02c-${nonce}`,
-          query: "synthetic zero-yield rehearsal",
-          targetCount: 17,
-          planVersion: "rd02c-rehearsal",
-          status: "PARTIAL",
-        },
-      });
-
-      const task = await writer.researchCampaignTask.create({
-        data: {
-          campaignId: campaign.id,
-          taskIndex: 0,
-          taskKey: `rd02c-${nonce}`,
-          query: "synthetic",
-          region: "global",
-          facet: "synthetic",
-          resultLimit: 1,
-          status: "COMPLETED",
-          attempts: 1,
-          observedCount: 17,
-        },
-      });
-
-      const observedAt = new Date("2026-11-20T00:00:00Z");
-
-      // 17 observations, all inspected (terminal triage), zero named-email evidence.
-      const observations = [];
-      for (let i = 0; i < 17; i++) {
-        observations.push(
-          await writer.researchCampaignObservation.create({
-            data: {
-              campaignId: campaign.id,
-              taskId: task.id,
-              evidenceKey: `rd02c-obs-${nonce}-${i}`,
-              name: `Synthetic Person ${i}`,
-              category: "COACHING",
-              citationUrl: `https://example.invalid/person/${i}`,
-              status: "UNVERIFIED",
-              groundingStatus: "UNCHECKED",
-              emailTriageStatus: "NO_EMAIL",
-              emailTriageCode: null,
-              emailTriageEmail: null,
-              emailTriageDigest: null,
-              emailTriageAt: null,
-              personSourceUrl: null,
-              personSourceProvenance: null,
-              personSourceVerifiedAt: null,
-              candidateId: null,
-              rationale: "synthetic fixture",
-              observedAt,
-            },
-          }),
-        );
-      }
-
-      // Known spend reservations; charged cents reconciled. id must be a UUID
-      // because ResearchPersonSourceJob.spendReservationId is a UUID column.
-      const res1Id = randomUUID();
-      const res2Id = randomUUID();
-      await writer.researchSpendReservation.create({
-        data: {
-          id: res1Id,
-          ownerId: user.id,
-          workspaceId: workspace.id,
-          monthUtc: new Date("2026-11-20T00:00:00.000Z"),
-          reservedCents: 500,
-          chargedCents: 300,
-          status: "SETTLED",
-        },
-      });
-      await writer.researchSpendReservation.create({
-        data: {
-          id: res2Id,
-          ownerId: user.id,
-          workspaceId: workspace.id,
-          monthUtc: new Date("2026-11-20T00:00:00.000Z"),
-          reservedCents: 200,
-          chargedCents: null,
-          status: "RESERVED",
-        },
-      });
-
-      // 10 source-search attempts, all unavailable. Two are linked to known
-      // reservations; the rest are unlinked (no spend reservation id).
-      for (let i = 0; i < 10; i++) {
-        await writer.researchPersonSourceJob.create({
-          data: {
-            campaignId: campaign.id,
-            observationId: observations[i]?.id,
-            spendReservationId: i === 0 ? res1Id : i === 1 ? res2Id : undefined,
-            evidenceFingerprint: DIGEST,
-            reason: "PERSON_SOURCE",
-            status: "COMPLETED",
-            attempts: 1,
-            proposedSourceUrl: `https://example.invalid/source/${i}`,
-            lastErrorCode: "SOURCE_ALL_PAGES_UNAVAILABLE",
-          },
-        });
-      }
-
-      // Audit events with source-inspection metadata.
-      await writer.auditEvent.create({
-        data: {
-          actorId: user.id,
-          action: "research.person-source.attempt.settled",
-          entityId: campaign.id,
-          metadata: {
-            campaignId: campaign.id,
-            workspaceId: workspace.id,
-            sourceInspection: {
-              attempted: 10,
-              accessFailures: { robots: 4, redirect: 0, dns: 0, http: 3, timeout: 0, content: 0, linked: 0, other: 0 },
-            },
-          },
-        },
-      });
-      await writer.auditEvent.create({
-        data: {
-          actorId: user.id,
-          action: "research.full-run.zero-yield.stopped",
-          entityId: campaign.id,
-          metadata: {
-            campaignId: campaign.id,
-            workspaceId: workspace.id,
-            stopCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
-          },
-        },
-      });
-
-      await writer.researchCampaignRun.create({
-        data: {
-          campaignId: campaign.id,
-          workspaceId: workspace.id,
-          ownerId: user.id,
-          provider: "tavily",
-          model: "gemini-3",
-          priceVersion: "rd02c-test",
-          worstCasePerCallCents: 100,
-          maxTasks: 24,
-          maxWorstCaseCents: 500,
-          startedTasks: 1,
-          committedWorstCaseCents: 300,
-          status: "COMPLETED",
-          lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
-          expiresAt: new Date("2026-12-20T00:00:00.000Z"),
-        },
-      });
-      await writer.researchFullRun.create({
-        data: {
-          campaignId: campaign.id,
-          workspaceId: workspace.id,
-          ownerId: user.id,
-          provider: "tavily",
-          model: "gemini-3",
-          priceVersion: "rd02c-test",
-          targetQualifiedContacts: 100,
-          maxDiscoveryCalls: 10,
-          maxSourceCalls: 10,
-          maxEmailInspectionPages: 0,
-          maxDiscoveryWorstCaseCents: 10000,
-          maxSourceWorstCaseCents: 25000,
-          maxTotalWorstCaseCents: 50000,
-          publicInspectionAuthorized: false,
-          status: "SOURCE_RUNNING",
-          lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
-          expiresAt: new Date("2026-12-20T00:00:00.000Z"),
-        },
-      });
+      const { campaign, workspace, user } = await createSyntheticCampaign(writer, nonce, 17);
 
       const scope = {
         ...SCOPE,
@@ -240,11 +255,17 @@ test(
       assert.equal(snapshot.completeness.totalObservations, 17);
       assert.equal(snapshot.completeness.returnedObservations, 17);
       assert.equal(snapshot.campaign.status, "PARTIAL");
+      assert.equal(snapshot.taskCompleteness.complete, true);
+      assert.equal(snapshot.sourceJobCompleteness.complete, true);
+      assert.equal(snapshot.reservationCompleteness.complete, true);
+      assert.equal(snapshot.batchCompleteness.complete, true);
+      assert.equal(snapshot.auditCompleteness.complete, true);
 
       const report = summarizeResearchFunnel(snapshot);
       assert.equal(report.stages.observations.value, 17);
-      assert.equal(report.stages.observations.denominator, null);
+      assert.equal(report.stages.observations.denominator, 17);
       assert.equal(report.stages.distinctProfessionals.value, 17);
+      assert.equal(report.stages.distinctProfessionals.denominator, 17);
       assert.equal(report.stages.readablePages.value, 17);
       assert.equal(report.stages.sourceJobsPlanned.value, 10);
       assert.equal(report.stages.sourceJobsAttempted.value, 10);
@@ -268,6 +289,12 @@ test(
       assert.ok(report.accessibility.counts);
       assert.equal(report.accessibility.counts.robots, 4);
       assert.equal(report.accessibility.counts.http, 3);
+
+      // Termination evidence: terminal campaign state, full-run stop code
+      // persisted and reproducible through the audit path.
+      assert.equal(snapshot.campaign.status, "PARTIAL");
+      assert.equal(snapshot.fullRun.status, "COMPLETED");
+      assert.equal(snapshot.fullRun.lastCode, "SOURCE_CONTINUATION_BUDGET_EXHAUSTED");
 
       // Sanitization: no personal emails or names in output.
       const output = JSON.stringify(report);
@@ -296,6 +323,9 @@ test(
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyConnectionTarget(writer, "snapycall_ci", "postgres", "writer");
+      await verifyConnectionTarget(db, "snapycall_ci", "audit_reader", "audit");
+
       const user = await writer.partnerUser.create({
         data: { emailNormalized: `rd02c-pos-${nonce}@example.org`, googleSub: `rd02c-pos-${nonce}` },
       });
@@ -339,12 +369,34 @@ test(
           personSourceVerifiedAt: observedAt,
         },
       });
+      await writer.researchFullRun.create({
+        data: {
+          campaignId: campaign.id,
+          workspaceId: workspace.id,
+          ownerId: user.id,
+          provider: "tavily",
+          model: "gemini-3",
+          priceVersion: "rd02c-test",
+          targetQualifiedContacts: 100,
+          maxDiscoveryCalls: 10,
+          maxSourceCalls: 10,
+          maxEmailInspectionPages: 0,
+          maxDiscoveryWorstCaseCents: 10000,
+          maxSourceWorstCaseCents: 25000,
+          maxTotalWorstCaseCents: 50000,
+          publicInspectionAuthorized: false,
+          status: "COMPLETED",
+          lastCode: "NAMED_EMAIL_EVIDENCE_REVIEW_REQUIRED",
+          expiresAt: new Date("2026-12-20T00:00:00.000Z"),
+        },
+      });
       const scope = { ...SCOPE, campaignId: campaign.id, workspaceId: workspace.id, ownerId: user.id };
       const snapshot = await loadResearchFunnelSnapshot(db, scope);
       const report = summarizeResearchFunnel(snapshot);
       assert.equal(report.stages.qualifiedEvidence.value, 1);
       assert.equal(report.stages.qualifiedEvidence.reconstructable, true);
       assert.equal(report.stages.humanAcceptedContacts.value, null);
+      assert.equal(snapshot.fullRun.status, "COMPLETED");
     } finally {
       await db.$disconnect();
       await writer.$disconnect();
@@ -360,6 +412,9 @@ test(
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyConnectionTarget(writer, "snapycall_ci", "postgres", "writer");
+      await verifyConnectionTarget(db, "snapycall_ci", "audit_reader", "audit");
+
       const user = await writer.partnerUser.create({
         data: { emailNormalized: `rd02c-inc-${nonce}@example.org`, googleSub: `rd02c-inc-${nonce}` },
       });
@@ -395,8 +450,8 @@ test(
           emailTriageStatus: "UNCHECKED",
         },
       });
-      // 251 rows -> truncated, completeness false.
-      for (let i = 1; i < 251; i++) {
+      // More than 251 persisted observations -> truncated, completeness false.
+      for (let i = 1; i < 260; i++) {
         await writer.researchCampaignObservation.create({
           data: {
             campaignId: campaign.id, taskId: task.id,
@@ -411,12 +466,19 @@ test(
       const scope = { ...SCOPE, campaignId: campaign.id, workspaceId: workspace.id, ownerId: user.id };
       const snapshot = await loadResearchFunnelSnapshot(db, scope);
       assert.equal(snapshot.completeness.complete, false);
-      assert.equal(snapshot.completeness.totalObservations, 251);
+      assert.equal(snapshot.completeness.totalObservations, 260);
       assert.equal(snapshot.completeness.returnedObservations, 251);
       const report = summarizeResearchFunnel(snapshot);
+      // Dependent metrics are unknown when the observation collection is
+      // truncated; unknown is not zero.
       assert.equal(report.stages.qualifiedEvidence.value, null);
       assert.equal(report.stages.qualifiedEvidence.reconstructable, false);
       assert.equal(report.stages.namedPersonEmailEvidence.value, null);
+      assert.equal(report.stages.distinctProfessionals.value, null);
+      assert.equal(report.stages.distinctProfessionals.reconstructable, false);
+      assert.equal(report.stages.observations.value, 251);
+      assert.equal(report.stages.observations.denominator, 260);
+      assert.equal(report.stages.observations.reconstructable, false);
     } finally {
       await db.$disconnect();
       await writer.$disconnect();

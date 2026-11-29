@@ -76,6 +76,12 @@ export function summarizeResearchFunnel(snapshot) {
   const audits = snapshot.audits;
   const accepted = snapshot.acceptedContacts;
   const discoveryCalls = safeCount(snapshot.discoveryRun?.startedTasks);
+  const observationsTotal = safeCount(snapshot.completeness?.totalObservations);
+  const observationsComplete = snapshot.completeness?.complete === true;
+  const tasksComplete = snapshot.taskCompleteness?.complete === true;
+  const sourceJobsComplete = snapshot.sourceJobCompleteness?.complete === true;
+  const reservationsComplete = snapshot.reservationCompleteness?.complete === true;
+
   const people = new Set(observations.map(row => `${row?.name ?? ""}\u0000${row?.category ?? ""}`)).size;
   const inspected = observations.filter(row => TERMINAL_INSPECTION.has(row?.emailTriageStatus)).length;
   const readable = observations.filter(row => row?.emailTriageStatus === "REVIEW_REQUIRED" || row?.emailTriageStatus === "NO_EMAIL").length;
@@ -98,14 +104,14 @@ export function summarizeResearchFunnel(snapshot) {
 
   const stages = Object.freeze({
     discoveryCalls: metric(discoveryCalls, "provider calls started", discoveryCalls, "ResearchCampaignRun.startedTasks", discoveryCalls !== null),
-    distinctProfessionals: metric(people, "distinct persisted observation name/category pairs", observations.length, "ResearchCampaignObservation.name + category", true),
-    observations: metric(observations.length, "persisted observations", null, "ResearchCampaignObservation rows", true),
-    sourceJobsPlanned: metric(jobs.length, "source jobs", observations.length, "ResearchPersonSourceJob rows", true),
-    sourceJobsAttempted: metric(sourceAttempted, "source jobs with attempts > 0", jobs.length, "ResearchPersonSourceJob.attempts", sourceAttempted !== null),
-    sourceJobsCompleted: metric(sourceCompleted, "source jobs status COMPLETED", jobs.length, "ResearchPersonSourceJob.status", true),
-    providerCitedUrls: metric(new Set(jobs.map(row => row?.proposedSourceUrl).filter(url => typeof url === "string" && url.length > 0)).size, "distinct persisted proposed source URLs", sourceAttempted, "ResearchPersonSourceJob.proposedSourceUrl", true),
+    distinctProfessionals: metric(observationsComplete ? people : null, "distinct persisted observation name/category pairs", observationsTotal, "ResearchCampaignObservation.name + category", observationsComplete),
+    observations: metric(observations.length, "persisted observations", observationsTotal, "ResearchCampaignObservation rows", observationsComplete),
+    sourceJobsPlanned: metric(sourceJobsComplete ? jobs.length : null, "source jobs", observationsTotal, "ResearchPersonSourceJob rows", sourceJobsComplete),
+    sourceJobsAttempted: metric(sourceJobsComplete ? sourceAttempted : null, "source jobs with attempts > 0", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.attempts", sourceJobsComplete && snapshot.sourceJobCompleteness?.total !== null),
+    sourceJobsCompleted: metric(sourceJobsComplete ? sourceCompleted : null, "source jobs status COMPLETED", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.status", sourceJobsComplete),
+    providerCitedUrls: metric(sourceJobsComplete ? new Set(jobs.map(row => row?.proposedSourceUrl).filter(url => typeof url === "string" && url.length > 0)).size : null, "distinct persisted proposed source URLs", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.proposedSourceUrl", sourceJobsComplete),
     urlInspectionAttempts: metric(auditComplete ? attemptedUrls : null, "URL inspection attempts", null, "AuditEvent.metadata.sourceInspection.attempted", auditComplete && attemptedUrls !== null),
-    readablePages: metric(readable, "readable inspection outcomes", inspected, "ResearchCampaignObservation.emailTriageStatus", true),
+    readablePages: metric(observationsComplete ? readable : null, "readable inspection outcomes", inspected, "ResearchCampaignObservation.emailTriageStatus", observationsComplete),
     reviewRequired: metric(complete ? reviewRequired : null, "review-required observation rows", inspected, "ResearchCampaignObservation.emailTriageStatus", complete),
     namedPersonEmailEvidence: metric(complete ? namedEmailEvidence : null, "named-email evidence rows requiring review", inspected, "ResearchCampaignObservation.emailTriageStatus + emailTriageCode", complete),
     qualifiedEvidence: metric(qualified?.qualifiedEvidence ?? null, "independently qualified person-email evidence", qualified?.reviewRequired ?? null, "summarizeQualifiedEmailEvidence; persisted observation fields", qualified?.countReliable === true),
@@ -136,5 +142,11 @@ export function summarizeResearchFunnel(snapshot) {
     overlapWarning: "Stage counts intentionally use different persisted units and must not be added together.",
     workspaceScope: snapshot.scope ?? null,
     readOnly: true,
+    collectionCompleteness: Object.freeze({
+      observations: observationsComplete,
+      tasks: tasksComplete,
+      sourceJobs: sourceJobsComplete,
+      reservations: reservationsComplete,
+    }),
   });
 }

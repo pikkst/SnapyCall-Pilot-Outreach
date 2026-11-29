@@ -18,28 +18,27 @@ This document prepares the secure, reproducible execution path for the historica
 
 ## 1. Execution path (reused, unchanged)
 
-The audit reuses the existing RD-01 path and creates no parallel diagnostic API, CLI, loader, or reducer:
+The audit reuses the existing RD-01 path and creates no parallel diagnostic API, CLI, loader, or reducer. The loader owns the database transaction; the pure reducer executes after the snapshot is returned:
 
 ```
 research:funnel-baseline
-  -> loadResearchFunnelSnapshot()
-       -> checkAuditDatabase()       (environment, DB identity, role identity,
-                                       read-only repeatable-read, schema,
-                                       workspace membership, campaign ownership)
-  -> summarizeResearchFunnel()        (deterministic reducer, denominators,
-                                       unknown-not-zero, sanitized output)
+  -> loadResearchFunnelSnapshot()       (loader: owns the RepeatableRead +
+                                         READ ONLY database transaction;
+                                         checkAuditDatabase() inside it)
+  -> summarizeResearchFunnel()          (pure reducer: runs on the returned
+                                         snapshot, no database access)
 ```
 
-The executable path is `scripts/research-funnel-baseline.mjs` (`research:funnel-baseline`). It loads the snapshot and reduces it in a single `RepeatableRead` + `READ ONLY` transaction. No database write, no provider call.
+The executable path is `scripts/research-funnel-baseline.mjs` (`research:funnel-baseline`). It loads the snapshot and reduces it. No database write, no provider call.
 
 ## 2. Execution manifest template
 
-Unknown values remain explicitly `UNAPPROVED` and block execution. The manifest is bound before any execution and is reviewed by the CTO.
+Unknown values remain explicitly `UNAPPROVED` and block execution. The manifest is bound before any execution and is reviewed by the CTO. `repositoryCommit` must be bound to the exact audited repository commit (the PR HEAD at execution time), not merely the baseline.
 
 ```yaml
 manifestVersion: AI98-RD02C-v1
 repository: pikkst/SnapyCall-Pilot-Outreach
-repositoryCommit: 2d25cff6036ebb41598d7e878056d68ba3c4b58d
+repositoryCommit: UNAPPROVED           # exact audited repository commit SHA
 auditImplementation: RD01C-preflight + RD01B-loader + RD01A-reducer
 
 # --- Infrastructure (bound by CTO before execution) ---
@@ -71,7 +70,7 @@ expectedProviderCalls: 0
 expectedDataMutations: 0
 abortOn:
   - database identity mismatch
-  - role privilege mismatch
+  - role privilege mismatch (including role membership, column write, outside-set write, ownership)
   - read_only transaction mismatch
   - membership or ownership mismatch
   - non-terminal campaign
@@ -101,8 +100,11 @@ Verified against the existing execution path in a disposable PostgreSQL environm
 - Incorrect database identity fails closed (`AUDIT_DATABASE_IDENTITY_MISMATCH`).
 - Incorrect role identity fails closed (`AUDIT_DATABASE_IDENTITY_MISMATCH`).
 - Privileged database-owner credentials rejected (`rolsuper`, `rolbypassrls`, etc.).
-- Write-capable audit roles rejected (no INSERT/UPDATE/DELETE/TRUNCATE).
-- Inherited elevated privileges rejected (`rolcreaterole`, `rolcreatedb`, `rolreplication`, schema/database CREATE).
+- Write-capable audit roles rejected (no INSERT/UPDATE/DELETE/TRUNCATE at table or column level).
+- Inherited elevated privileges rejected (`rolcreaterole`, `rolcreatedb`, `rolreplication`, schema/database CREATE, `rolinherit`).
+- Role membership rejected (SET ROLE escalation path; audit role must not be a member of any role).
+- Table ownership rejected (audit role must not own any table).
+- Write privileges outside the audit table set rejected.
 - Unsupported environments rejected (`ALLOWED_ENVIRONMENTS = local-read-only, staging-read-only`).
 - Incompatible database schemas rejected (`AUDIT_SCHEMA_INCOMPATIBLE`).
 - Missing required SELECT privileges fail safely (loader query errors propagate; no data exposed).
@@ -123,16 +125,18 @@ Verified against the existing execution path in a disposable PostgreSQL environm
 - Missing historical telemetry remains unknown rather than zero.
 - Repeated source attempts are not incorrectly counted as unique people (distinct name/category Set).
 - Audit output contains no personal email addresses, personal names, raw page content, secrets, or provider payloads.
+- Truncated tasks, source jobs, reservations, and batch items propagate incomplete states into dependent report metrics.
+- Authoritative total counts are used as denominators where available.
 
 ### Execution bounds
-- Observations: capped at 250; `take: 251` detects truncation.
-- Source jobs: effectively bounded by observations (1:1 via `observationId` unique constraint).
-- Campaign tasks: loaded in full for the campaign (typical 24 region/facet tasks).
-- Spend reservations: bounded by distinct `spendReservationId` values from source jobs.
-- Contact batch items: nested within the single campaign batch.
+- Observations: capped at 250; `take: 251` detects truncation; total count fetched via `count()`.
+- Tasks: capped at 100; truncation reported via `taskCompleteness`.
+- Source jobs: capped at 100; truncation reported via `sourceJobCompleteness`.
+- Spend reservations: bounded by distinct `spendReservationId` values from source jobs; capped at 100.
+- Contact batch items: nested within the single campaign batch; capped at 1000.
 - Audit events: capped at 5000; truncation reported via `auditCompleteness`.
 
-The snapshot implementation adequately bounds total execution cost, memory consumption, and transaction duration for the audit path. No contract violation requiring a code correction was found.
+The snapshot implementation bounds total execution cost, memory consumption, and transaction duration for the audit path.
 
 ## 5. Synthetic end-to-end rehearsal
 
@@ -141,14 +145,14 @@ A deterministic synthetic campaign reproduces the known failure pattern without 
 - 17 observations, 17 inspected (terminal triage statuses)
 - 10 source-search attempts
 - Zero named-email evidence, zero qualified evidence
-- Terminal `PARTIAL` state, `SOURCE_CONTINUATION_BUDGET_EXHAUSTED`
+- Terminal `PARTIAL` campaign state, full-run `COMPLETED` with `SOURCE_CONTINUATION_BUDGET_EXHAUSTED`
 
-The fixture is synthetic, not a reconstruction of historical production data. A zero-yield fixture is not proof of the historical root cause.
+The fixture is synthetic, not a reconstruction of historical production data. A zero-yield fixture is not proof of the historical root cause. Zero-yield early stop and continuation-budget exhaustion are distinct stop reasons and are not conflated.
 
 Scenarios covered:
 - **Positive control:** named-email evidence present, qualified evidence counted.
 - **Negative control:** zero evidence, zero qualified (the known failure pattern).
-- **Incomplete data:** truncated observations, missing reservations, truncated audits → dependent metrics `unknown`.
+- **Incomplete data:** >251 truncated observations, missing reservations, truncated audits → dependent metrics `unknown`.
 
 The rehearsal runs the existing loader and reducer against the fixture using the restricted role in a disposable PostgreSQL environment. Covered by `test/research-funnel-audit-synthetic-rehearsal.postgres.integration.test.js` (skipped unless `AI98_TEST_POSTGRES=isolated-ci`).
 

@@ -14,9 +14,18 @@ const observation = { id: "cmabcdefghijklmnopqrs1", campaignId: scope.campaignId
 function mockDb({ revoked = false, total = 1, rows = [observation], audits = [] } = {}) {
   const tx = {
     $executeRaw: async () => 0,
-    $queryRaw: async query => String(query).includes("information_schema") ? [
-      ...[["PartnerMembership", ["partnerId", "userId", "revokedAt"]], ["PartnerUser", ["id", "googleSub"]], ["ResearchCampaign", ["id", "workspaceId", "ownerId", "status"]], ["ResearchCampaignObservation", ["campaignId"]], ["ResearchPersonSourceJob", ["campaignId"]], ["ResearchSpendReservation", ["id", "workspaceId", "ownerId"]], ["AuditEvent", ["action", "metadata"]], ["ResearchCampaignTask", ["campaignId", "status"]], ["ResearchCampaignRun", ["campaignId", "startedTasks"]], ["ResearchFullRun", ["campaignId", "status"]], ["ResearchContactBatch", ["campaignId", "status"]], ["ResearchContactBatchItem", ["batchId", "status"]]].flatMap(([table, columns]) => columns.map(column_name => ({ table_name: table, column_name }))),
-    ] : String(query).includes("quote_ident") ? [] : [{ database: "audit", role: "audit_reader", transaction_read_only: "on", rolsuper: false, rolcreaterole: false, rolcreatedb: false, rolreplication: false, rolbypassrls: false, schema_create: false, database_create: false }],
+    $queryRawUnsafe: async (sql, params) => tx.$queryRaw(sql),
+    $queryRaw: async query => {
+      const q = String(query);
+      if (q.includes("pg_auth_members")) return [{ no_role_membership: true }];
+      if (q.includes("has_column_privilege")) return [];
+      if (q.includes("pg_tables")) return [{ owned_tables: "0" }];
+      if (q.includes("information_schema")) return [
+        ...[["PartnerMembership", ["partnerId", "userId", "revokedAt"]], ["PartnerUser", ["id", "googleSub"]], ["ResearchCampaign", ["id", "workspaceId", "ownerId", "status"]], ["ResearchCampaignObservation", ["campaignId"]], ["ResearchPersonSourceJob", ["campaignId"]], ["ResearchSpendReservation", ["id", "workspaceId", "ownerId"]], ["AuditEvent", ["action", "metadata"]], ["ResearchCampaignTask", ["campaignId", "status"]], ["ResearchCampaignRun", ["campaignId", "startedTasks"]], ["ResearchFullRun", ["campaignId", "status"]], ["ResearchContactBatch", ["campaignId", "status"]], ["ResearchContactBatchItem", ["batchId", "status"]]].flatMap(([table, columns]) => columns.map(column_name => ({ table_name: table, column_name }))),
+      ];
+      if (q.includes("quote_ident")) return [];
+      return [{ database: "audit", role: "audit_reader", transaction_read_only: "on", rolsuper: false, rolcreaterole: false, rolcreatedb: false, rolreplication: false, rolbypassrls: false, rolinherit: false, schema_create: false, database_create: false }];
+    },
     partnerMembership: { findUnique: async ({ where }) => where.partnerId_userId.userId === scope.ownerId
       ? (revoked ? { revokedAt: new Date(), user: { id: scope.ownerId, googleSub: "synthetic" } } : { id: "membership", revokedAt: null, role: "PARTNER", user: { id: scope.ownerId, googleSub: "synthetic" } }) : null },
     researchCampaign: { findFirst: async ({ where }) => where.workspaceId === scope.workspaceId && where.ownerId === scope.ownerId ? {
@@ -27,12 +36,12 @@ function mockDb({ revoked = false, total = 1, rows = [observation], audits = [] 
       count: async () => total,
       findMany: async () => rows,
     },
-    researchCampaignTask: { findMany: async () => [] },
-    researchPersonSourceJob: { findMany: async () => [] },
+    researchCampaignTask: { count: async () => 0, findMany: async () => [] },
+    researchPersonSourceJob: { count: async () => 0, findMany: async () => [] },
     researchSpendReservation: { findMany: async () => [] },
     researchCampaignRun: { findUnique: async () => null },
     researchFullRun: { findUnique: async () => null },
-    researchContactBatch: { findUnique: async () => null },
+    researchContactBatch: { count: async () => 1, findUnique: async () => null },
     auditEvent: { count: async () => audits.length, findMany: async () => audits },
   };
   return { $transaction: async callback => callback(tx) };
