@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { loadResearchFunnelSnapshot } from "../server/research-funnel-snapshot-loader.js";
 import { preflightHistoricalFunnelAudit } from "../server/research-funnel-audit-preflight.js";
 import { summarizeResearchFunnel } from "../server/research-funnel-baseline.js";
+import { transitionFullRunStage } from "../server/research-full-run-stages.js";
 import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
 import { execFileSync } from "node:child_process";
 
@@ -152,18 +153,6 @@ async function createSyntheticCampaign(writer, nonce, observationCount = 17) {
       },
     },
   });
-  await writer.auditEvent.create({
-    data: {
-      actorId: user.id,
-      action: "research.full-run.zero-yield.stopped",
-      entityId: campaign.id,
-      metadata: {
-        campaignId: campaign.id,
-        workspaceId: workspace.id,
-        stopCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
-      },
-    },
-  });
 
   await writer.researchCampaignRun.create({
     data: {
@@ -179,14 +168,12 @@ async function createSyntheticCampaign(writer, nonce, observationCount = 17) {
       startedTasks: 1,
       committedWorstCaseCents: 300,
       status: "COMPLETED",
-      lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
       expiresAt: new Date("2026-12-20T00:00:00.000Z"),
     },
   });
 
-  // Full-run uses a terminal state (COMPLETED), never SOURCE_RUNNING. The
-  // stop code records why the run ended; a zero-yield early stop is distinct
-  // from continuation-budget exhaustion and is reported as such.
+  // Persist the actual runtime stage transition; do not fabricate a zero-yield
+  // early-stop audit event for continuation-budget exhaustion.
   await writer.researchFullRun.create({
     data: {
       campaignId: campaign.id,
@@ -203,12 +190,16 @@ async function createSyntheticCampaign(writer, nonce, observationCount = 17) {
       maxSourceWorstCaseCents: 25000,
       maxTotalWorstCaseCents: 50000,
       publicInspectionAuthorized: false,
-      status: "COMPLETED",
-      lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
+      status: "SOURCE_RUNNING",
+      lastCode: "SOURCE_STAGE_APPROVED_FROM_FULL_RUN",
       expiresAt: new Date("2026-12-20T00:00:00.000Z"),
     },
   });
 
+  const stopped = await transitionFullRunStage(writer,
+    { campaignId: campaign.id, workspaceId: workspace.id, ownerId: user.id },
+    { from: "SOURCE_RUNNING", to: "PARTIAL", code: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED", now: observedAt });
+  assert.deepEqual(stopped, { status: "PARTIAL", code: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED" });
   return { user, workspace, campaign, task, observations };
 }
 
@@ -288,7 +279,7 @@ test(
       // Termination evidence: terminal campaign state, full-run stop code
       // persisted and reproducible through the audit path.
       assert.equal(snapshot.campaign.status, "PARTIAL");
-      assert.equal(snapshot.fullRun.status, "COMPLETED");
+      assert.equal(snapshot.fullRun.status, "PARTIAL");
       assert.equal(snapshot.fullRun.lastCode, "SOURCE_CONTINUATION_BUDGET_EXHAUSTED");
       const cli = JSON.parse(execFileSync(process.execPath, ["scripts/research-funnel-baseline.mjs", campaign.id], {
         encoding: "utf8", env: { ...process.env, DATABASE_URL: process.env.AUDIT_DATABASE_URL,
@@ -296,7 +287,9 @@ test(
           RD01_AUDIT_ROLE: SCOPE.expectedRole, RESEARCH_WORKSPACE_ID: workspace.id, RESEARCH_OWNER_ID: user.id },
       }));
       assert.equal(cli.status, "ok");
+      assert.equal(cli.termination.fullRunStatus, "PARTIAL");
       assert.equal(cli.termination.stopReason, "SOURCE_CONTINUATION_BUDGET_EXHAUSTED");
+      assert.equal(cli.reasonCodes.historicalAuditActions["research.full-run.zero-yield.stopped"], undefined);
       assert.equal(cli.termination.reconstructable, true);
       assert.equal(cli.collectionCompleteness.sourceJobs, true);
 
@@ -389,8 +382,8 @@ test(
           maxSourceWorstCaseCents: 25000,
           maxTotalWorstCaseCents: 50000,
           publicInspectionAuthorized: false,
-          status: "COMPLETED",
-          lastCode: "NAMED_EMAIL_EVIDENCE_REVIEW_REQUIRED",
+          status: "READY_FOR_REVIEW",
+          lastCode: "QUALIFIED_TARGET_REACHED",
           expiresAt: new Date("2026-12-20T00:00:00.000Z"),
         },
       });
@@ -400,7 +393,8 @@ test(
       assert.equal(report.stages.qualifiedEvidence.value, 1);
       assert.equal(report.stages.qualifiedEvidence.reconstructable, true);
       assert.equal(report.stages.humanAcceptedContacts.value, null);
-      assert.equal(snapshot.fullRun.status, "COMPLETED");
+      assert.equal(snapshot.fullRun.status, "READY_FOR_REVIEW");
+      assert.equal(report.termination.stopReason, "QUALIFIED_TARGET_REACHED");
     } finally {
       await db.$disconnect();
       await writer.$disconnect();

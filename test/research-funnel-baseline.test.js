@@ -115,7 +115,7 @@ test("termination projection distinguishes supported persisted reasons from unkn
     snapshot.fullRun = { status: "PARTIAL", lastCode: code };
     assert.equal(summarizeResearchFunnel(snapshot).termination.stopReason, code);
   }
-  for (const fullRun of [null, { status: "SOURCE_RUNNING", lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED" }, { status: "PARTIAL", lastCode: "UNSUPPORTED_RAW_VALUE" }]) {
+  for (const fullRun of [null, { status: "SOURCE_RUNNING", lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED" }, { status: "PARTIAL", lastCode: "UNSUPPORTED_RAW_VALUE" }, { status: "READY_FOR_REVIEW", lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED" }]) {
     snapshot.fullRun = fullRun;
     assert.equal(summarizeResearchFunnel(snapshot).termination.classification, "UNKNOWN");
     assert.equal(summarizeResearchFunnel(snapshot).termination.stopReason, null);

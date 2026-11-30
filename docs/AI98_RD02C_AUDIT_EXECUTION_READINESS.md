@@ -145,7 +145,7 @@ A deterministic synthetic campaign reproduces the known failure pattern without 
 - 17 observations, 17 inspected (terminal triage statuses)
 - 10 source-search attempts
 - Zero named-email evidence, zero qualified evidence
-- Terminal `PARTIAL` campaign state, full-run `COMPLETED` with `SOURCE_CONTINUATION_BUDGET_EXHAUSTED`
+- Terminal `PARTIAL` campaign state, full-run `PARTIAL` with `SOURCE_CONTINUATION_BUDGET_EXHAUSTED`
 
 The fixture is synthetic, not a reconstruction of historical production data. A zero-yield fixture is not proof of the historical root cause. Zero-yield early stop and continuation-budget exhaustion are distinct stop reasons and are not conflated.
 
@@ -186,3 +186,5 @@ The following remain explicitly prohibited without separate CTO approval and are
 ### Revision 3 verification boundary
 
 The canonical PostgreSQL integration workflow serializes fixture files because privilege regression tests temporarily grant rights to the shared synthetic audit role. It provisions only the approved audit tables. The loopback fixture target is checked before writes. Source-job truncation invalidates reservation completeness; actual observation counts and returned sample counts are distinct. Termination reporting uses allowlisted persisted full-run codes and reports unsupported/missing evidence as UNKNOWN. The exact-HEAD workflow results, not this document, establish test execution.
+
+The runtime `tickFullRunStages()` maps a continuation `EXHAUSTED` result to `PARTIAL` via `transitionFullRunStage()`. The synthetic zero-yield rehearsal uses that persisted transition, not a fabricated zero-yield-stop event. The explicit `SOURCE_ZERO_YIELD_EARLY_STOP` is a distinct runtime path. Supported termination codes are interpreted only in their matching terminal state; unsupported combinations remain UNKNOWN.

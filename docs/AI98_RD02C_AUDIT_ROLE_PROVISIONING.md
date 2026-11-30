@@ -131,7 +131,7 @@ FROM information_schema.columns
 WHERE table_schema = 'public'
 ORDER BY table_name, column_name;
 
--- SELECT present on exactly the audit tables
+-- SELECT present on exactly the audit tables (also inspect any outside-set column SELECT grants)
 SELECT table_name,
        has_table_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, 'SELECT') AS can_select
 FROM information_schema.tables

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadResearchFunnelSnapshot } from "../server/research-funnel-snapshot-loader.js";
+import { summarizeResearchFunnel } from "../server/research-funnel-baseline.js";
 
 const scope = { campaignId: "cmabcdefghijklmnopqrstu", workspaceId: "cmabcdefghijklmnopqrstv", ownerId: "cmabcdefghijklmnopqrstw", environment: "local-read-only", expectedDatabase: "audit", expectedRole: "audit_reader" };
 const observation = { id: "cmabcdefghijklmnopqrs1", campaignId: scope.campaignId,
@@ -11,7 +12,7 @@ const observation = { id: "cmabcdefghijklmnopqrs1", campaignId: scope.campaignId
   groundingResolvedUrl: null, groundingProvenance: null, personSourceUrl: null,
   personSourceProvenance: null, personSourceVerifiedAt: null, candidateId: null };
 
-function mockDb({ revoked = false, total = 1, rows = [observation], audits = [] } = {}) {
+function mockDb({ revoked = false, total = 1, rows = [observation], audits = [], sourceJobs = [], sourceJobTotal = sourceJobs.length, reservations = [], batchItems = [], batchItemTotal = batchItems.length } = {}) {
   const tx = {
     $executeRaw: async () => 0,
     $queryRawUnsafe: async (sql, params) => tx.$queryRaw(sql),
@@ -37,11 +38,12 @@ function mockDb({ revoked = false, total = 1, rows = [observation], audits = [] 
       findMany: async () => rows,
     },
     researchCampaignTask: { count: async () => 0, findMany: async () => [] },
-    researchPersonSourceJob: { count: async () => 0, findMany: async () => [] },
-    researchSpendReservation: { findMany: async () => [] },
+    researchPersonSourceJob: { count: async () => sourceJobTotal, findMany: async ({ take }) => sourceJobs.slice(0, take) },
+    researchSpendReservation: { findMany: async ({ take }) => reservations.slice(0, take) },
     researchCampaignRun: { findUnique: async () => null },
     researchFullRun: { findUnique: async () => null },
-    researchContactBatch: { count: async () => 1, findUnique: async () => null },
+    researchContactBatch: { findUnique: async ({ select }) => batchItemTotal ? { id: "batch", itemCount: batchItemTotal, items: batchItems.slice(0, select.items.take) } : null },
+    researchContactBatchItem: { count: async ({ where }) => { assert.equal(where.batchId, "batch"); return batchItemTotal; } },
     auditEvent: { count: async () => audits.length, findMany: async () => audits },
   };
   return { $transaction: async callback => callback(tx) };
@@ -97,4 +99,19 @@ test("loader reports incomplete audit coverage instead of claiming full source m
   const snapshot = await loadResearchFunnelSnapshot(mockDb({ audits }), scope);
   assert.equal(snapshot.auditCompleteness.complete, false);
   assert.equal(snapshot.auditCompleteness.total, 5001);
+});
+
+test("truncated jobs invalidate reservation completeness even when every sampled reservation is settled", async () => {
+  const sourceJobs = Array.from({ length: 150 }, (_, i) => ({ id: String(i), status: "COMPLETED", attempts: 1, spendReservationId: "known" }));
+  const snapshot = await loadResearchFunnelSnapshot(mockDb({ sourceJobs, reservations: [{ id: "known", chargedCents: 1 }] }), scope);
+  assert.deepEqual(snapshot.sourceJobCompleteness, { complete: false, total: 150, returned: 101 });
+  assert.equal(snapshot.reservationCompleteness.complete, false);
+  assert.equal(summarizeResearchFunnel(snapshot).cost.totalChargedCents, null);
+});
+
+test("batch item count reflects authoritative total rather than bounded sample", async () => {
+  const batchItems = Array.from({ length: 1100 }, (_, i) => ({ id: String(i), status: "QUEUED" }));
+  const snapshot = await loadResearchFunnelSnapshot(mockDb({ batchItems }), scope);
+  assert.deepEqual(snapshot.batchCompleteness, { complete: false, total: 1100, returned: 1001 });
+  assert.equal(summarizeResearchFunnel(snapshot).collectionCompleteness.batchItems, false);
 });

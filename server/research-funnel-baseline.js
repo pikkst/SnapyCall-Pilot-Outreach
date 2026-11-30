@@ -139,10 +139,12 @@ export function summarizeResearchFunnel(snapshot) {
     note: !reservationComplete ? "Some source-job reservations were not returned; totalChargedCents is unknown." : costs.some(row => row?.chargedCents == null) ? "Some reservations are unreconciled; totalChargedCents is unknown." : "All supplied reservations have charged cents.",
   });
   // Persisted terminal evidence only; never infer a cause from a campaign status.
-  const terminalStates = new Set(["PARTIAL", "COMPLETED"]);
-  const stopCodes = new Set(["SOURCE_CONTINUATION_BUDGET_EXHAUSTED", "SOURCE_ZERO_YIELD_EARLY_STOP"]);
+  const terminalStates = new Set(["PARTIAL", "READY_FOR_REVIEW", "NEEDS_REVIEW"]);
+  const partialCodes = new Set(["SOURCE_CONTINUATION_BUDGET_EXHAUSTED", "SOURCE_ZERO_YIELD_EARLY_STOP"]);
   const fullRunStatus = terminalStates.has(snapshot.fullRun?.status) ? snapshot.fullRun.status : null;
-  const stopReason = fullRunStatus && stopCodes.has(snapshot.fullRun?.lastCode) ? snapshot.fullRun.lastCode : null;
+  const persistedCode = snapshot.fullRun?.lastCode;
+  const stopReason = (fullRunStatus === "PARTIAL" && partialCodes.has(persistedCode)) ||
+    (fullRunStatus === "READY_FOR_REVIEW" && persistedCode === "QUALIFIED_TARGET_REACHED") ? persistedCode : null;
   const termination = Object.freeze({
     fullRunStatus, stopReason, source: "ResearchFullRun.status + lastCode",
     reconstructable: stopReason !== null, classification: stopReason === null ? "UNKNOWN" : "SUPPORTED",
@@ -156,8 +158,8 @@ export function summarizeResearchFunnel(snapshot) {
       tasks: tasksComplete,
       sourceJobs: sourceJobsComplete,
       reservations: reservationComplete,
-       batchItems: snapshot.batchCompleteness?.complete === true,
-       audits: snapshot.auditCompleteness?.complete === true,
+      batchItems: snapshot.batchCompleteness?.complete === true,
+      audits: snapshot.auditCompleteness?.complete === true,
     }),
   });
 }
