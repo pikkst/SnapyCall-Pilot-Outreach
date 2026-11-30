@@ -182,3 +182,7 @@ The following remain explicitly prohibited without separate CTO approval and are
 **Required next CTO decision:** authorize the isolated audit environment, restricted role provisioning (`audit_reader`), verified database/branch identity, and exact historical campaign scope (workspace, owner, campaign ID), followed by controlled RD-02C execution.
 
 **GO / NO-GO:** NO-GO for real-data execution until the manifest fields above are bound by the CTO. GO for synthetic rehearsal and security regression verification in a disposable environment.
+
+### Revision 3 verification boundary
+
+The canonical PostgreSQL integration workflow serializes fixture files because privilege regression tests temporarily grant rights to the shared synthetic audit role. It provisions only the approved audit tables. The loopback fixture target is checked before writes. Source-job truncation invalidates reservation completeness; actual observation counts and returned sample counts are distinct. Termination reporting uses allowlisted persisted full-run codes and reports unsupported/missing evidence as UNKNOWN. The exact-HEAD workflow results, not this document, establish test execution.

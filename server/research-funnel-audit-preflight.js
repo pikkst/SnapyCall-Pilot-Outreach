@@ -26,10 +26,6 @@ function valuesList() {
   return AUDIT_TABLES.map((t) => `('${t}')`).join(", ");
 }
 
-function inList() {
-  return AUDIT_TABLES.map((t) => `'${t.toLowerCase()}'`).join(", ");
-}
-
 export function validateAuditSelection({ environment, campaignId, workspaceId, ownerId } = {}) {
   if (!ALLOWED_ENVIRONMENTS.has(environment)) throw new TypeError("Explicit read-only audit environment required");
   for (const [value, label] of [[campaignId, "campaignId"], [workspaceId, "workspaceId"], [ownerId, "ownerId"]]) {
@@ -65,17 +61,14 @@ export async function checkAuditDatabase(tx, selection) {
   const writePrivileges = await tx.$queryRawUnsafe(writePrivilegesSql);
   if (writePrivileges.some(row => row.can_write)) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
   // Write privileges outside the audit table set must not exist.
-  const outsideWritePrivilegesSql = `SELECT table_name, has_table_privilege(current_user, quote_ident(table_name)::regclass, 'INSERT,UPDATE,DELETE,TRUNCATE') AS can_write FROM information_schema.tables WHERE table_schema = 'public'`;
+  const outsideWritePrivilegesSql = `SELECT table_name, has_table_privilege(current_user, ('public.' || quote_ident(table_name))::regclass, 'INSERT,UPDATE,DELETE,TRUNCATE') AS can_write, has_table_privilege(current_user, ('public.' || quote_ident(table_name))::regclass, 'SELECT') AS can_select FROM information_schema.tables WHERE table_schema = 'public'`;
   const outsideWritePrivileges = await tx.$queryRawUnsafe(outsideWritePrivilegesSql);
-  if (outsideWritePrivileges.some(row => row.can_write)) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
-  // Column-level write privileges on audit tables must not exist.
-  const auditTablesLower = new Set(AUDIT_TABLES.map((t) => t.toLowerCase()));
-  const columnWriteSql = `SELECT table_name, column_name, has_column_privilege(current_user, quote_ident(table_name)::regclass, column_name, 'INSERT,UPDATE') AS can_write FROM information_schema.columns WHERE table_schema = 'public'`;
+  if (outsideWritePrivileges.some(row => row.can_write || (row.can_select === true && !AUDIT_TABLES.includes(row.table_name)))) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
+  // Column-level privileges must be checked across the application schema.
+  const auditTables = new Set(AUDIT_TABLES);
+  const columnWriteSql = `SELECT table_name, column_name, has_column_privilege(current_user, ('public.' || quote_ident(table_name))::regclass, column_name, 'INSERT,UPDATE') AS can_write, has_column_privilege(current_user, ('public.' || quote_ident(table_name))::regclass, column_name, 'SELECT') AS can_select FROM information_schema.columns WHERE table_schema = 'public'`;
   const columnWriteRows = await tx.$queryRawUnsafe(columnWriteSql);
-  const columnWritePrivileges = columnWriteRows.filter((row) =>
-    auditTablesLower.has(String(row.table_name).toLowerCase()),
-  );
-  if (columnWritePrivileges.some((row) => row.can_write)) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
+  if (columnWriteRows.some(row => row.can_write || (row.can_select === true && !auditTables.has(row.table_name)))) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
   // Table ownership must not exist (no ownership of application tables).
   const [ownership] = await tx.$queryRaw`SELECT count(*) AS owned_tables FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user`;
   if (!ownership || Number(ownership.owned_tables) > 0) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
@@ -84,12 +77,12 @@ export async function checkAuditDatabase(tx, selection) {
   const columns = await tx.$queryRawUnsafe(columnsSql);
   const found = new Map();
   for (const row of columns) {
-    const key = String(row.table_name).toLowerCase();
-    if (!auditTablesLower.has(key)) continue;
+    const key = row.table_name;
+    if (!auditTables.has(key)) continue;
     found.set(key, [...(found.get(key) ?? []), row.column_name]);
   }
   const schemaCompatible = [...REQUIRED_SCHEMA].every(([table, required]) =>
-    required.every(column => found.get(table.toLowerCase())?.includes(column)));
+    required.every(column => found.get(table)?.includes(column)));
   if (!schemaCompatible) return Object.freeze({ ok: false, code: "AUDIT_SCHEMA_INCOMPATIBLE" });
   return Object.freeze({ ok: true, database: identity.database, role: identity.role, schemaCompatible });
 }

@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { loadResearchFunnelSnapshot } from "../server/research-funnel-snapshot-loader.js";
 import { preflightHistoricalFunnelAudit } from "../server/research-funnel-audit-preflight.js";
 import { summarizeResearchFunnel } from "../server/research-funnel-baseline.js";
+import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
+import { execFileSync } from "node:child_process";
 
 const integration = process.env.AI98_TEST_POSTGRES === "isolated-ci";
 const DIGEST = "a".repeat(64);
@@ -18,13 +20,6 @@ const SCOPE = {
   expectedDatabase: "snapycall_ci",
   expectedRole: "audit_reader",
 };
-
-async function verifyConnectionTarget(client, expectedDatabase, expectedRole, label) {
-  const [row] = await client.$queryRaw`SELECT current_database() AS database, current_user AS role`;
-  assert.equal(row.database, expectedDatabase, `${label}: unexpected database`);
-  assert.equal(row.role, expectedRole, `${label}: unexpected role`);
-  return row;
-}
 
 async function createSyntheticCampaign(writer, nonce, observationCount = 17) {
   const user = await writer.partnerUser.create({
@@ -221,6 +216,7 @@ test(
   "synthetic zero-yield campaign: loader + reducer reproduce the known failure pattern",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
@@ -228,8 +224,7 @@ test(
       // Verify connection targets before any fixture mutation: the writer and
       // audit connections must target the same database as different roles.
       // An environment flag alone is not database-isolation evidence.
-      await verifyConnectionTarget(writer, "snapycall_ci", "postgres", "writer");
-      await verifyConnectionTarget(db, "snapycall_ci", "audit_reader", "audit");
+      await verifyAuditFixtureConnections(writer, db);
 
       const { campaign, workspace, user } = await createSyntheticCampaign(writer, nonce, 17);
 
@@ -263,7 +258,7 @@ test(
 
       const report = summarizeResearchFunnel(snapshot);
       assert.equal(report.stages.observations.value, 17);
-      assert.equal(report.stages.observations.denominator, 17);
+      assert.equal(report.stages.observations.denominator, null);
       assert.equal(report.stages.distinctProfessionals.value, 17);
       assert.equal(report.stages.distinctProfessionals.denominator, 17);
       assert.equal(report.stages.readablePages.value, 17);
@@ -295,6 +290,15 @@ test(
       assert.equal(snapshot.campaign.status, "PARTIAL");
       assert.equal(snapshot.fullRun.status, "COMPLETED");
       assert.equal(snapshot.fullRun.lastCode, "SOURCE_CONTINUATION_BUDGET_EXHAUSTED");
+      const cli = JSON.parse(execFileSync(process.execPath, ["scripts/research-funnel-baseline.mjs", campaign.id], {
+        encoding: "utf8", env: { ...process.env, DATABASE_URL: process.env.AUDIT_DATABASE_URL,
+          APP_ENVIRONMENT: SCOPE.environment, RD01_AUDIT_DATABASE: SCOPE.expectedDatabase,
+          RD01_AUDIT_ROLE: SCOPE.expectedRole, RESEARCH_WORKSPACE_ID: workspace.id, RESEARCH_OWNER_ID: user.id },
+      }));
+      assert.equal(cli.status, "ok");
+      assert.equal(cli.termination.stopReason, "SOURCE_CONTINUATION_BUDGET_EXHAUSTED");
+      assert.equal(cli.termination.reconstructable, true);
+      assert.equal(cli.collectionCompleteness.sourceJobs, true);
 
       // Sanitization: no personal emails or names in output.
       const output = JSON.stringify(report);
@@ -319,12 +323,12 @@ test(
   "synthetic positive control: named-email evidence qualifies without acceptance",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
-      await verifyConnectionTarget(writer, "snapycall_ci", "postgres", "writer");
-      await verifyConnectionTarget(db, "snapycall_ci", "audit_reader", "audit");
+      await verifyAuditFixtureConnections(writer, db);
 
       const user = await writer.partnerUser.create({
         data: { emailNormalized: `rd02c-pos-${nonce}@example.org`, googleSub: `rd02c-pos-${nonce}` },
@@ -408,12 +412,12 @@ test(
   "synthetic incomplete-data scenario leaves dependent metrics unknown",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
-      await verifyConnectionTarget(writer, "snapycall_ci", "postgres", "writer");
-      await verifyConnectionTarget(db, "snapycall_ci", "audit_reader", "audit");
+      await verifyAuditFixtureConnections(writer, db);
 
       const user = await writer.partnerUser.create({
         data: { emailNormalized: `rd02c-inc-${nonce}@example.org`, googleSub: `rd02c-inc-${nonce}` },
@@ -476,9 +480,9 @@ test(
       assert.equal(report.stages.namedPersonEmailEvidence.value, null);
       assert.equal(report.stages.distinctProfessionals.value, null);
       assert.equal(report.stages.distinctProfessionals.reconstructable, false);
-      assert.equal(report.stages.observations.value, 251);
-      assert.equal(report.stages.observations.denominator, 260);
-      assert.equal(report.stages.observations.reconstructable, false);
+      assert.equal(report.stages.observations.value, 260);
+      assert.equal(report.stages.observations.denominator, null);
+      assert.equal(report.stages.observations.reconstructable, true);
     } finally {
       await db.$disconnect();
       await writer.$disconnect();

@@ -78,7 +78,7 @@ Reasoning:
 - The loader's `findMany`/`findUnique`/`count` queries reference explicit column lists, but `count(*)` and `has_table_privilege`/`information_schema` introspection do not map cleanly to column grants.
 - Granting SELECT on a per-column basis for every loader-projected column is fragile: any Prisma schema or query change silently breaks the audit path with permission errors rather than a clear preflight failure.
 - `PartnerUser` is only read through `requireWorkspaceMembership`, which projects `id` and `googleSub`. Table-level SELECT on `PartnerUser` is sufficient and simpler than column-level scoping.
-- The preflight (`checkAuditDatabase`) already verifies the required columns exist (`REQUIRED_SCHEMA`) and that the role holds no table-level or column-level write privileges. Table-level SELECT on the 12 audit tables satisfies all legitimate loader queries without over-granting.
+- The preflight (`checkAuditDatabase`) already verifies the required columns exist (`REQUIRED_SCHEMA`) and that the role holds no table-level or column-level write privileges. Table-level SELECT on the 12 audit tables supports the current loader, but exposes additional columns and rows. This is a proposed operational trade-off only for an isolated, access-controlled snapshot, not proof of least possible column exposure or tenant isolation. Real-data approval remains separate.
 
 If the CTO later requires column-level SELECT scoping, it must be paired with a preflight check that validates each column grant, and it is out of scope for RD-02C.
 
@@ -93,17 +93,17 @@ SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolreplication,
 FROM pg_roles WHERE rolname = 'audit_reader';
 
 -- Role memberships: must be empty (prevents SET ROLE escalation)
-SELECT r.roleid::regrole AS member_role, am.roleid::regrole AS granted_role
+SELECT am.member::regrole AS member_role, am.roleid::regrole AS granted_role
 FROM pg_auth_members am
 JOIN pg_roles r ON am.member = r.oid
 WHERE r.rolname = 'audit_reader';
 
 -- No write privileges on audit tables (effective, including PUBLIC and memberships)
 SELECT table_name,
-       has_table_privilege('audit_reader', quote_ident(table_name)::regclass, 'INSERT') AS can_insert,
-       has_table_privilege('audit_reader', quote_ident(table_name)::regclass, 'UPDATE') AS can_update,
-       has_table_privilege('audit_reader', quote_ident(table_name)::regclass, 'DELETE') AS can_delete,
-       has_table_privilege('audit_reader', quote_ident(table_name)::regclass, 'TRUNCATE') AS can_truncate
+       has_table_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, 'INSERT') AS can_insert,
+       has_table_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, 'UPDATE') AS can_update,
+       has_table_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, 'DELETE') AS can_delete,
+       has_table_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, 'TRUNCATE') AS can_truncate
 FROM information_schema.tables
 WHERE table_schema = 'public'
   AND table_name IN ('PartnerMembership','PartnerUser','ResearchCampaign','ResearchCampaignObservation',
@@ -114,7 +114,7 @@ ORDER BY table_name;
 
 -- No write privileges outside the audit table set
 SELECT table_name,
-       has_table_privilege('audit_reader', quote_ident(table_name)::regclass, 'INSERT,UPDATE,DELETE,TRUNCATE') AS can_write
+       has_table_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, 'INSERT,UPDATE,DELETE,TRUNCATE') AS can_write
 FROM information_schema.tables
 WHERE table_schema = 'public'
   AND table_name NOT IN ('PartnerMembership','PartnerUser','ResearchCampaign','ResearchCampaignObservation',
@@ -123,21 +123,17 @@ WHERE table_schema = 'public'
                          'ResearchContactBatch','ResearchContactBatchItem')
 ORDER BY table_name;
 
--- No column-level write privileges on audit tables
+-- No column-level write privileges anywhere in the application schema
 SELECT table_name, column_name,
-       has_column_privilege('audit_reader', table_name, column_name, 'INSERT') AS can_insert,
-       has_column_privilege('audit_reader', table_name, column_name, 'UPDATE') AS can_update
+       has_column_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, column_name, 'INSERT') AS can_insert,
+       has_column_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, column_name, 'UPDATE') AS can_update
 FROM information_schema.columns
 WHERE table_schema = 'public'
-  AND table_name IN ('PartnerMembership','PartnerUser','ResearchCampaign','ResearchCampaignObservation',
-                     'ResearchPersonSourceJob','ResearchSpendReservation','AuditEvent',
-                     'ResearchCampaignTask','ResearchCampaignRun','ResearchFullRun',
-                     'ResearchContactBatch','ResearchContactBatchItem')
 ORDER BY table_name, column_name;
 
 -- SELECT present on exactly the audit tables
 SELECT table_name,
-       has_table_privilege('audit_reader', quote_ident(table_name)::regclass, 'SELECT') AS can_select
+       has_table_privilege('audit_reader', ('public.' || quote_ident(table_name))::regclass, 'SELECT') AS can_select
 FROM information_schema.tables
 WHERE table_schema = 'public'
 ORDER BY table_name;
@@ -164,6 +160,7 @@ To revoke the audit role entirely (isolated disposable environment only):
 
 ```sql
 -- 1. Prevent new sessions before terminating existing ones.
+ALTER ROLE audit_reader NOLOGIN;
 REVOKE CONNECT ON DATABASE snapycall_pilot FROM audit_reader;
 
 -- 2. Terminate any existing sessions using the role.

@@ -99,7 +99,7 @@ function db({
     },
     partnerMembership: {
       findUnique: async ({ where }) =>
-        where.userId === SCOPE.ownerId && where.partnerId === SCOPE.workspaceId
+        where.partnerId_userId.userId === SCOPE.ownerId && where.partnerId_userId.partnerId === SCOPE.workspaceId
           ? member
             ? { id: "m", revokedAt: null, role: "PARTNER", user: { id: SCOPE.ownerId, googleSub: "synthetic" } }
             : { revokedAt: new Date(), user: { id: SCOPE.ownerId, googleSub: "synthetic" } }

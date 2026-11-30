@@ -134,15 +134,15 @@ export async function loadResearchFunnelSnapshot(db, {
     const reservationIdSet = new Set(spendReservations.map(row => row.id));
     const missingReservationCount = reservationIds.filter(id => !reservationIdSet.has(id)).length;
 
-    const batchTotal = await tx.researchContactBatch.count({ where: { campaignId } });
     const batch = await tx.researchContactBatch.findUnique({ where: { campaignId }, select: {
       id: true, status: true, itemCount: true,
       items: { orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         take: MAX_BATCH_ITEMS + 1,
         select: { id: true, status: true, resultCode: true, candidateId: true } },
     } });
-    const itemsTotal = batch?.items?.length ?? 0;
-    const itemsComplete = batchTotal <= 1 && itemsTotal <= MAX_BATCH_ITEMS;
+    const itemsTotal = batch ? await tx.researchContactBatchItem.count({ where: { batchId: batch.id } }) : 0;
+    const itemsReturned = batch?.items?.length ?? 0;
+    const itemsComplete = itemsTotal <= MAX_BATCH_ITEMS && itemsReturned === itemsTotal;
 
     const auditWhere = { action: { in: AUDIT_ACTIONS }, AND: [
       { metadata: { path: ["campaignId"], equals: campaignId } },
@@ -168,12 +168,12 @@ export async function loadResearchFunnelSnapshot(db, {
       tasks, observations, sourceJobs, audits,
       acceptedContacts: batch?.items ?? [],
       spendReservations,
-      reservationCompleteness: { complete: reservationsComplete && missingReservationCount === 0,
+      reservationCompleteness: { complete: sourceJobsComplete && reservationsComplete && missingReservationCount === 0,
         requested: reservationsTotal, returned: spendReservations.length,
         missing: missingReservationCount },
       taskCompleteness: { complete: tasksComplete, total: tasksTotal, returned: tasks.length },
       sourceJobCompleteness: { complete: sourceJobsComplete, total: sourceJobsTotal, returned: sourceJobs.length },
-      batchCompleteness: { complete: itemsComplete, total: itemsTotal, returned: itemsTotal },
+      batchCompleteness: { complete: itemsComplete, total: itemsTotal, returned: itemsReturned },
       auditCompleteness: { complete: auditTotal <= MAX_AUDITS &&
         auditRows.length === auditTotal, total: auditTotal,
         returned: auditRows.length },

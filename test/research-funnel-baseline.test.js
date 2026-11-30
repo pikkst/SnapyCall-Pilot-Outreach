@@ -5,6 +5,7 @@ import { summarizeResearchFunnel } from "../server/research-funnel-baseline.js";
 const digest = "a".repeat(64);
 const base = () => ({ scope: { workspaceId: "cmabcdefghijklmnopqrstu", ownerId: "cmabcdefghijklmnopqrstv" },
   completeness: { complete: true, totalObservations: 1, returnedObservations: 1 },
+  sourceJobCompleteness: { complete: true, total: 1, returned: 1 }, reservationCompleteness: { complete: true, missing: 0 },
   discoveryRun: { startedTasks: 2 }, tasks: [{ status: "COMPLETED" }],
   observations: [{ name: "Ada Lovelace", category: "COACHING", emailTriageStatus: "REVIEW_REQUIRED", emailTriageCode: "NAMED_EMAIL_EVIDENCE_REVIEW_REQUIRED", emailTriageEmail: "ada@example.org", emailTriageDigest: digest, emailTriageAt: new Date(), citationUrl: "https://example.org/ada" }],
   sourceJobs: [{ status: "COMPLETED", attempts: 1, proposedSourceUrl: "https://example.org/ada", lastErrorCode: null }], audits: [], acceptedContacts: [], spendReservations: [] });
@@ -93,4 +94,30 @@ test("truncated audits and missing reservations make dependent metrics unknown",
   assert.equal(result.accessibility.counts, null);
   assert.equal(result.cost.totalChargedCents, null);
   assert.equal(result.cost.unknownReservationCount, 1);
+});
+
+test("truncated source jobs invalidate reconciled sampled costs and reason counts", () => {
+  const snapshot = base();
+  snapshot.sourceJobCompleteness = { complete: false, total: 150, returned: 1 };
+  snapshot.spendReservations = [{ chargedCents: 12 }];
+  snapshot.reservationCompleteness = { complete: true, requested: 1, returned: 1, missing: 0 };
+  const report = summarizeResearchFunnel(snapshot);
+  assert.equal(report.cost.totalChargedCents, null);
+  assert.equal(report.cost.reconstructable, false);
+  assert.equal(report.cost.unknownReservationCount, null);
+  assert.equal(report.reasonCodes.sourceJobs, null);
+  assert.equal(report.collectionCompleteness.reservations, false);
+});
+
+test("termination projection distinguishes supported persisted reasons from unknown", () => {
+  const snapshot = base();
+  for (const code of ["SOURCE_CONTINUATION_BUDGET_EXHAUSTED", "SOURCE_ZERO_YIELD_EARLY_STOP"]) {
+    snapshot.fullRun = { status: "PARTIAL", lastCode: code };
+    assert.equal(summarizeResearchFunnel(snapshot).termination.stopReason, code);
+  }
+  for (const fullRun of [null, { status: "SOURCE_RUNNING", lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED" }, { status: "PARTIAL", lastCode: "UNSUPPORTED_RAW_VALUE" }]) {
+    snapshot.fullRun = fullRun;
+    assert.equal(summarizeResearchFunnel(snapshot).termination.classification, "UNKNOWN");
+    assert.equal(summarizeResearchFunnel(snapshot).termination.stopReason, null);
+  }
 });
