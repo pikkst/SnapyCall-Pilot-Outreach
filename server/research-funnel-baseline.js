@@ -5,6 +5,13 @@ import { summarizeQualifiedEmailEvidence } from "./research-qualified-evidence.j
 
 const TERMINAL_INSPECTION = new Set(["REVIEW_REQUIRED", "NO_EMAIL", "BLOCKED", "UNCERTAIN"]);
 const ACCESS = new Set(["robots", "redirect", "dns", "http", "timeout", "content", "linked", "other"]);
+const TELEMETRY_ACTIONS = new Set([
+  "research.person-source.attempt.settled",
+  "research.full-run.stage.changed",
+  "research.full-run.zero-yield.stopped",
+  "research.full-run.qualified-target.reached",
+  "research.qualified-batch.item.processed",
+]);
 
 function metric(value, unit, denominator, source, reconstructable = value !== null) {
   return Object.freeze({ value, unit, denominator, source, reconstructable });
@@ -28,6 +35,7 @@ function failureCounts(audits) {
   const result = Object.fromEntries([...ACCESS].map(key => [key, 0]));
   let available = false;
   for (const event of audits) {
+    if (!TELEMETRY_ACTIONS.has(event?.action)) continue;
     const failures = event?.metadata?.sourceInspection?.accessFailures;
     if (!failures || typeof failures !== "object") continue;
     available = true;
@@ -41,7 +49,7 @@ function failureCounts(audits) {
 
 function inspectionAttempts(audits) {
   const rows = audits.map(event => event?.metadata?.sourceInspection)
-    .filter(value => value && typeof value === "object");
+    .filter((value, idx) => value && typeof value === "object" && TELEMETRY_ACTIONS.has(audits[idx]?.action));
   if (!rows.length || rows.some(row => !Number.isSafeInteger(row.attempted) || row.attempted < 0)) {
     return null;
   }
@@ -99,8 +107,9 @@ export function summarizeResearchFunnel(snapshot) {
   const sourceCompleted = jobs.filter(row => row?.status === "COMPLETED").length;
   const sourceAttempted = jobs.filter(row => Number.isSafeInteger(row?.attempts) && row.attempts > 0).length;
   const costs = Array.isArray(snapshot.spendReservations) ? snapshot.spendReservations : null;
-  const auditComplete = snapshot.auditCompleteness?.complete !== false;
-  const reservationComplete = snapshot.reservationCompleteness?.complete === true && sourceJobsComplete;
+  const auditComplete = snapshot.auditCompleteness?.complete === true;
+  const databaseComplete = snapshot.completeness?.complete === true;
+  const reservationComplete = snapshot.reservationCompleteness?.complete === true;
 
   const stages = Object.freeze({
     discoveryCalls: metric(discoveryCalls, "provider calls started", discoveryCalls, "ResearchCampaignRun.startedTasks", discoveryCalls !== null),
@@ -119,23 +128,46 @@ export function summarizeResearchFunnel(snapshot) {
   });
 
   const reasonCodes = Object.freeze({
-    sourceJobs: sourceJobsComplete ? countBy(jobs, "lastErrorCode") : null,
-    inspection: observationsComplete ? countBy(observations, "emailTriageCode") : null,
-    historicalAuditActions: auditComplete ? countBy(audits, "action") : null,
+    sourceJobs: sourceJobsComplete ? { counts: countBy(jobs, "lastErrorCode"), reconstructable: true } : null,
+    inspection: observationsComplete ? { counts: countBy(observations, "emailTriageCode"), reconstructable: true } : null,
+    historicalAuditActions: auditComplete ? { counts: countBy(audits, "action"), reconstructable: true } : null,
   });
   const accessibility = Object.freeze({
     counts: auditComplete && failures.available ? failures.counts : null,
     source: "AuditEvent.metadata.sourceInspection.accessFailures",
     reconstructable: auditComplete && failures.available,
+    instrumentationComplete: auditComplete,
+    databaseComplete,
     note: !auditComplete ? "Audit snapshot is truncated; access categories are unknown." : failures.available ? "Current allowlisted access-failure counters only; legacy events are unknown." : "No access-failure metadata was persisted; do not infer zeros.",
   });
   const missingReservations = snapshot.reservationCompleteness?.missing ?? null;
-  const cost = costs === null ? Object.freeze({ totalChargedCents: null, knownChargedCents: 0, unknownReservationCount: null, source: "ResearchSpendReservation rows not supplied", reconstructable: false, note: "Unknown or unreconciled cost is not zero." }) : Object.freeze({
-    totalChargedCents: reservationComplete && costs.every(row => Number.isSafeInteger(row?.chargedCents)) ? costs.reduce((sum, row) => sum + row.chargedCents, 0) : null,
-    knownChargedCents: costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.chargedCents) ? row.chargedCents : 0), 0),
-    unknownReservationCount: sourceJobsComplete && missingReservations !== null ? missingReservations + costs.filter(row => !Number.isSafeInteger(row?.chargedCents)).length : null,
+  const unknownReservationCount = sourceJobsComplete
+    ? (missingReservations ?? 0) + costs.filter(row => !Number.isSafeInteger(row?.chargedCents)).length
+    : null;
+  const reservedWorstCaseCents = costs === null ? null
+    : costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.reservedCents) ? row.reservedCents : 0), 0);
+  const knownChargedCents = costs === null ? 0
+    : costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.chargedCents) ? row.chargedCents : 0), 0);
+  const allChargedSafe = costs !== null && costs.every(row => Number.isSafeInteger(row?.chargedCents));
+  const allReservedSafe = costs !== null && costs.every(row => Number.isSafeInteger(row?.reservedCents));
+  const costReconstructable = reservationComplete && allChargedSafe;
+  const cost = costs === null ? Object.freeze({
+    reservedWorstCaseCents: null,
+    certifiedProviderCents: null,
+    totalChargedCents: null,
+    knownChargedCents: 0,
+    unknownReservationCount: null,
+    source: "ResearchSpendReservation rows not supplied",
+    reconstructable: false,
+    note: "Unknown or unreconciled cost is not zero.",
+  }) : Object.freeze({
+    reservedWorstCaseCents: allReservedSafe ? reservedWorstCaseCents : null,
+    certifiedProviderCents: null,
+    totalChargedCents: costReconstructable ? costs.reduce((sum, row) => sum + row.chargedCents, 0) : null,
+    knownChargedCents,
+    unknownReservationCount,
     source: "ResearchSpendReservation.chargedCents",
-    reconstructable: reservationComplete && costs.every(row => Number.isSafeInteger(row?.chargedCents)),
+    reconstructable: costReconstructable,
     note: !reservationComplete ? "Some source-job reservations were not returned; totalChargedCents is unknown." : costs.some(row => row?.chargedCents == null) ? "Some reservations are unreconciled; totalChargedCents is unknown." : "All supplied reservations have charged cents.",
   });
   // Persisted terminal evidence only; never infer a cause from a campaign status.

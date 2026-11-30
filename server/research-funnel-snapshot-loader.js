@@ -63,12 +63,12 @@ export async function loadResearchFunnelSnapshot(db, {
     await tx.$executeRaw`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
     await tx.$executeRaw`SET TRANSACTION READ ONLY`;
     const database = await checkAuditDatabase(tx, { environment, expectedDatabase, expectedRole });
-    if (!database.ok) return Object.freeze({ complete: false, code: database.code });
+    if (!database.ok) return Object.freeze({ complete: false, code: database.code, readOnly: false });
     // The read-only path deliberately uses the existing non-locking
     // membership contract. Write workflows retain FOR UPDATE fencing; a
     // repeatable-read diagnostic observes one consistent point-in-time view.
     if (!await requireWorkspaceMembership(tx, { workspaceId, userId: ownerId })) {
-      return Object.freeze({ complete: false, code: "WORKSPACE_ACCESS_REVOKED" });
+      return Object.freeze({ complete: false, code: "WORKSPACE_ACCESS_REVOKED", readOnly: false });
     }
 
     const campaign = await tx.researchCampaign.findFirst({
@@ -76,8 +76,8 @@ export async function loadResearchFunnelSnapshot(db, {
       select: { id: true, workspaceId: true, ownerId: true, status: true,
         targetCount: true, createdAt: true, updatedAt: true },
     });
-    if (!campaign) return Object.freeze({ complete: false, code: "CAMPAIGN_NOT_FOUND" });
-    if (!["COMPLETED", "PARTIAL"].includes(campaign.status)) return Object.freeze({ complete: false, code: "CAMPAIGN_NOT_TERMINAL" });
+    if (!campaign) return Object.freeze({ complete: false, code: "CAMPAIGN_NOT_FOUND", readOnly: false });
+    if (!["COMPLETED", "PARTIAL"].includes(campaign.status)) return Object.freeze({ complete: false, code: "CAMPAIGN_NOT_TERMINAL", readOnly: false });
 
     const observationsTotal = await tx.researchCampaignObservation.count({
       where: { campaignId, campaign: { workspaceId, ownerId } },
@@ -130,7 +130,10 @@ export async function loadResearchFunnelSnapshot(db, {
       take: MAX_RESERVATIONS + 1,
       select: { id: true, chargedCents: true, status: true, reservedCents: true },
     }) : [];
-    const reservationsComplete = reservationsTotal <= MAX_RESERVATIONS && spendReservations.length === reservationsTotal;
+    // Source-job truncation hides reservation references; incomplete source
+    // jobs invalidate source-reservation cost completeness.
+    const reservationsComplete = sourceJobsComplete && reservationsTotal <= MAX_RESERVATIONS &&
+      spendReservations.length === reservationsTotal;
     const reservationIdSet = new Set(spendReservations.map(row => row.id));
     const missingReservationCount = reservationIds.filter(id => !reservationIdSet.has(id)).length;
 
@@ -140,9 +143,12 @@ export async function loadResearchFunnelSnapshot(db, {
         take: MAX_BATCH_ITEMS + 1,
         select: { id: true, status: true, resultCode: true, candidateId: true } },
     } });
-    const itemsTotal = batch ? await tx.researchContactBatchItem.count({ where: { batchId: batch.id } }) : 0;
-    const itemsReturned = batch?.items?.length ?? 0;
-    const itemsComplete = itemsTotal <= MAX_BATCH_ITEMS && itemsReturned === itemsTotal;
+    const batchTotal = await tx.researchContactBatch.count({ where: { campaignId } });
+    const itemsTotal = batch?.items?.length ?? 0;
+    const itemsTotalAuthoritative = batch ? await tx.researchContactBatchItem.count({ where: { batchId: batch.id } }) : 0;
+    // Authoritative item total is the actual persisted count; returned count
+    // may be truncated. Completeness requires both bounds and full return.
+    const itemsComplete = batchTotal <= 1 && itemsTotalAuthoritative <= MAX_BATCH_ITEMS && itemsTotal === itemsTotalAuthoritative;
 
     const auditWhere = { action: { in: AUDIT_ACTIONS }, AND: [
       { metadata: { path: ["campaignId"], equals: campaignId } },
@@ -170,10 +176,11 @@ export async function loadResearchFunnelSnapshot(db, {
       spendReservations,
       reservationCompleteness: { complete: sourceJobsComplete && reservationsComplete && missingReservationCount === 0,
         requested: reservationsTotal, returned: spendReservations.length,
-        missing: missingReservationCount },
+        missing: sourceJobsComplete ? missingReservationCount : null },
       taskCompleteness: { complete: tasksComplete, total: tasksTotal, returned: tasks.length },
       sourceJobCompleteness: { complete: sourceJobsComplete, total: sourceJobsTotal, returned: sourceJobs.length },
-      batchCompleteness: { complete: itemsComplete, total: itemsTotal, returned: itemsReturned },
+      batchCompleteness: { complete: itemsComplete, total: itemsTotalAuthoritative,
+        returned: itemsTotal },
       auditCompleteness: { complete: auditTotal <= MAX_AUDITS &&
         auditRows.length === auditTotal, total: auditTotal,
         returned: auditRows.length },

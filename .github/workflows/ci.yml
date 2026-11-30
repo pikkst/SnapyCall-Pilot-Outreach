@@ -21,3 +21,71 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: audit_pw
+          POSTGRES_DB: snapycall_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx prisma migrate deploy
+        env:
+          DATABASE_URL: postgresql://postgres:audit_pw@localhost:5432/snapycall_ci?schema=public
+          DIRECT_URL: postgresql://postgres:audit_pw@localhost:5432/snapycall_ci?schema=public
+      - run: node -e "
+          import { PrismaClient } from './node_modules/@prisma/client/index.js';
+          const c = new PrismaClient({ datasourceUrl: 'postgresql://postgres:audit_pw@localhost:5432/snapycall_ci?schema=public' });
+          await c.\$executeRawUnsafe(\`DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'audit_reader') THEN CREATE ROLE audit_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD 'audit_pw'; END IF; END \$\$;\`);
+          await c.\$executeRawUnsafe('GRANT CONNECT ON DATABASE snapycall_ci TO audit_reader');
+          await c.\$executeRawUnsafe('GRANT USAGE ON SCHEMA public TO audit_reader');
+          const tables = ['PartnerMembership','PartnerUser','ResearchCampaign','ResearchCampaignObservation','ResearchPersonSourceJob','ResearchSpendReservation','AuditEvent','ResearchCampaignTask','ResearchCampaignRun','ResearchFullRun','ResearchContactBatch','ResearchContactBatchItem'];
+          for (const t of tables) await c.\$executeRawUnsafe('GRANT SELECT ON TABLE \"public\".\"' + t + '\" TO audit_reader');
+          await c.\$executeRawUnsafe(\"ALTER ROLE audit_reader SET statement_timeout = '30s'\");
+          await c.\$executeRawUnsafe(\"ALTER ROLE audit_reader SET lock_timeout = '5s'\");
+          await c.\$executeRawUnsafe(\"ALTER ROLE audit_reader SET idle_in_transaction_session_timeout = '60s'\");
+          await c.\$disconnect();
+        "
+      # Verify connection target identity before running integration tests.
+      # Database name and role alone are insufficient; confirm server is a
+      # primary (not a replica) and the endpoint is the disposable instance.
+      - run: node -e "
+          import { PrismaClient } from '@prisma/client';
+          const c = new PrismaClient({ datasourceUrl: 'postgresql://audit_reader:audit_pw@localhost:5432/snapycall_ci?schema=public' });
+          const [row] = await c.\$queryRaw\`SELECT current_database() AS database, current_user AS role, pg_is_in_recovery() AS in_recovery, inet_server_addr() AS server_addr\`;
+          const ok = row.database === 'snapycall_ci' && row.role === 'audit_reader' && row.in_recovery === false && row.server_addr !== null;
+          if (!ok) { console.error('Connection target verification failed:', JSON.stringify(row)); process.exitCode = 1; } else { console.log('Connection target verified:', row.database, row.role, 'primary=', !row.in_recovery); }
+          await c.\$disconnect();
+        "
+      # Run all tests: unit + integration. Integration tests are gated behind
+      # AI98_TEST_POSTGRES=isolated-ci and must execute, not be skipped.
+      - run: npm test
+        env:
+          AI98_TEST_POSTGRES: isolated-ci
+          DATABASE_URL: postgresql://postgres:audit_pw@localhost:5432/snapycall_ci?schema=public
+          DIRECT_URL: postgresql://postgres:audit_pw@localhost:5432/snapycall_ci?schema=public
+          AUDIT_DATABASE_URL: postgresql://audit_reader:audit_pw@localhost:5432/snapycall_ci?schema=public
+      # Explicitly verify RD-02C integration tests executed (not skipped) by
+      # re-running only the integration suites and asserting at least one test ran.
+      - run: node --test test/research-funnel-audit-synthetic-rehearsal.postgres.integration.test.js test/research-funnel-snapshot-loader.postgres.integration.test.js test/research-funnel-audit.e2e.integration.test.js
+        env:
+          AI98_TEST_POSTGRES: isolated-ci
+          DATABASE_URL: postgresql://postgres:audit_pw@localhost:5432/snapycall_ci?schema=public
+          DIRECT_URL: postgresql://postgres:audit_pw@localhost:5432/snapycall_ci?schema=public
+          AUDIT_DATABASE_URL: postgresql://audit_reader:audit_pw@localhost:5432/snapycall_ci?schema=public

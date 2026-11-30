@@ -37,8 +37,8 @@ test("counts historical and current reason codes separately and preserves scope"
   snapshot.sourceJobs.push({ status: "COMPLETED", attempts: 1, lastErrorCode: "SOURCE_ALL_PAGES_UNAVAILABLE", proposedSourceUrl: null });
   snapshot.observations[0].emailTriageCode = "LEGACY_NO_EMAIL";
   const result = summarizeResearchFunnel(snapshot);
-  assert.equal(result.reasonCodes.sourceJobs.SOURCE_ALL_PAGES_UNAVAILABLE, 1);
-  assert.equal(result.reasonCodes.inspection.LEGACY_NO_EMAIL, 1);
+  assert.equal(result.reasonCodes.sourceJobs.counts.SOURCE_ALL_PAGES_UNAVAILABLE, 1);
+  assert.equal(result.reasonCodes.inspection.counts.LEGACY_NO_EMAIL, 1);
   assert.deepEqual(result.workspaceScope, { workspaceId: "cmabcdefghijklmnopqrstu", ownerId: "cmabcdefghijklmnopqrstv" });
 });
 
@@ -53,7 +53,8 @@ test("unknown qualification, URL attempts, and review-pending batch items stay u
   const snapshot = base();
   snapshot.observations = Array.from({ length: 251 }, () => snapshot.observations[0]);
   snapshot.completeness = { complete: true, totalObservations: 251, returnedObservations: 251 };
-  snapshot.audits = [{ metadata: { sourceInspection: { attempted: 3 } } }];
+  snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
+  snapshot.audits = [{ action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3 } } }];
   snapshot.acceptedContacts = [{ status: "QUEUED" }, { status: "SAVED", resultCode: "CONTACT_SAVED_REVIEW_PENDING" }];
   const result = summarizeResearchFunnel(snapshot);
   assert.equal(result.stages.qualifiedEvidence.value, null);
@@ -100,7 +101,7 @@ test("truncated source jobs invalidate reconciled sampled costs and reason count
   const snapshot = base();
   snapshot.sourceJobCompleteness = { complete: false, total: 150, returned: 1 };
   snapshot.spendReservations = [{ chargedCents: 12 }];
-  snapshot.reservationCompleteness = { complete: true, requested: 1, returned: 1, missing: 0 };
+  snapshot.reservationCompleteness = { complete: false, requested: 1, returned: 1, missing: 0 };
   const report = summarizeResearchFunnel(snapshot);
   assert.equal(report.cost.totalChargedCents, null);
   assert.equal(report.cost.reconstructable, false);
@@ -120,4 +121,94 @@ test("termination projection distinguishes supported persisted reasons from unkn
     assert.equal(summarizeResearchFunnel(snapshot).termination.classification, "UNKNOWN");
     assert.equal(summarizeResearchFunnel(snapshot).termination.stopReason, null);
   }
+});
+
+test("conservative settlement distinguishes reserved worst-case from settled charged amount", () => {
+  const snapshot = base();
+  snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
+  snapshot.reservationCompleteness = { complete: true, requested: 1, returned: 1, missing: 0 };
+  snapshot.spendReservations = [
+    { reservedCents: 500, chargedCents: 300, status: "SETTLED" },
+    { reservedCents: 200, chargedCents: null, status: "RESERVED" },
+  ];
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.cost.reservedWorstCaseCents, 700);
+  assert.equal(result.cost.totalChargedCents, null);
+  assert.equal(result.cost.knownChargedCents, 300);
+  assert.equal(result.cost.certifiedProviderCents, null);
+  assert.equal(result.cost.reconstructable, false);
+  assert.equal(result.cost.unknownReservationCount, 1);
+});
+
+test("certified provider cost is never synthesized from internal ledger", () => {
+  const snapshot = base();
+  snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
+  snapshot.reservationCompleteness = { complete: true, requested: 1, returned: 1, missing: 0 };
+  snapshot.spendReservations = [{ reservedCents: 500, chargedCents: 425, status: "SETTLED" }];
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.cost.certifiedProviderCents, null);
+  assert.equal(result.cost.totalChargedCents, 425);
+  assert.equal(result.cost.reservedWorstCaseCents, 500);
+  assert.equal(result.cost.reconstructable, true);
+});
+
+test("incomplete reservations produce UNKNOWN cost", () => {
+  const snapshot = base();
+  snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
+  snapshot.reservationCompleteness = { complete: false, requested: 2, returned: 1, missing: 1 };
+  snapshot.spendReservations = [{ reservedCents: 500, chargedCents: 300, status: "SETTLED" }];
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.cost.totalChargedCents, null);
+  assert.equal(result.cost.reconstructable, false);
+  assert.equal(result.cost.unknownReservationCount, 1);
+  assert.equal(result.cost.note.includes("not returned"), true);
+});
+
+test("mixed legacy and current audit events do not produce falsely complete totals", () => {
+  const snapshot = base();
+  snapshot.auditCompleteness = { complete: true, total: 2, returned: 2 };
+  snapshot.audits = [
+    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: { http: 2, timeout: 1 } } } },
+    { action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3, accessFailures: { robots: 1 } } } },
+  ];
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.accessibility.counts.http, 2);
+  assert.equal(result.accessibility.counts.timeout, 1);
+  assert.equal(result.accessibility.counts.robots, 1);
+  assert.equal(result.accessibility.reconstructable, true);
+  assert.equal(result.reasonCodes.historicalAuditActions.counts["research.person-source.attempt.settled"], 1);
+  assert.equal(result.reasonCodes.historicalAuditActions.counts["research.full-run.zero-yield.stopped"], 1);
+});
+
+test("legacy audit events excluded from reducer do not inflate accessibility totals", () => {
+  const snapshot = base();
+  snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
+  snapshot.audits = [
+    { action: "legacy.crawl.attempt", metadata: { sourceInspection: { attempted: 100, accessFailures: { http: 50 } } } },
+    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: { http: 2 } } } },
+  ];
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.accessibility.counts.http, 2);
+  assert.equal(result.accessibility.reconstructable, true);
+});
+
+test("missing audit completeness metadata fails closed", () => {
+  const snapshot = base();
+  snapshot.audits = [{ action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3 } } }];
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.stages.urlInspectionAttempts.value, null);
+  assert.equal(result.accessibility.counts, null);
+  assert.equal(result.accessibility.reconstructable, false);
+  assert.equal(result.accessibility.instrumentationComplete, false);
+  assert.equal(result.reasonCodes.historicalAuditActions, null);
+});
+
+test("database complete does not imply instrumentation complete", () => {
+  const snapshot = base();
+  snapshot.completeness = { complete: true, totalObservations: 1, returnedObservations: 1 };
+  snapshot.audits = [{ action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3 } } }];
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.accessibility.databaseComplete, true);
+  assert.equal(result.accessibility.instrumentationComplete, false);
+  assert.equal(result.stages.urlInspectionAttempts.value, null);
 });
