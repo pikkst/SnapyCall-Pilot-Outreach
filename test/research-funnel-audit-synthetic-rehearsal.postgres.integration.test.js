@@ -6,6 +6,7 @@ import { loadResearchFunnelSnapshot } from "../server/research-funnel-snapshot-l
 import { preflightHistoricalFunnelAudit } from "../server/research-funnel-audit-preflight.js";
 import { summarizeResearchFunnel } from "../server/research-funnel-baseline.js";
 import { transitionFullRunStage } from "../server/research-full-run-stages.js";
+import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
 import { execFileSync } from "node:child_process";
 
 const integration = process.env.AI98_TEST_POSTGRES === "isolated-ci";
@@ -206,10 +207,13 @@ test(
   "synthetic zero-yield campaign: loader + reducer reproduce the known failure pattern",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyAuditFixtureConnections(writer, db);
+      await verifyAuditFixtureConnections(writer, db);
       const { campaign, workspace, user } = await createSyntheticCampaign(writer, nonce, 17);
 
       const scope = {
@@ -312,10 +316,12 @@ test(
   "synthetic positive control: named-email evidence qualifies without acceptance",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyAuditFixtureConnections(writer, db);
 
 
       const user = await writer.partnerUser.create({
@@ -401,10 +407,12 @@ test(
   "synthetic incomplete-data scenario leaves dependent metrics unknown",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyAuditFixtureConnections(writer, db);
 
 
       const user = await writer.partnerUser.create({
@@ -482,10 +490,12 @@ test(
   "truncated source jobs invalidate reservation completeness and cost",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyAuditFixtureConnections(writer, db);
 
       const user = await writer.partnerUser.create({
         data: { emailNormalized: `rd02c-trunc-${nonce}@example.org`, googleSub: `rd02c-trunc-${nonce}` },
@@ -570,10 +580,12 @@ test(
   "fully reconciled sampled reservations produce complete cost",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyAuditFixtureConnections(writer, db);
 
       const user = await writer.partnerUser.create({
         data: { emailNormalized: `rd02c-recon-${nonce}@example.org`, googleSub: `rd02c-recon-${nonce}` },
@@ -653,10 +665,12 @@ test(
   "missing spend reservation referenced by source job is unknown",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyAuditFixtureConnections(writer, db);
 
       const user = await writer.partnerUser.create({
         data: { emailNormalized: `rd02c-miss-${nonce}@example.org`, googleSub: `rd02c-miss-${nonce}` },
@@ -728,10 +742,12 @@ test(
   "contact batch completeness uses authoritative item count",
   { skip: !integration },
   async () => {
+    assertAuditFixtureUrls();
     const writer = new PrismaClient();
     const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
     const nonce = randomUUID().slice(0, 8);
     try {
+      await verifyAuditFixtureConnections(writer, db);
       const user = await writer.partnerUser.create({
         data: { emailNormalized: `rd02c-batch-${nonce}@example.org`, googleSub: `rd02c-batch-${nonce}` },
       });

@@ -4,14 +4,17 @@ import { PrismaClient } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { loadResearchFunnelSnapshot } from "../server/research-funnel-snapshot-loader.js";
 import { preflightHistoricalFunnelAudit } from "../server/research-funnel-audit-preflight.js";
+import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
 
 const integration = process.env.AI98_TEST_POSTGRES === "isolated-ci";
 
 test("PostgreSQL read-only snapshot accepts active membership and rejects revoked membership", { skip: !integration }, async () => {
+  assertAuditFixtureUrls();
   const db = new PrismaClient();
   const auditDb = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
   const nonce = randomUUID().slice(0, 8);
   try {
+    await verifyAuditFixtureConnections(db, auditDb);
     const user = await db.partnerUser.create({ data: {
       emailNormalized: `rd01b-${nonce}@example.org`, googleSub: `rd01b-${nonce}`,
     } });
@@ -100,10 +103,13 @@ test("PostgreSQL preflight rejects prohibited role memberships, outside-set colu
     await writer.$executeRawUnsafe('REVOKE INSERT ("id") ON TABLE "ResearchCampaign" FROM audit_reader');
 
     // Table ownership: audit_reader must not own any application table.
+    const [originalOwner] = await writer.$queryRawUnsafe(
+      `SELECT tableowner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'ResearchCampaignTask'`
+    );
     await writer.$executeRawUnsafe(`ALTER TABLE "ResearchCampaignTask" OWNER TO audit_reader`);
     const owned = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
     assert.equal(owned.code, "AUDIT_ROLE_NOT_RESTRICTED");
-    await writer.$executeRawUnsafe('ALTER TABLE "ResearchCampaignTask" OWNER TO postgres');
+    await writer.$executeRawUnsafe(`ALTER TABLE "ResearchCampaignTask" OWNER TO ${originalOwner.tableowner}`);
     // ALTER OWNER revokes explicit grants; restore SELECT surface.
     await writer.$executeRawUnsafe('GRANT SELECT ON TABLE "public"."ResearchCampaignTask" TO audit_reader');
 

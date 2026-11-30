@@ -61,18 +61,17 @@ export async function checkAuditDatabase(tx, selection) {
   const writePrivileges = await tx.$queryRawUnsafe(writePrivilegesSql);
   if (writePrivileges.some(row => row.can_write)) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
   // Write privileges outside the audit table set must not exist (table-level).
-  const outsideWritePrivilegesSql = `SELECT table_name, has_table_privilege(current_user, 'public.' || quote_ident(table_name), 'INSERT,UPDATE,DELETE,TRUNCATE') AS can_write FROM information_schema.tables WHERE table_schema = 'public'`;
+  // Reject both writes anywhere and SELECT on non-audit tables (fail-closed).
+  const outsideWritePrivilegesSql = `SELECT table_name, has_table_privilege(current_user, ('public.' || quote_ident(table_name))::regclass, 'INSERT,UPDATE,DELETE,TRUNCATE') AS can_write, has_table_privilege(current_user, ('public.' || quote_ident(table_name))::regclass, 'SELECT') AS can_select FROM information_schema.tables WHERE table_schema = 'public'`;
   const outsideWritePrivileges = await tx.$queryRawUnsafe(outsideWritePrivilegesSql);
-  if (outsideWritePrivileges.some(row => row.can_write)) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
-  // Column-level write privileges on ALL public tables must not exist.
-  const columnWriteSql = `SELECT table_name, column_name, has_column_privilege(current_user, 'public.' || quote_ident(table_name), column_name, 'INSERT,UPDATE') AS can_write FROM information_schema.columns WHERE table_schema = 'public'`;
-  const columnWriteRows = await tx.$queryRawUnsafe(columnWriteSql);
-  if (columnWriteRows.some((row) => row.can_write)) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
-  // Approved SELECT privilege surface: audit_reader must have SELECT on every audit table.
-  const selectPrivilegesSql = `SELECT table_name, has_table_privilege(current_user, 'public.' || quote_ident(table_name), 'SELECT') AS can_select FROM (VALUES ${valuesList()}) AS tables(table_name)`;
-  const selectPrivileges = await tx.$queryRawUnsafe(selectPrivilegesSql);
-  if (selectPrivileges.some(row => row.can_select !== true)) return Object.freeze({ ok: false, code: "AUDIT_SELECT_SURFACE_INCOMPLETE" });
+  if (outsideWritePrivileges.some(row => row.can_write || (row.can_select === true && !AUDIT_TABLES.includes(row.table_name)))) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
+  // Column-level privileges must be checked across the application schema.
+  // Reject both writes anywhere and SELECT on non-audit tables (fail-closed).
+  const auditTables = new Set(AUDIT_TABLES);
   const auditTablesLower = new Set(AUDIT_TABLES.map((t) => t.toLowerCase()));
+  const columnWriteSql = `SELECT table_name, column_name, has_column_privilege(current_user, ('public.' || quote_ident(table_name))::regclass, column_name, 'INSERT,UPDATE') AS can_write, has_column_privilege(current_user, ('public.' || quote_ident(table_name))::regclass, column_name, 'SELECT') AS can_select FROM information_schema.columns WHERE table_schema = 'public'`;
+  const columnWriteRows = await tx.$queryRawUnsafe(columnWriteSql);
+  if (columnWriteRows.some(row => row.can_write || (row.can_select === true && !auditTables.has(row.table_name)))) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
   // Table ownership must not exist (no ownership of application tables).
   const [ownership] = await tx.$queryRaw`SELECT count(*) AS owned_tables FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user`;
   if (!ownership || Number(ownership.owned_tables) > 0) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
@@ -88,6 +87,11 @@ export async function checkAuditDatabase(tx, selection) {
   const schemaCompatible = [...REQUIRED_SCHEMA].every(([table, required]) =>
     required.every(column => found.get(table.toLowerCase())?.includes(column)));
   if (!schemaCompatible) return Object.freeze({ ok: false, code: "AUDIT_SCHEMA_INCOMPATIBLE" });
+  // Approved SELECT privilege surface: audit_reader must have SELECT on every
+  // audit table (additive check, after Revision 3 privilege rejection checks).
+  const selectPrivilegesSql = `SELECT table_name, has_table_privilege(current_user, 'public.' || quote_ident(table_name), 'SELECT') AS can_select FROM (VALUES ${valuesList()}) AS tables(table_name)`;
+  const selectPrivileges = await tx.$queryRawUnsafe(selectPrivilegesSql);
+  if (selectPrivileges.some(row => row.can_select !== true)) return Object.freeze({ ok: false, code: "AUDIT_SELECT_SURFACE_INCOMPLETE" });
   return Object.freeze({ ok: true, database: identity.database, role: identity.role, schemaCompatible });
 }
 

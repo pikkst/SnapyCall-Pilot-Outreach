@@ -4,6 +4,7 @@ import { PrismaClient } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { loadResearchFunnelSnapshot } from "../server/research-funnel-snapshot-loader.js";
 import { summarizeResearchFunnel } from "../server/research-funnel-baseline.js";
+import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
 
 const integration = process.env.AI98_TEST_POSTGRES === "isolated-ci";
 const id = (suffix) => `cm${suffix.padEnd(20, "x")}`.slice(0, 24);
@@ -24,9 +25,11 @@ function evidenceSnapshot(kind) {
 }
 
 test("synthetic audit cohort produces sanitized, denominator-aware loader/reducer evidence", { skip: !integration }, async () => {
+  assertAuditFixtureUrls();
   const writer = new PrismaClient();
   const db = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
   try {
+    await verifyAuditFixtureConnections(writer, db);
     const nonce = randomUUID().slice(0, 8);
     const user = await writer.partnerUser.create({ data: { emailNormalized: `rd01d-${nonce}@example.org`, googleSub: `rd01d-${nonce}` } });
     const workspace = await writer.partner.create({ data: { name: `RD01D ${nonce}` } });

@@ -143,12 +143,9 @@ export async function loadResearchFunnelSnapshot(db, {
         take: MAX_BATCH_ITEMS + 1,
         select: { id: true, status: true, resultCode: true, candidateId: true } },
     } });
-    const batchTotal = await tx.researchContactBatch.count({ where: { campaignId } });
-    const itemsTotal = batch?.items?.length ?? 0;
-    const itemsTotalAuthoritative = batch ? await tx.researchContactBatchItem.count({ where: { batchId: batch.id } }) : 0;
-    // Authoritative item total is the actual persisted count; returned count
-    // may be truncated. Completeness requires both bounds and full return.
-    const itemsComplete = batchTotal <= 1 && itemsTotalAuthoritative <= MAX_BATCH_ITEMS && itemsTotal === itemsTotalAuthoritative;
+    const itemsTotal = batch ? await tx.researchContactBatchItem.count({ where: { batchId: batch.id } }) : 0;
+    const itemsReturned = batch?.items?.length ?? 0;
+    const itemsComplete = itemsTotal <= MAX_BATCH_ITEMS && itemsReturned === itemsTotal;
 
     const auditWhere = { action: { in: AUDIT_ACTIONS }, AND: [
       { metadata: { path: ["campaignId"], equals: campaignId } },
@@ -179,8 +176,7 @@ export async function loadResearchFunnelSnapshot(db, {
         missing: sourceJobsComplete ? missingReservationCount : null },
       taskCompleteness: { complete: tasksComplete, total: tasksTotal, returned: tasks.length },
       sourceJobCompleteness: { complete: sourceJobsComplete, total: sourceJobsTotal, returned: sourceJobs.length },
-      batchCompleteness: { complete: itemsComplete, total: itemsTotalAuthoritative,
-        returned: itemsTotal },
+      batchCompleteness: { complete: itemsComplete, total: itemsTotal, returned: itemsReturned },
       auditCompleteness: { complete: auditTotal <= MAX_AUDITS &&
         auditRows.length === auditTotal, total: auditTotal,
         returned: auditRows.length },

@@ -128,9 +128,9 @@ export function summarizeResearchFunnel(snapshot) {
   });
 
   const reasonCodes = Object.freeze({
-    sourceJobs: sourceJobsComplete ? { counts: countBy(jobs, "lastErrorCode"), reconstructable: true } : null,
-    inspection: observationsComplete ? { counts: countBy(observations, "emailTriageCode"), reconstructable: true } : null,
-    historicalAuditActions: auditComplete ? { counts: countBy(audits, "action"), reconstructable: true } : null,
+    sourceJobs: sourceJobsComplete ? countBy(jobs, "lastErrorCode") : null,
+    inspection: observationsComplete ? countBy(observations, "emailTriageCode") : null,
+    historicalAuditActions: auditComplete ? countBy(audits, "action") : null,
   });
   const accessibility = Object.freeze({
     counts: auditComplete && failures.available ? failures.counts : null,

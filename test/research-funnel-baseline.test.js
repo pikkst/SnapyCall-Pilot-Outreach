@@ -37,8 +37,8 @@ test("counts historical and current reason codes separately and preserves scope"
   snapshot.sourceJobs.push({ status: "COMPLETED", attempts: 1, lastErrorCode: "SOURCE_ALL_PAGES_UNAVAILABLE", proposedSourceUrl: null });
   snapshot.observations[0].emailTriageCode = "LEGACY_NO_EMAIL";
   const result = summarizeResearchFunnel(snapshot);
-  assert.equal(result.reasonCodes.sourceJobs.counts.SOURCE_ALL_PAGES_UNAVAILABLE, 1);
-  assert.equal(result.reasonCodes.inspection.counts.LEGACY_NO_EMAIL, 1);
+  assert.equal(result.reasonCodes.sourceJobs.SOURCE_ALL_PAGES_UNAVAILABLE, 1);
+  assert.equal(result.reasonCodes.inspection.LEGACY_NO_EMAIL, 1);
   assert.deepEqual(result.workspaceScope, { workspaceId: "cmabcdefghijklmnopqrstu", ownerId: "cmabcdefghijklmnopqrstv" });
 });
 
@@ -176,8 +176,8 @@ test("mixed legacy and current audit events do not produce falsely complete tota
   assert.equal(result.accessibility.counts.timeout, 1);
   assert.equal(result.accessibility.counts.robots, 1);
   assert.equal(result.accessibility.reconstructable, true);
-  assert.equal(result.reasonCodes.historicalAuditActions.counts["research.person-source.attempt.settled"], 1);
-  assert.equal(result.reasonCodes.historicalAuditActions.counts["research.full-run.zero-yield.stopped"], 1);
+  assert.equal(result.reasonCodes.historicalAuditActions["research.person-source.attempt.settled"], 1);
+  assert.equal(result.reasonCodes.historicalAuditActions["research.full-run.zero-yield.stopped"], 1);
 });
 
 test("legacy audit events excluded from reducer do not inflate accessibility totals", () => {
