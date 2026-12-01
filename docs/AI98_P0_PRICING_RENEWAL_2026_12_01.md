@@ -61,3 +61,22 @@ For the first route, 100 reserved attempts cost at most $3 under the modeled con
 - Separate Founder merge, deployment, historical data access and paid execution authorization required. No migration expected. RD-03/RD-04 remain held.
 
 **Current decision:** implementation staged; NO-GO activation/merge until external billing/account evidence is verified. Public published rates are not account-specific proof.
+
+## 5. Priority activation evidence — 2026-12-01
+
+Founder priority: restore only the existing low-cost Tavily + Gemini route first. OpenAI and Anthropic candidates stay disabled; Gemini 2.5 stays retired. No alternative provider integration is needed for this recovery.
+
+### Tavily control-plane evidence
+
+Owner-provided dashboard screenshot on 2026-12-01 shows Researcher, 0/1,000 credits used, Pay as you go OFF, and an existing key. Tavily's [billing and usage FAQ](https://help.tavily.com/articles/8298987937-billing-credits-usage-limits) confirms the free-plan hard stop without paid overage and one credit per Basic search. This closes the account-plan/cap question for the shown account, not the identity of the deployed credential. Operator must confirm the Render TAVILY_API_KEY is from that account and the existing enablement/account-cap flags accurately attest it. Do not copy the screenshot, API key, or personal account identifiers into the repository. No paid overage or new key is required.
+
+### Gemini documented request and billing evidence
+
+- [Exact model](https://aistudio.google.com/docs/models/gemini-3-flash-preview): text output and model limits above the existing 16,384 input / 2,048 output application caps.
+- [Standard pricing](https://aistudio.google.com/docs/pricing#gemini-3-flash-preview): $0.50 per million text input tokens, $3.00 per million output tokens including thinking; no changed rate in the proposed window as of review date.
+- [GenerateContent thinking guide](https://aistudio.google.com/docs/thinking?generate-content=true#thinking-levels): minimal is supported for this exact model, and the guide's token-limit note covers combined thinking and visible output. [Billing FAQ](https://aistudio.google.com/docs/billing#is-gettokens-billed) states token-count requests are not billed. The [Google developer forum REST clarification](https://discuss.ai.google.dev/t/gemini-api-counttokens/188451) corroborates that countTokens is the relevant REST endpoint. The adapter sends one text-only countTokens preflight and at most one non-streaming generation, no grounding/tools/cache, no replay. Published contract evidence supports the 3-cent conservative reservation, not an actual invoice or proof of current account entitlement.
+- Google AI Studio account could not be inspected with available browser permissions. Existing BYOK key/project access, applicable standard billing/data-use terms, and the deployed Tavily key-to-account binding remain operator verification items. Do not claim a current provider execution from historical successful campaigns or model catalog availability alone.
+
+### Remaining single-route release gate
+
+Obtain operator confirmation of the deployed Tavily key's account binding (Researcher, PAYG off) and current Gemini key/project entitlement for the exact text-only standard model with appropriate data-use terms. A metadata/countTokens check is optional non-generation evidence; it does not prove generation success or invoice reconciliation. No paid inference or contact collection is authorized by this document. Then, on this existing PR, enable only the December Tavily/Gemini candidate, preserve all historic windows and existing credential/account-cap/approval gates, update the pending-state tests to positive-window/expiry and stale-approval negatives, run exact-HEAD CI, and seek CTO review and separate merge/deploy approval. First live research smoke requires a separately approved bounded budget and scope.
