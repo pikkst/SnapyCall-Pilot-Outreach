@@ -4,7 +4,8 @@ import { REVIEWED_RESEARCH_TIME, useReviewedResearchClock } from "./helpers/revi
 useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { requireResearchPriceEnvelope, ResearchPricingUnavailable,
-  researchPriceReadiness, calculateBoundedWorstCaseCents , calculateResearchPricePolicyCeilingCents
+  researchPriceReadiness, calculateBoundedWorstCaseCents, calculateResearchPricePolicyCeilingCents,
+  researchPricePolicyRegistry
 } from "../server/research-price-policy.js";
 
 test("only Claude Sonnet 4.6 has a dated server-authorized bounded pricing envelope", () => {
@@ -486,4 +487,60 @@ test("approved tariffs fail closed at the exact expiry boundary and afterwards",
   } finally {
     mock.timers.setTime(REVIEWED_RESEARCH_TIME);
   }
+});
+
+test("December candidates retain exact reviewed monetary bounds but are not dispatchable", () => {
+  const cases = [
+    ["anthropic:claude-sonnet-4-6", "anthropic-sonnet-4-6-web-search-2026-12-01", 400, 308],
+    ["openai:gpt-4.1-mini", "openai-gpt-4.1-mini-web-search-2026-12-01", 150, 47],
+    ["gemini:gemini-3-flash-preview", "tavily-basic-gemini3-flash-preview-2026-12-01", 3, 3],
+  ];
+  try {
+    for (const [key, version, reserve, modeled] of cases) {
+      const [provider, model] = key.split(":");
+      const [historical, pending] = researchPricePolicyRegistry[key];
+      assert.equal(historical.expiresAt, "2026-12-01T00:00:00Z");
+      assert.equal(pending.validFrom, historical.expiresAt);
+      assert.equal(pending.expiresAt, "2027-01-01T00:00:00Z");
+      assert.equal(pending.priceVersion, version);
+      assert.notEqual(pending.priceVersion, historical.priceVersion);
+      assert.equal(pending.billingContractVersion, historical.billingContractVersion);
+      assert.equal(pending.enforcementReady, false);
+      assert.equal(pending.worstCaseCents, reserve);
+      assert.equal(calculateResearchPricePolicyCeilingCents(pending), modeled);
+      assert.ok(Object.isFrozen(pending));
+      mock.timers.setTime(Date.parse(historical.expiresAt) - 1);
+      const old = requireResearchPriceEnvelope({ provider, model });
+      assert.equal(old.priceVersion, historical.priceVersion);
+      // The returned Date is detached from the immutable server registry.
+      old.expiresAt.setUTCFullYear(2099);
+      assert.equal(requireResearchPriceEnvelope({ provider, model }).expiresAt.toISOString(),
+        "2026-12-01T00:00:00.000Z");
+      for (const instant of [pending.validFrom, "2026-12-15T00:00:00Z",
+        "2026-12-31T23:59:59.999Z", pending.expiresAt]) {
+        mock.timers.setTime(Date.parse(instant));
+        assert.throws(() => requireResearchPriceEnvelope({ provider, model,
+          enforcementReady: true, priceVersion: version,
+          expiresAt: new Date("2099-01-01") }), ResearchPricingUnavailable);
+        assert.deepEqual(researchPriceReadiness({ setting: { provider, model },
+          enabled: true, remainingCents: 100_000 }), {
+          provider, model, pricingStatus: "MODEL_PRICING_UNAVAILABLE",
+          worstCaseCents: null, enforcedForPaidSearch: false,
+        });
+      }
+    }
+    const openai = researchPricePolicyRegistry["openai:gpt-4.1-mini"][1];
+    assert.equal(openai.usageLimits.maxInputTokens, 1_071_576);
+    assert.equal(openai.usageLimits.maxSearchRequests, 3);
+    const gemini = researchPricePolicyRegistry["gemini:gemini-3-flash-preview"][1];
+    assert.equal(gemini.retrieval.maxRequests, 1);
+    assert.equal(gemini.textModel.maxInputTokens, 16_384);
+    assert.equal(gemini.textModel.maxOutputTokens, 2048);
+    assert.equal(researchPricePolicyRegistry["gemini:gemini-2.5-flash"].length, 1);
+    mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
+    for (const model of ["gemini-2.5-flash", "gemini-3.5-flash-lite"]) {
+      assert.throws(() => requireResearchPriceEnvelope({ provider: "gemini", model }),
+        ResearchPricingUnavailable);
+    }
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
 });

@@ -1,11 +1,13 @@
-import test from "node:test";
-import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
+import test, { mock } from "node:test";
+import { REVIEWED_RESEARCH_TIME, useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
 
 useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { runOneCampaignTask, ResearchWorkerPreflightError,
   calculateCampaignVerifiedSpendCents, resolveCampaignResearchExecution
 } from "../server/research-campaign-worker.js";
+
+import { ResearchPricingUnavailable } from "../server/research-price-policy.js";
 
 const campaignId = "cmabcdefghijklmnopqrstu";
 const workspaceId = "cmabcdefghijklmnopqrstv";
@@ -666,4 +668,25 @@ test("Gemini 3 refuses disabled account flag even with a valid stored key", asyn
   assert.ok(!events.includes("money-reserved"));
   assert.ok(!events.includes("task-claimed"));
   assert.ok(!events.includes("provider-called"));
+});
+
+test("pending December tariffs and retired Gemini 2.5 block discovery before key decryption or reservation", async () => {
+  try {
+    mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
+    for (const [provider, model] of [["anthropic", "claude-sonnet-4-6"],
+      ["openai", "gpt-4.1-mini"], ["gemini", "gemini-3-flash-preview"],
+      ["gemini", "gemini-2.5-flash"]]) {
+      let touches = 0;
+      const forbidden = async () => { touches++; throw new Error("Must not dispatch or reserve"); };
+      const db = { aiSetting: { findUnique: async () => ({
+        provider, model, encryptedApiKey: "synthetic-only",
+      }) }, $transaction: forbidden };
+      await assert.rejects(() => runOneCampaignTask(db, input, {
+        search: forbidden, decrypt: forbidden,
+        tavilyApiKey: "tvly-synthetic-test-key", tavilyEnabled: true,
+        accountCapVerified: true,
+      }), ResearchPricingUnavailable);
+      assert.equal(touches, 0);
+    }
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
 });

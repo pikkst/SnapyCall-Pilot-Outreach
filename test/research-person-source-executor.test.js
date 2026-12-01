@@ -1,5 +1,5 @@
-import test from "node:test";
-import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
+import test, { mock } from "node:test";
+import { REVIEWED_RESEARCH_TIME, useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
 
 useReviewedResearchClock();
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { claimPersonSourceJob, proposedPersonSource, personSourceSearchQuery,
   from "../server/research-person-source-executor.js";
 import { personSourceFingerprint } from "../server/research-person-source-queue.js";
 import { personSourceJobSnapshot } from "../server/research-person-source-approval.js";
-import { requireResearchPriceEnvelope } from "../server/research-price-policy.js";
+import { requireResearchPriceEnvelope, ResearchPricingUnavailable } from "../server/research-price-policy.js";
 
 const scope = {
   campaignId: "cmabcdefghijklmnopqrstu",
@@ -457,4 +457,23 @@ test("source access signal requires settled, documented failures and minimum sam
     .observationId, "z-alt", "two of four inaccessible results do not reach threshold");
   assert.equal(selectNextPersonSourceJob([...pending, ...failures])
     .observationId, "a-shared", "four confirmed failures justify a limited demotion");
+});
+
+test("pending renewal cannot reserve a person-source job through the direct claim path", async () => {
+  try {
+    mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
+    for (const [provider, model] of [["anthropic", "claude-sonnet-4-6"],
+      ["openai", "gpt-4.1-mini"], ["gemini", "gemini-3-flash-preview"],
+      ["gemini", "gemini-2.5-flash"]]) {
+      let transactions = 0;
+      const db = { $transaction: async () => {
+        transactions++;
+        throw new Error("Pending pricing must not claim or reserve");
+      } };
+      await assert.rejects(() => claimPersonSourceJob(db, {
+        ...scope, provider, model,
+      }), ResearchPricingUnavailable);
+      assert.equal(transactions, 0);
+    }
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
 });

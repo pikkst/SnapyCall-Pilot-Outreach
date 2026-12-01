@@ -1,6 +1,6 @@
 # AI98 P0 — December 2026 pricing and model lifecycle review
 
-**Status:** Proposed decision record; NOT dispatch authorization.  
+**Status:** Founder approved candidate envelopes and expiry on 2026-12-01; implementation staged, all three candidates disabled pending account/billing evidence. NOT dispatch authorization.  
 **Reviewed on:** 2026-12-01  
 **Baseline:** `0e234295949f64307588ee82c1b0cb6cca8715ce` (RD-02C merged and deployed to the authorized public pilot/staging service).  
 **Related:** #98, #201, [expiry remediation](AI98_RD02C_PRICING_EXPIRY_REMEDIATION.md).
@@ -9,7 +9,7 @@
 
 Restore the lowest-cost existing bounded Tavily + Gemini 3 Flash Preview route first, subject to the existing owner/operator account prerequisites and confirmation of the exact model and billing bounds. Do not silently renew Gemini 2.5 Flash. The remaining two native search routes can be renewed on a short, separately approved validity window once their billing caps are confirmed.
 
-This document changes no executable code, active registry, owner budget, database, provider key, feature flag or sending permission. No paid calls were made; public documentation and repository code are evidence, not account-specific entitlement or invoice certification.
+The implementation adds disabled candidate windows in the existing exact-model price registry; no tariff is currently dispatchable. No owner budget, database, provider key, feature flag or sending permission is changed. No paid calls were made; public documentation and repository code are evidence, not account-specific entitlement or invoice certification.
 
 ## 1. Verified published rates and model lifecycle
 
@@ -30,16 +30,16 @@ Official sources consulted 2026-12-01:
 
 ## 2. Code-confirmed request contracts
 
-`server/research-price-policy.js` remains the sole approved registry. `requireResearchPriceEnvelope()` rejects expired or unapproved tariffs. The current registry expires all four at 2026-12-01T00:00:00Z.
+`server/research-price-policy.js` remains the sole approved registry. `requireResearchPriceEnvelope()` rejects expired or unapproved tariffs. The four November registry windows still expire at 2026-12-01T00:00:00Z. The three December candidate windows start at that boundary, are disabled, and end at 2027-01-01T00:00:00Z. Gemini 2.5 has no successor window.
 
 - **Tavily + Gemini:** `server/research-provider-adapters.js` builds exactly one Basic retrieval with auto parameters, answer, raw content and images disabled. The bounded text route has an exact model check, trusted countTokens preflight (16,384 input tokens), minimal thinking and 2,048 max output tokens. `server/research-campaign-worker.js` requires the existing operator-owned Tavily key, enablement and account-cap verification before dispatch; `server/research-person-source-executor.js` uses the existing authorization and reservation contracts. Retain all these gates. Google billing FAQ describes GetTokens as unbilled; verify applicability to the exact REST countTokens method and that input counting/combined thinking+output cap is still applicable to this account/model before approval. Do not infer free generation or account entitlement from public pricing.
 - **OpenAI:** `searchWithOpenAI()` sends Responses web_search (non-preview), max_tool_calls=3 and max_output_tokens=3200. The official request contract limits total built-in calls. Public model context is 1,047,576, while the old policy assumes 1,024,000 (nominal 1M + 24k fixed search content). Conservative renewal candidate: model context plus all three fixed search token blocks = 1,071,576 input tokens, without assuming these blocks are excluded from context. Existing $1.50 reserve remains above the recomputed ceiling. Confirm aggregate billable input and tool-call units, standard tier only; if not bounded, retain HOLD.
 - **Anthropic:** `server/ai-research.js` sends Messages API web_search_20250305 with max_uses=3, max_tokens=3200. Published context is 1M at standard token rates; web search charges $10/1,000 plus content tokens. Confirm total billable input scope across the single request (including search-generated content and any internal iterations), standard rates and no premium. Do not use nominal context alone as proof of aggregate billing cap.
 - **Gemini 2.5:** native adapter sends google_search and thinkingBudget:0 for this model; this is not a reviewed Gemini 3.5 Flash-Lite payload or billing contract. Preserve expired old entry for historical evidence/tests, never renew it or silently substitute the recommended replacement. New model support is separate engineering work, with new pricing and owner approval.
 
-## 3. Candidate monetary envelopes (not approved)
+## 3. Candidate monetary envelopes (Founder-approved values, activation pending)
 
-Use the existing BigInt integer-ceiling math. Do not rely on free credits, estimated yield, or provider response telemetry for refunds. Candidate validity ends **2027-01-01T00:00:00Z**, a proposed 30-day review window that precedes the announced OpenAI retirement; owner/CTO must explicitly approve it and recheck source evidence before activation.
+Use the existing BigInt integer-ceiling math. Do not rely on free credits, estimated yield, or provider response telemetry for refunds. Founder approved candidate validity ending **2027-01-01T00:00:00Z**, preceding the announced OpenAI retirement. This does not certify unresolved billing bounds or account entitlement. CTO must review the evidence before any activation.
 
 | Route | Modeled amount | Proposed reserve cents | Proposed priceVersion | Existing billingContractVersion |
 | --- | ---: | ---: | --- | --- |
@@ -50,19 +50,14 @@ Use the existing BigInt integer-ceiling math. Do not rely on free credits, estim
 
 For the first route, 100 reserved attempts cost at most $3 under the modeled contract; the other two reserve $150/$400 respectively. These are application reservation envelopes, not actual invoiced amounts, guaranteed source yields, or approval of 100 billable calls. Do not increase per-campaign or per-owner limits, provider calls, quotas, or source collection scope. Retain existing billingContractVersion only when the exact billing contract is confirmed unchanged; version it separately if semantics change.
 
-## 4. Implementation gate after explicit approval
+## 4. Implementation and remaining activation gate
 
-1. Confirm exact accounts/model entitlement, standard billing, rate/usage bounds, and operator Tavily account cap using trusted control-plane evidence without exposing credentials. No paid call for this check unless separately authorized. Where an enforceable billing ceiling cannot be established, leave the affected tariff expired.
-2. Update only the authorized exact registry entries, with new version and approved expiry. Maintain current fail-closed wall-clock enforcement; do not extend historical approval expiries, rewrite approvals, bypass priceVersion equality, or silently replay historical attempts. Existing old approvals remain immutable and cannot authorize new-price dispatch.
-3. Reconcile test-only fixtures and date clocks to the approved tariff version. Keep historical contract tests for Gemini 2.5 and expiry, explicit old-versus-new priceVersion rejection, boundary rejection and absence of paid calls when authorization/cap fails. Do not simply replace expected values to hide runtime defects. Preserve settlement semantics and no automatic fallback.
-4. Verify canonical worker/approval/continuation/full-run paths, exact model allowlists and UI readiness. Existing synthetic PostgreSQL suite and main CI must pass with 0 integration skips in the dedicated workflow. HTTP smoke must check real-clock readiness. No new migration is expected for unchanged registry shapes.
-5. CTO reviews exact implementation HEAD and test evidence. Separate Founder merge and deployment authorization. Real-data audit and any paid smoke require their own scope and approval.
+- Founder confirmed all three candidate envelopes and expiry; Gemini 2.5 Flash stays blocked.
+- The existing registry now contains immutable dated versions per exact provider/model. The resolver selects exactly one current window, applies the existing enforcementReady and cost ceiling checks, and never falls back to expired or disabled records. Original November windows and version identifiers are unchanged, preserving historical test and settlement contracts. Date values are stored as immutable strings and the existing Date-valued envelope is returned as a detached object. There is no environment/browser override, separate dispatch registry, or new API.
+- Candidate enforcementReady remains false for all three: no connected provider billing/entitlement console evidence is available, and aggregate native search input caps / Gemini countTokens and combined output billing bounds are not independently certified for the actual accounts. No assertion of verification was manufactured.
+- Tests validate the actual candidate values against the existing integer ceiling functions, exact date boundaries, refusal of forged caller approval, no preflight reservations or key decryption, immutable old/new version fencing, and Gemini 2.5 / replacement denial. Historical test clock is unchanged because old windows are still historical, not renewed.
+- Existing Tavily operator credential/enablement/account-cap gates, workspace/owner, quotas, budget, approvals, conservative settlement and no-replay contracts remain unchanged.
+- Before enabling any candidate, attach trusted account/model and cap evidence and close the unresolved billing contract conditions in section 2. Then change only the reviewed candidate enforcementReady state (and contract/version if evidence requires correction), add positive renewed-window and negative expiry/version/account-gate tests, reconcile the explicit pending-state tests with the accepted policy, rerun exact-HEAD CI, and obtain CTO review. Do not authorize renewal if proof is incomplete. Do not retroactively alter historical approvals.
+- Separate Founder merge, deployment, historical data access and paid execution authorization required. No migration expected. RD-03/RD-04 remain held.
 
-## 5. Pending decisions
-
-- Approve conditional renewal of the three exact existing routes, or only the low-cost Tavily + Gemini route.
-- Approve proposed expiry or select a shorter reviewed window.
-- Confirm account-specific entitlement/cap evidence, unresolved aggregate billing bounds and exact countTokens/combined output cap. If unavailable, keep corresponding route fail-closed.
-- Keep Gemini 2.5 Flash blocked; schedule a separately reviewed Gemini 3.5 Flash-Lite migration and GPT-4.1 mini successor assessment before its retirement.
-
-RD-02C historical real-data execution remains separately held. RD-03/RD-04 implementation remains gated by the historical audit. No paid benchmark, outreach sending, deployment or provider migration is authorized here.
+**Current decision:** implementation staged; NO-GO activation/merge until external billing/account evidence is verified. Public published rates are not account-specific proof.

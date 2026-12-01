@@ -1,5 +1,5 @@
-import test from "node:test";
-import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
+import test, { mock } from "node:test";
+import { REVIEWED_RESEARCH_TIME, useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
 
 useReviewedResearchClock();
 import assert from "node:assert/strict";
@@ -7,6 +7,7 @@ import { approveCampaignRun, reserveApprovedRunCall, finishApprovedRunTask,
   validateCampaignRunApproval, stopApprovedCampaignRun, ApprovedRunBlocked }
   from "../server/research-campaign-run-approval.js";
 import { tickApprovedCampaignRun } from "../server/research-approved-runner.js";
+import { researchPricePolicyRegistry, ResearchPricingUnavailable } from "../server/research-price-policy.js";
 
 const campaignId = "cmabcdefghijklmnopqrstu";
 const workspaceId = "cmabcdefghijklmnopqrstv";
@@ -398,4 +399,44 @@ test("expanded approval cap accepts 250 calls while still enforcing explicit spe
     maxTasks: 250, maxWorstCaseCents: 50001,
     confirmConservativeBudget: true, confirmNoAutomaticRetry: true,
   }), TypeError);
+});
+
+test("December pending tariffs cannot create new spending approvals", async () => {
+  try {
+    mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
+    for (const [provider, model] of [["anthropic", "claude-sonnet-4-6"],
+      ["openai", "gpt-4.1-mini"], ["gemini", "gemini-3-flash-preview"],
+      ["gemini", "gemini-2.5-flash"]]) {
+      let transactions = 0;
+      const db = { aiSetting: { findUnique: async () => ({ provider, model }) },
+        $transaction: async () => { transactions++; throw new Error("Must not approve"); } };
+      await assert.rejects(() => approveCampaignRun(db, {
+        campaignId, workspaceId, ownerId, input: limits,
+      }), ResearchPricingUnavailable);
+      assert.equal(transactions, 0);
+    }
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
+});
+
+test("existing approved runs cannot reserve against a December tariff version", async () => {
+  for (const key of ["anthropic:claude-sonnet-4-6", "openai:gpt-4.1-mini",
+    "gemini:gemini-3-flash-preview"]) {
+    const [provider, model] = key.split(":");
+    const [historical, pending] = researchPricePolicyRegistry[key];
+    let writes = 0;
+    const tx = {
+      researchCampaignRun: {
+        findUnique: async () => ({ ...fakeRun, provider, model,
+          priceVersion: historical.priceVersion, worstCasePerCallCents: historical.worstCaseCents }),
+        updateMany: async () => { writes++; throw new Error("Must not reserve stale approval"); },
+      },
+      researchCampaignTask: { count: async () => 0 },
+    };
+    // This is a lower-level synthetic fencing test only. Production preflight
+    // will not return the disabled pending policy.
+    await assert.rejects(() => reserveApprovedRunCall(tx, {
+      campaignId, workspaceId, ownerId, provider, model, price: pending,
+    }), error => error instanceof ApprovedRunBlocked && error.code === "RUN_PRICE_OR_MODEL_CHANGED");
+    assert.equal(writes, 0);
+  }
 });
