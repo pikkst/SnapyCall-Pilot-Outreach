@@ -1,96 +1,162 @@
-// A verified, server-owned price ceiling is mandatory before any billable
-// research call. The registry is intentionally empty until #44 is complete:
-// request quotas and saved USD preferences are not monetary enforcement.
-const approvedResearchPrices = Object.freeze({
-  // Explicit pilot approval: Claude's basic server-side web-search tool
-  // enforces max_uses=3; Sonnet 4.6 has a 1M-token context and a bounded
-  // 3,200-token response. Rates: USD 3 / 1M input, USD 15 / 1M output,
-  // USD 10 / 1,000 web searches (Anthropic official pricing, 2026-11-16).
-  // No caching, batch, or geography premium is requested by this adapter.
-  // Reserve USD 4.00 per attempt, conservatively above USD 3.08 modeled
-  // worst-case. Actual API usage is NOT sufficiently certified to refund.
-  "anthropic:claude-sonnet-4-6": Object.freeze({
-    provider: "anthropic",
-    enforcementReady: true,
-    priceVersion: "anthropic-sonnet-4-6-web-search-2026-11-16",
-    expiresAt: new Date("2026-12-01T00:00:00Z"),
-    billingContractVersion: "anthropic-web-search-20250305-v1",
-    worstCaseCents: 400,
-    pricing: Object.freeze({
-      billingUnit: "search_requests",
-      inputCentsPerMillion: 300,
-      outputCentsPerMillion: 1500,
-      searchCentsPerThousand: 1000,
+// One server-owned registry of exact provider/model tariffs. Historical
+// windows retain their original price versions and expiry; pending windows
+// are NOT dispatchable until their billing and account evidence is reviewed.
+// ISO strings keep the frozen registry immutable (Date objects are mutable).
+// No caller-supplied price, environment override or fallback can enable a
+// pending tariff. The existing enforcementReady gate remains authoritative.
+export const researchPricePolicyRegistry = Object.freeze({
+  "anthropic:claude-sonnet-4-6": Object.freeze([
+    Object.freeze({
+      provider: "anthropic",
+      enforcementReady: true,
+      priceVersion: "anthropic-sonnet-4-6-web-search-2026-11-16",
+      expiresAt: "2026-12-01T00:00:00Z",
+      billingContractVersion: "anthropic-web-search-20250305-v1",
+      worstCaseCents: 400,
+      pricing: Object.freeze({
+        billingUnit: "search_requests",
+        inputCentsPerMillion: 300,
+        outputCentsPerMillion: 1500,
+        searchCentsPerThousand: 1000,
+      }),
+      usageLimits: Object.freeze({
+        maxInputTokens: 1_000_000,
+        maxOutputTokens: 3200,
+        maxSearchRequests: 3,
+      }),
     }),
-    usageLimits: Object.freeze({
-      maxInputTokens: 1_000_000,
-      maxOutputTokens: 3200,
-      maxSearchRequests: 3,
+    // Founder approved candidate envelope; account/billing verification pending.
+    Object.freeze({
+      provider: "anthropic",
+      enforcementReady: false,
+      priceVersion: "anthropic-sonnet-4-6-web-search-2026-12-01",
+      validFrom: "2026-12-01T00:00:00Z",
+      expiresAt: "2027-01-01T00:00:00Z",
+      billingContractVersion: "anthropic-web-search-20250305-v1",
+      worstCaseCents: 400,
+      pricing: Object.freeze({
+        billingUnit: "search_requests",
+        inputCentsPerMillion: 300,
+        outputCentsPerMillion: 1500,
+        searchCentsPerThousand: 1000,
+      }),
+      usageLimits: Object.freeze({
+        maxInputTokens: 1_000_000,
+        maxOutputTokens: 3200,
+        maxSearchRequests: 3,
+      }),
     }),
-  }),
-  "openai:gpt-4.1-mini": Object.freeze({
-    provider: "openai",
-    enforcementReady: true,
-    priceVersion: "openai-gpt-4.1-mini-web-search-2026-11-16",
-    expiresAt: new Date("2026-12-01T00:00:00Z"),
-    billingContractVersion: "openai-web-search-responses-v1",
-    worstCaseCents: 150,
-    pricing: Object.freeze({
-      billingUnit: "search_requests",
-      inputCentsPerMillion: 40,
-      outputCentsPerMillion: 160,
-      searchCentsPerThousand: 1000,
+  ]),
+  "openai:gpt-4.1-mini": Object.freeze([
+    Object.freeze({
+      provider: "openai",
+      enforcementReady: true,
+      priceVersion: "openai-gpt-4.1-mini-web-search-2026-11-16",
+      expiresAt: "2026-12-01T00:00:00Z",
+      billingContractVersion: "openai-web-search-responses-v1",
+      worstCaseCents: 150,
+      pricing: Object.freeze({
+        billingUnit: "search_requests",
+        inputCentsPerMillion: 40,
+        outputCentsPerMillion: 160,
+        searchCentsPerThousand: 1000,
+      }),
+      usageLimits: Object.freeze({
+        // One million context tokens plus 8k fixed web-search content
+        // tokens per search (up to three) for gpt-4.1-mini.
+        maxInputTokens: 1_024_000,
+        maxOutputTokens: 3200,
+        maxSearchRequests: 3,
+      }),
     }),
-    usageLimits: Object.freeze({
-      // One million context tokens plus 8k fixed web-search content
-      // tokens per search (up to three) for gpt-4.1-mini.
-      maxInputTokens: 1_024_000,
-      maxOutputTokens: 3200,
-      maxSearchRequests: 3,
+    // Founder approved candidate envelope; account/billing verification pending.
+    Object.freeze({
+      provider: "openai",
+      enforcementReady: false,
+      priceVersion: "openai-gpt-4.1-mini-web-search-2026-12-01",
+      validFrom: "2026-12-01T00:00:00Z",
+      expiresAt: "2027-01-01T00:00:00Z",
+      billingContractVersion: "openai-web-search-responses-v1",
+      worstCaseCents: 150,
+      pricing: Object.freeze({
+        billingUnit: "search_requests",
+        inputCentsPerMillion: 40,
+        outputCentsPerMillion: 160,
+        searchCentsPerThousand: 1000,
+      }),
+      usageLimits: Object.freeze({
+        // Candidate: full documented context plus three 8k search blocks.
+        // Aggregate billable input bound still requires evidence before activation.
+        maxInputTokens: 1_071_576,
+        maxOutputTokens: 3200,
+        maxSearchRequests: 3,
+      }),
     }),
-  }),
-  // Explicit 2026-11-18 owner-approved pilot tariff for ONE bounded
-  // Tavily Basic retrieval and ONE Gemini 3 Flash text-only generation.
-  // External account/credential gates remain mandatory in the worker; a
-  // price policy alone does not grant authorization or initiate a request.
-  // Use separate fully rounded components for conservative USD reservation.
-  "gemini:gemini-3-flash-preview": Object.freeze({
-    provider: "gemini",
-    model: "gemini-3-flash-preview",
-    retrievalProvider: "tavily",
-    enforcementReady: true,
-    priceVersion: "tavily-basic-gemini3-flash-preview-2026-11-18",
-    expiresAt: new Date("2026-12-01T00:00:00Z"),
-    billingContractVersion: "tavily-basic-gemini3-text-v1",
-    worstCaseCents: 3,
-    retrieval: Object.freeze({
-      maxRequests: 1,
-      centsPerThousandRequests: 800,
+  ]),
+  "gemini:gemini-3-flash-preview": Object.freeze([
+    Object.freeze({
+      provider: "gemini",
+      model: "gemini-3-flash-preview",
+      retrievalProvider: "tavily",
+      enforcementReady: true,
+      priceVersion: "tavily-basic-gemini3-flash-preview-2026-11-18",
+      expiresAt: "2026-12-01T00:00:00Z",
+      billingContractVersion: "tavily-basic-gemini3-text-v1",
+      worstCaseCents: 3,
+      retrieval: Object.freeze({
+        maxRequests: 1,
+        centsPerThousandRequests: 800,
+      }),
+      textModel: Object.freeze({
+        maxInputTokens: 16_384, maxOutputTokens: 2048,
+        inputCentsPerMillion: 50, outputCentsPerMillion: 300,
+      }),
     }),
-    textModel: Object.freeze({
-      maxInputTokens: 16_384, maxOutputTokens: 2048,
-      inputCentsPerMillion: 50, outputCentsPerMillion: 300,
+    // Founder approved the December renewal and attested the deployed
+    // Tavily Researcher key (PAYG off) and standard Gemini model entitlement.
+    // The existing worker account-cap, credential and immutable approval gates
+    // are still required; this tariff does not authorize a provider call.
+    Object.freeze({
+      provider: "gemini",
+      model: "gemini-3-flash-preview",
+      retrievalProvider: "tavily",
+      enforcementReady: true,
+      priceVersion: "tavily-basic-gemini3-flash-preview-2026-12-01",
+      validFrom: "2026-12-01T00:00:00Z",
+      expiresAt: "2027-01-01T00:00:00Z",
+      billingContractVersion: "tavily-basic-gemini3-text-v1",
+      worstCaseCents: 3,
+      retrieval: Object.freeze({
+        maxRequests: 1,
+        centsPerThousandRequests: 800,
+      }),
+      textModel: Object.freeze({
+        maxInputTokens: 16_384, maxOutputTokens: 2048,
+        inputCentsPerMillion: 50, outputCentsPerMillion: 300,
+      }),
     }),
-  }),
-  "gemini:gemini-2.5-flash": Object.freeze({
-    provider: "gemini",
-    enforcementReady: true,
-    priceVersion: "gemini-2.5-flash-grounded-prompt-2026-11-16",
-    expiresAt: new Date("2026-12-01T00:00:00Z"),
-    billingContractVersion: "gemini-2.5-google-search-grounded-prompt-v1",
-    worstCaseCents: 200,
-    pricing: Object.freeze({
-      billingUnit: "grounded_prompts",
-      inputCentsPerMillion: 30,
-      outputCentsPerMillion: 250,
-      searchCentsPerThousand: 3500,
+  ]),
+  "gemini:gemini-2.5-flash": Object.freeze([
+    Object.freeze({
+      provider: "gemini",
+      enforcementReady: true,
+      priceVersion: "gemini-2.5-flash-grounded-prompt-2026-11-16",
+      expiresAt: "2026-12-01T00:00:00Z",
+      billingContractVersion: "gemini-2.5-google-search-grounded-prompt-v1",
+      worstCaseCents: 200,
+      pricing: Object.freeze({
+        billingUnit: "grounded_prompts",
+        inputCentsPerMillion: 30,
+        outputCentsPerMillion: 250,
+        searchCentsPerThousand: 3500,
+      }),
+      usageLimits: Object.freeze({
+        maxInputTokens: 1_000_000,
+        maxOutputTokens: 3200,
+        maxGroundedPrompts: 1,
+      }),
     }),
-    usageLimits: Object.freeze({
-      maxInputTokens: 1_000_000,
-      maxOutputTokens: 3200,
-      maxGroundedPrompts: 1,
-    }),
-  }),
+  ]),
 });
 
 // Compute a strictly conservative ceiling for the only currently modeled
@@ -142,13 +208,27 @@ export class ResearchPricingUnavailable extends Error {
 // Fail closed for every provider/model/tool combination not explicitly
 // approved under a versioned, bounded price envelope. Never accept browser
 // pricing, unbounded provider search calls or a wildcard model allowance.
-export function requireResearchPriceEnvelope({ provider, model }) {
+export function requireResearchPriceEnvelope({ provider, model }, { nativeSearchOnly = false } = {}) {
   if (typeof provider !== "string" || typeof model !== "string" ||
       !/^[a-z0-9][a-z0-9._-]{1,79}$/.test(model)) {
     throw new ResearchPricingUnavailable();
   }
-  const policy = approvedResearchPrices[provider + ":" + model];
+  const now = Date.now();
+  const key = provider + ":" + model;
+  const versions = Object.hasOwn(researchPricePolicyRegistry, key)
+    ? researchPricePolicyRegistry[key] : [];
+  // Select exactly one time window before evaluating enforcementReady.
+  // Never fall back to another window if a current candidate is disabled.
+  const current = versions.filter(version => {
+    const start = version.validFrom === undefined ? -Infinity : Date.parse(version.validFrom);
+    const expiry = Date.parse(version.expiresAt);
+    return Number.isFinite(expiry) && start <= now && now < expiry;
+  });
+  const policy = current.length === 1 ? current[0] : null;
   if (!policy || policy.enforcementReady !== true ||
+      // The legacy native-search endpoint must never borrow a text-only
+      // dual-provider tariff to dispatch differently billed Google grounding.
+      (nativeSearchOnly && policy.billingContractVersion === "tavily-basic-gemini3-text-v1") ||
       !Number.isSafeInteger(policy.worstCaseCents) ||
       policy.worstCaseCents <= 0 ||
       // A positive client-independent amount alone proves nothing. Require
@@ -156,11 +236,13 @@ export function requireResearchPriceEnvelope({ provider, model }) {
       calculateResearchPricePolicyCeilingCents(policy) === null ||
       policy.worstCaseCents < calculateResearchPricePolicyCeilingCents(policy) ||
       typeof policy.priceVersion !== "string" || !policy.priceVersion ||
-      !(policy.expiresAt instanceof Date) ||
-      policy.expiresAt.getTime() <= Date.now()) {
+      !Number.isFinite(Date.parse(policy.expiresAt)) ||
+      Date.parse(policy.expiresAt) <= now) {
     throw new ResearchPricingUnavailable();
   }
-  return policy;
+  // Preserve the existing Date-valued envelope contract without returning
+  // a mutable Date belonging to the authoritative registry.
+  return Object.freeze({ ...policy, expiresAt: new Date(policy.expiresAt) });
 }
 
 // Read-only model/budget readiness. Exactly the same exact-model pricing

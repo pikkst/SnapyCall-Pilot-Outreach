@@ -8,9 +8,9 @@ import { requireResearchPriceEnvelope, ResearchPricingUnavailable } from "../ser
 // HTTP smoke uses the actual wall clock and live server-owned registry. The
 // offline pricing unit tests independently verify tariff values and expiry.
 // A disabled research feature must never become billable in either state.
-function expectedDisabledGeminiPricing() {
+function expectedDisabledGeminiPricing(model = "gemini-2.5-flash") {
   try {
-    const policy = requireResearchPriceEnvelope({ provider: "gemini", model: "gemini-2.5-flash" });
+    const policy = requireResearchPriceEnvelope({ provider: "gemini", model });
     return { pricingStatus: "RESEARCH_DISABLED", worstCaseCents: policy.worstCaseCents };
   } catch (error) {
     if (!(error instanceof ResearchPricingUnavailable)) throw error;
@@ -879,6 +879,26 @@ try {
       reconciliation: { staleAfterMinutes: 5, staleReservations: 0,
         oldestPendingAt: null, needsReview: false },
     });
+    // Check renewed Gemini's real-clock budget projection using a synthetic
+    // key in the disposable DB. The research flag remains disabled.
+    const renewedModel = "gemini-3-flash-preview";
+    assert.equal((await call("/ai-settings", { method: "PUT",
+      headers: { cookie: partnerCookie, origin, "content-type": "application/json" },
+      body: JSON.stringify({ provider: "gemini", model: renewedModel,
+        apiKey: "partner-personal-api-key-for-ci" }) })).status, 200);
+    const renewedReadiness = await call("/research-budget", { headers: { cookie: partnerCookie } });
+    assert.equal(renewedReadiness.status, 200);
+    const renewedBudget = await renewedReadiness.json();
+    assert.equal(renewedBudget.model, renewedModel);
+    assert.equal(renewedBudget.provider, "gemini");
+    assert.equal(renewedBudget.enforcedForPaidSearch, false);
+    const expectedRenewed = expectedDisabledGeminiPricing(renewedModel);
+    assert.equal(renewedBudget.pricingStatus, expectedRenewed.pricingStatus);
+    assert.equal(renewedBudget.worstCaseCents, expectedRenewed.worstCaseCents);
+    // Restore the existing smoke fixture's model for unrelated later checks.
+    assert.equal((await call("/ai-settings", { method: "PUT",
+      headers: { cookie: partnerCookie, origin, "content-type": "application/json" },
+      body: keyPayload })).status, 200);
     const { reserveOwnerSpend, settleOwnerSpend, ResearchBudgetExceeded } =
       await import("../server/research-budget.js");
     const budgetClock = new Date("2026-11-14T10:00:00Z");

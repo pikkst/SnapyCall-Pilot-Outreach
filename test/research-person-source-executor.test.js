@@ -1,14 +1,14 @@
-import test from "node:test";
-import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
+import test, { mock } from "node:test";
+import { REVIEWED_RESEARCH_TIME, useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
 
 useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { claimPersonSourceJob, proposedPersonSource, personSourceSearchQuery,
-  selectNextPersonSourceJob, PersonSourceExecutionBlocked }
+  selectNextPersonSourceJob, PersonSourceExecutionBlocked, runOnePersonSourceJob }
   from "../server/research-person-source-executor.js";
 import { personSourceFingerprint } from "../server/research-person-source-queue.js";
 import { personSourceJobSnapshot } from "../server/research-person-source-approval.js";
-import { requireResearchPriceEnvelope } from "../server/research-price-policy.js";
+import { requireResearchPriceEnvelope, ResearchPricingUnavailable } from "../server/research-price-policy.js";
 
 const scope = {
   campaignId: "cmabcdefghijklmnopqrstu",
@@ -457,4 +457,55 @@ test("source access signal requires settled, documented failures and minimum sam
     .observationId, "z-alt", "two of four inaccessible results do not reach threshold");
   assert.equal(selectNextPersonSourceJob([...pending, ...failures])
     .observationId, "a-shared", "four confirmed failures justify a limited demotion");
+});
+
+test("pending renewal cannot reserve a person-source job through the direct claim path", async () => {
+  try {
+    mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
+    for (const [provider, model] of [["anthropic", "claude-sonnet-4-6"],
+      ["openai", "gpt-4.1-mini"], ["gemini", "gemini-2.5-flash"]]) {
+      let transactions = 0;
+      const db = { $transaction: async () => {
+        transactions++;
+        throw new Error("Pending pricing must not claim or reserve");
+      } };
+      await assert.rejects(() => claimPersonSourceJob(db, {
+        ...scope, provider, model,
+      }), ResearchPricingUnavailable);
+      assert.equal(transactions, 0);
+    }
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
+});
+
+test("December Gemini source claims reject November approvals and retain account-cap preflight", async () => {
+  try {
+    mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
+    const currentScope = { ...scope, provider: "gemini", model: "gemini-3-flash-preview" };
+    const state = fixture();
+    Object.assign(state.approval, {
+      provider: currentScope.provider, model: currentScope.model,
+      priceVersion: "tavily-basic-gemini3-flash-preview-2026-11-18",
+      worstCasePerCallCents: 3, expiresAt: new Date("2026-12-02T00:00:00Z"),
+    });
+    const blocked = await claimPersonSourceJob(state.db, currentScope);
+    assert.equal(blocked.code, "PERSON_SOURCE_PRICE_CHANGED");
+    assert.deepEqual(state.events, []);
+    assert.equal(state.reservations.size, 0);
+    const renewed = requireResearchPriceEnvelope(currentScope);
+    state.approval.priceVersion = renewed.priceVersion;
+    state.approval.maxWorstCaseCents = 3;
+    const claimed = await claimPersonSourceJob(state.db, currentScope);
+    assert.equal(claimed.status, "CLAIMED");
+    assert.equal(claimed.worstCaseCents, 3);
+    assert.equal(state.reservations.size, 1);
+    let touches = 0;
+    const forbidden = async () => { touches++; throw new Error("Must not dispatch or reserve"); };
+    const db = { aiSetting: { findUnique: async () => currentScope }, $transaction: forbidden };
+    await assert.rejects(() => runOnePersonSourceJob(db, {
+      ...scope, encryptionKey: "test-only-encryption-key",
+    }, { search: forbidden, decrypt: forbidden, retrieve: forbidden,
+      tavilyApiKey: "tvly-synthetic-test-key", tavilyEnabled: true,
+      accountCapVerified: false }), error => error.code === "TAVILY_ACCOUNT_NOT_VERIFIED");
+    assert.equal(touches, 0);
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
 });
