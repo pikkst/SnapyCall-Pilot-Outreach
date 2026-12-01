@@ -1,102 +1,41 @@
-# AI98 RD-02C — Pricing Policy Expiry Remediation Proposal
+# AI98 RD-02C — Pricing expiry remediation and renewal boundary
 
-**Status:** Proposal — awaiting CTO approval.  
-**Branch:** `ai98/rd02c-audit-execution-readiness`  
-**HEAD:** `953b6ee` (Revision 6) + Revision 7 P1 corrections
+**Status:** Test remediation implemented and accepted by CTO on 2026-12-01; production tariff renewal remains a separate P0 decision.
 
-## Problem
+## Root cause
 
-All server-owned pricing policies in `server/research-price-policy.js` expire at
-`2026-12-01T00:00:00Z`. The `requireResearchPriceEnvelope()` function enforces
-`policy.expiresAt.getTime() <= Date.now()` as a fail-closed gate. Once the current
-date passes the expiry, every provider/model combination returns
-`ResearchPricingUnavailable`, blocking all paid research execution paths.
+All four server-owned November 2026 pricing policies in `server/research-price-policy.js` expired at `2026-12-01T00:00:00Z`. The existing `requireResearchPriceEnvelope()` rejects a policy when `policy.expiresAt.getTime() <= Date.now()`. This is the intended fail-closed behavior and predates RD-02C.
 
-This expiry exists on the original RD-02C baseline and is not a Regression 7
-regression. The 47 pre-existing CI test failures are all caused by this expiry.
+At Revision 7, both standard CI workflows reported 766 passed, 45 failed, 10 skipped. The dedicated PostgreSQL workflow reported 10 passed and one test file failing during module initialization because pricing had expired. These were not evidence of a database outage.
 
-## Constraints (non-negotiable)
+## Implemented solution
 
-- **Do not extend production pricing validity without explicit CTO authorization.**
-- **Do not disable expiry enforcement.**
-- **Do not alter production clocks.**
-- **Do not invoke paid providers.**
-- **Do not skip affected tests to obtain green CI.**
-- Production fail-closed pricing enforcement must be preserved.
+- The shared test-only helper `test/helpers/reviewed-research-clock.js` uses Node 22 mock timers for Date only, at the reviewed cohort instant `2026-11-18T18:00:00Z`. Ten pricing-dependent test files opt in explicitly; the helper restores the mock at file teardown. Real timers and PostgreSQL lock/transaction timing remain in use.
+- No production clock injection, alternate pricing registry, new pricing API parameter, or environment override was introduced.
+- `test/research-price-policy.test.js` checks all four model policies at the last valid millisecond, exact expiry and after expiry, including fail-closed readiness.
+- The existing zero-yield PostgreSQL integration checks its disposable database target before fixture writes; the canonical integration workflow executes all 17 tests.
+- `scripts/smoke.mjs` uses the real wall clock and checks the disabled research budget response against the server-owned tariff contract, including expired-policy behavior. Disabled research remains non-billable in either state.
 
-## Remediation Scope
+## Verification and acceptance
 
-### 1. Deterministic test clocks or trusted test fixtures
+CTO reviewed implementation commit `1907f9cdcc5b15bbf1251c2578727703dfd4c57e`.
 
-Tests that exercise pricing approval need deterministic time control. Options:
+| Workflow | Run | Result |
+| --- | --- | --- |
+| CI | [46640651305](https://github.com/pikkst/SnapyCall-Pilot-Outreach/actions/runs/46640651305) | SUCCESS — 862 passed, 0 failed, 17 integration tests skipped |
+| Pilot app CI | [46640651315](https://github.com/pikkst/SnapyCall-Pilot-Outreach/actions/runs/46640651315) | SUCCESS — 862 passed, 0 failed, 17 integration tests skipped; build, typecheck, migration clean-start/upgrade, HTTP smoke passed |
+| PostgreSQL integration | [46640651303](https://github.com/pikkst/SnapyCall-Pilot-Outreach/actions/runs/46640651303) | SUCCESS — 17 passed, 0 failed, 0 skipped |
+| Staging read-only smoke | [46640651260](https://github.com/pikkst/SnapyCall-Pilot-Outreach/actions/runs/46640651260) | SUCCESS |
 
-**Option A — Test clock injection:** Add an optional `now` parameter to
-`requireResearchPriceEnvelope` and `researchPriceReadiness` that defaults to
-`Date.now()`. Tests pass a fixed `now` before expiry to verify approval logic,
-and a fixed `now` after expiry to verify fail-closed behavior.
+The dedicated integration workflow executes the 17 tests skipped in the regular test suite. This is synthetic/isolated engineering evidence, not historical real-data or production deployment acceptance. The subsequent documentation-only closeout requires its own applicable exact-HEAD CI evidence.
 
-**Option B — Trusted test fixtures:** Create a separate test-only pricing
-registry with far-future expiry dates, imported only in test files. The
-production registry remains unchanged.
+## Separate P0: production tariff renewal
 
-**Recommendation:** Option A (test clock injection) — minimal surface, no
-parallel registry, production code unchanged except optional parameter.
+The existing production registry, rates, billing versions, expiry dates and fail-closed enforcement are unchanged. Before renewed paid execution:
 
-### 2. Explicit expiry-boundary tests
+1. Verify current official pricing, availability, billing units and bounded usage capabilities for Claude Sonnet 4.6, GPT-4.1 mini, Gemini 3 Flash Preview with Tavily Basic, and Gemini 2.5 Flash.
+2. Recalculate conservative reserves and review provider/account gates.
+3. Obtain explicit owner/CTO approval of any changed tariff, price version, billing contract and expiry.
+4. Implement renewal in a separately reviewed PR; preserve immutable historical approvals and cost controls.
 
-Add tests covering:
-- Pricing valid when `now < expiresAt` (approval succeeds).
-- Pricing invalid when `now >= expiresAt` (fail-closed, `ResearchPricingUnavailable`).
-- Boundary case: `now === expiresAt` (fail-closed per `<=` comparison).
-- `researchPriceReadiness` returns `MODEL_PRICING_UNAVAILABLE` after expiry.
-- Worker preflight rejects paid calls after expiry.
-
-### 3. Preservation of production fail-closed pricing enforcement
-
-No changes to `server/research-price-policy.js` production logic. The
-`expiresAt` dates remain at `2026-12-01T00:00:00Z`. The fail-closed comparison
-`policy.expiresAt.getTime() <= Date.now()` remains unchanged.
-
-### 4. Current provider tariff verification
-
-Verify that the 4 existing tariffs (Claude Sonnet 4.6, OpenAI GPT-4.1-mini,
-Gemini 3 Flash Preview, Gemini 2.5 Flash) are still the current approved rates
-before any renewal. This requires:
-- Cross-checking against provider official pricing pages.
-- Confirming `worstCaseCents` reserves are conservative (above modeled cost).
-- Confirming `billingContractVersion` matches the reviewed contract.
-
-### 5. Separate approval of any renewed pricing policies
-
-Renewal requires:
-- CTO approval of new `expiresAt` dates.
-- Updated `priceVersion` strings.
-- Review of `worstCaseCents` against current provider rates.
-- New `billingContractVersion` if contract terms changed.
-- Separate PR with explicit CTO sign-off.
-
-## Files Affected
-
-| File | Change |
-|------|--------|
-| `server/research-price-policy.js` | Optional `now` parameter in `requireResearchPriceEnvelope` and `researchPriceReadiness` (production-safe, default `Date.now()`) |
-| `test/research-price-policy.test.js` | Expiry-boundary tests using injected `now` |
-| `test/research-campaign-worker.test.js` | Expiry-aware worker preflight tests |
-| `test/research-approved-run.test.js` | Expiry-aware approval tests |
-| `docs/AI98_RD02C_PRICING_EXPIRY_REMEDIATION.md` | This proposal |
-
-## Delivery Gate
-
-1. CTO approval of this proposal.
-2. Implementation of test clock injection (production-safe).
-3. Expiry-boundary tests added and passing.
-4. All existing tests pass with deterministic `now` before expiry.
-5. Separate CTO approval for any renewed production pricing policies.
-
-## What Is NOT In Scope
-
-- Extending `expiresAt` in production pricing registry.
-- Disabling or weakening the `<=` expiry comparison.
-- Changing system clock or mocking `Date.now()` globally.
-- Invoking paid providers for verification.
-- Skipping or disabling failing tests.
+No renewal, paid provider request, deployment, historical data access or shared database mutation is authorized by this document. Do not extend expiry merely to obtain green CI, change the production clock or disable expiry enforcement.
