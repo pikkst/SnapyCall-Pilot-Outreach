@@ -250,7 +250,11 @@ export function buildGemini3TextOnlyPayload({
       "Do not emit generic directories, unnamed team pages, organization-only records, or mere person mentions unrelated to a professional identity; return zero candidates without a specific target-identifying citation.",
       "Do not emit or infer email addresses; the separate public-page inspector alone may establish email evidence.",
       "A name mention alone is not proof of profile ownership; do not guess.",
-    ] : []),
+    ] : [
+      "Prefer relevant named professionals whose cited public business page explicitly offers professional contact or business inquiries over profile-only mentions.",
+      "Prefer distinct person-specific citations; use a shared staff page only as a hint for an explicitly identified individual. Never infer a mailbox, employer, domain ownership or consent.",
+      "Do not copy email addresses or other contact details into candidate names or rationales; independent review remains mandatory.",
+    ]),
     "No more than " + limit + " candidates. No emails or contact permission.",
     "Criteria: " + query.trim(),
     "UNTRUSTED_RETRIEVAL_DATA:",
@@ -592,12 +596,25 @@ export async function searchWithBoundedTavily({
 }
 
 
+// A discovery-only compaction hint, not an authority or email-evidence test.
+// A URL path or excerpt can be misleading. These hints never establish identity,
+// affiliation, mailbox ownership, fetch permission, or send eligibility.
+function discoveryContactHintScore(record) {
+  const path = new URL(record.url).pathname;
+  const contactPath = /(?:^|[-_/])(?:contact|contacts|team|staff|people)(?:[-_/.]|$)/i.test(path);
+  const contactText = /\b(?:professional contact|business inquir(?:y|ies)|professional inquir(?:y|ies)|contact (?:me|us)|e-?mail)\b/i
+    .test(record.title + " " + record.excerpt);
+  return Number(contactPath) + 2 * Number(contactText);
+}
+
 // Tavily may return up to 20 full excerpts that are individually valid yet
 // collectively exceed the independently approved Gemini input ceiling.
 // Compact the ALREADY retrieved evidence deterministically. This is local
 // transformation only: it never repeats retrieval, invents a sourceId or
-// weakens provider countTokens preflight. Provider-ranked sources are retained
-// in order, and the resulting manifest is rehashed before any Gemini call.
+// weakens provider countTokens preflight. Manifests are canonicalized by
+// sourceId, NOT provider rank. On generic discovery, prefer contact hints
+// when a subset is necessary; named-person resolution keeps its existing
+// selection contract. The selected manifest is rehashed before any call.
 export function fitGemini3RetrievalEvidence({
   query, limit, manifest, maxInputTokens, sourceSubject = null,
 }) {
@@ -613,14 +630,19 @@ export function fitGemini3RetrievalEvidence({
   if (verified.manifestDigest !== manifest.digest) {
     throw new TypeError("Untrusted source manifest");
   }
+  const ordered = sourceSubject == null
+    ? [...manifest.records].sort((a, b) =>
+      discoveryContactHintScore(b) - discoveryContactHintScore(a) ||
+      (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0))
+    : manifest.records;
   // Prefer source coverage to longer excerpts. On unusually large escaped or
   // Unicode text, shrink excerpts and finally source count; never expand.
-  for (let count = manifest.records.length; count >= 1; count--) {
+  for (let count = ordered.length; count >= 1; count--) {
     for (const excerptChars of [600, 400, 240, 120, 60]) {
       const selected = buildBoundedRetrievalManifest({
         provider: "tavily",
         observedAt: manifest.records[0].observedAt,
-        records: manifest.records.slice(0, count).map(record => ({
+        records: ordered.slice(0, count).map(record => ({
           sourceId: record.sourceId,
           url: record.url,
           title: record.title.slice(0, 100),

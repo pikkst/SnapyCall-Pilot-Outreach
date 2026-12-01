@@ -1364,3 +1364,84 @@ test("Gemini evidence compaction preserves trusted URL IDs and refuses tampered 
     maxInputTokens: 16_384,
   }), TypeError);
 });
+
+test("discovery compaction retains a cited professional contact hint when canonical IDs would drop it", async () => {
+  const { buildGemini3TextOnlyPayload, fitGemini3RetrievalEvidence } =
+    await import("../server/research-provider-adapters.js");
+  const { buildBoundedRetrievalManifest, normalizeBoundedRetrievalEvidence } =
+    await import("../server/research-evidence.js");
+  const observedAt = "2026-11-18T00:00:00.000Z";
+  const profileRecords = Array.from({ length: 19 }, (_, i) => ({
+    sourceId: "profile-" + String(i).padStart(2, "0"),
+    url: "https://profiles.example.org/biography/" + i,
+    title: "Synthetic professional biography " + i,
+    excerpt: "A named professional describes relevant advisory expertise. " + "X".repeat(900),
+  }));
+  const contact = {
+    sourceId: "zz-contact",
+    url: "https://advisory.example.org/contact",
+    title: "Synthetic professional contact page",
+    excerpt: "Example Specialist offers advisory services and welcomes business inquiries.",
+  };
+  const makeManifest = records => buildBoundedRetrievalManifest({
+    provider: "tavily", observedAt, records,
+  });
+  const manifest = makeManifest([...profileRecords, contact]);
+  assert.equal(manifest.records.at(-1).sourceId, contact.sourceId,
+    "The canonical hash/ID order is not a contact-relevance rank");
+  const onlyContact = buildGemini3TextOnlyPayload({
+    query, limit: 3, manifest: makeManifest([contact]), maxInputTokens: 16_384,
+  });
+  const maxInputTokens = Buffer.byteLength(JSON.stringify(onlyContact), "utf8") + 256;
+  const prepared = fitGemini3RetrievalEvidence({
+    query, limit: 3, manifest, maxInputTokens,
+  });
+  assert.ok(prepared.manifest.records.length < manifest.records.length);
+  assert.ok(prepared.manifest.records.some(r => r.sourceId === contact.sourceId && r.url === contact.url));
+  assert.ok(prepared.manifest.records.every(r =>
+    manifest.records.some(original => original.sourceId === r.sourceId && original.url === r.url)));
+  assert.equal(normalizeBoundedRetrievalEvidence({
+    text: '{"candidates":[]}', manifest: prepared.manifest, limit: 3,
+  }).manifestDigest, prepared.manifest.digest);
+  assert.ok(Buffer.byteLength(JSON.stringify(prepared.payload), "utf8") + 256 <= maxInputTokens);
+  const repeat = fitGemini3RetrievalEvidence({ query, limit: 3, manifest, maxInputTokens });
+  assert.equal(repeat.manifest.digest, prepared.manifest.digest);
+  assert.deepEqual(repeat.payload, prepared.payload);
+  assert.equal(manifest.records.length, 20, "Original retrieval manifest is immutable");
+});
+
+test("discovery prompt prioritizes contact invitations without expanding the source or send contract", async () => {
+  const { buildGemini3TextOnlyPayload, parseGemini3TextOnlyResponse } =
+    await import("../server/research-provider-adapters.js");
+  const manifest = await textOnlyManifestFixture();
+  const common = { query, limit: 3, manifest, maxInputTokens: 16_384 };
+  const discovery = buildGemini3TextOnlyPayload(common);
+  const subject = buildGemini3TextOnlyPayload({ ...common,
+    sourceSubject: { name: "Verified Professional", category: "AI_AUTOMATION" },
+  });
+  const prompt = discovery.contents[0].parts[0].text;
+  assert.match(prompt, /explicitly offers professional contact or business inquiries/);
+  assert.match(prompt, /Never infer a mailbox, employer, domain ownership or consent/);
+  assert.match(prompt, /Do not copy email addresses or other contact details/);
+  assert.doesNotMatch(subject.contents[0].parts[0].text,
+    /explicitly offers professional contact or business inquiries/);
+  assert.equal(discovery.tools, undefined);
+  assert.deepEqual(discovery.generationConfig, subject.generationConfig);
+  const result = parseGemini3TextOnlyResponse({ manifest, limit: 3, response: {
+    candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({
+      candidates: [
+        { name: "Verified Professional", category: "AI_AUTOMATION",
+          sourceId: "profile-1", rationale: "Synthetic professional source hint" },
+        { name: "Invented Source", category: "AI_AUTOMATION",
+          sourceId: "not-cited", rationale: "Unsupported source claim" },
+        { name: "Untrusted Contact", category: "AI_AUTOMATION",
+          sourceId: "profile-1", rationale: "Unsupported contact field", email: "fixture@example.org" },
+      ],
+    }) }] } }],
+  } });
+  assert.equal(result.candidates.length, 1);
+  assert.equal(result.candidates[0].email, null);
+  assert.equal(result.candidates[0].status, "REVIEW_PENDING");
+  assert.equal(result.imported, false);
+  assert.equal(result.sendingEnabled, false);
+});
