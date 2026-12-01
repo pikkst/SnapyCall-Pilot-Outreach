@@ -30,6 +30,14 @@ function issueIdToken(nonce, kind) {
 
 globalThis.fetch = async (url, options) => {
   const target = String(url);
+  // All current AI research transports use fetch. Fail closed, even if
+  // application code catches the exception; the parent asserts the marker.
+  const host = new URL(target).hostname;
+  if (["api.tavily.com", "generativelanguage.googleapis.com",
+    "api.openai.com", "api.anthropic.com"].includes(host)) {
+    console.error("SMOKE_UNEXPECTED_AI_PROVIDER_DISPATCH");
+    throw new Error("AI provider dispatch forbidden in disposable HTTP smoke");
+  }
   if (target === "https://api.resend.com/emails") {
     const key = options?.headers?.["Idempotency-Key"];
     const payload = JSON.parse(options.body);

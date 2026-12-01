@@ -18,7 +18,8 @@ import { aiConfigSchema, generateDraft } from "./ai.js";
 import { researchCandidates, researchInput, ResearchProviderHttpError, ResearchProviderExecutionError, publicResearchProviderFailure } from "./ai-research.js";
 import { GEMINI3_TEST_MODEL, GEMINI3_TEST_RESERVE_CENTS, GEMINI3_TEST_ACTION,
   GEMINI3_TEST_CONFIRMATION, summarizeGemini3TestResponse } from "./gemini3-one-shot.js";
-import { planResearchCampaign } from "./research-campaign-planner.js";
+import { campaignInput, planResearchCampaign, matchesResearchCampaignRequest }
+  from "./research-campaign-planner.js";
 import { summarizeCampaignProgress, campaignFindingsQuerySchema }
   from "./research-campaign-observations.js";
 import { runOneCampaignTask, ResearchWorkerPreflightError } from "./research-campaign-worker.js";
@@ -1594,7 +1595,7 @@ app.post("/api/research-campaigns", candidateReadScope, requireOrigin,
     }
     const identity = await partnerIdentity(req);
     if (!identity) return res.status(401).json({ error: "Unauthorized" });
-    const plan = planResearchCampaign(req.body);
+    const request = campaignInput.parse(req.body);
     const result = await prisma.$transaction(async tx => {
       if (!await lockActiveWorkspaceMembership(tx, {
         workspaceId: req.candidateScope, userId: identity.id,
@@ -1606,16 +1607,19 @@ app.post("/api/research-campaigns", candidateReadScope, requireOrigin,
       const existing = await tx.researchCampaign.findUnique({
         where: { workspaceId_ownerId_idempotencyKey: {
           workspaceId: req.candidateScope, ownerId: identity.id,
-          idempotencyKey: plan.idempotencyKey,
+          idempotencyKey: request.idempotencyKey,
         } },
+        include: { _count: { select: { tasks: true } } },
       });
       if (existing) {
-        if (existing.query !== plan.query || existing.targetCount !== plan.targetCount ||
-            existing.planVersion !== plan.planVersion) {
+        if (!matchesResearchCampaignRequest(existing, request)) {
           return { conflict: true };
         }
-        return { campaign: existing, created: false };
+        // A retry across a planner upgrade must return the persisted plan,
+        // never regenerate tasks or change the prior approval's meaning.
+        return { campaign: existing, created: false, plannedTasks: existing._count.tasks };
       }
+      const plan = planResearchCampaign(request);
       const campaign = await tx.researchCampaign.create({ data: {
         workspaceId: req.candidateScope, ownerId: identity.id,
         idempotencyKey: plan.idempotencyKey, query: plan.query,
@@ -1632,7 +1636,7 @@ app.post("/api/research-campaigns", candidateReadScope, requireOrigin,
           planVersion: plan.planVersion, tasks: plan.tasks.length,
           targetCount: plan.targetCount },
       } });
-      return { campaign, created: true };
+      return { campaign, created: true, plannedTasks: plan.tasks.length };
     });
     if (!result) return res.status(403).json({ error: "Workspace membership revoked" });
     if (result.conflict) return res.status(409).json({
@@ -1641,7 +1645,7 @@ app.post("/api/research-campaigns", candidateReadScope, requireOrigin,
     return res.status(result.created ? 201 : 200).json({
       id: result.campaign.id, created: result.created,
       status: result.campaign.status, targetCount: result.campaign.targetCount,
-      plannedTasks: plan.tasks.length, providerCallsAuthorized: false,
+      plannedTasks: result.plannedTasks, providerCallsAuthorized: false,
       sendingEnabled: false,
     });
   }));

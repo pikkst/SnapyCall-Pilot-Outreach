@@ -2,7 +2,7 @@
 // Never run this script with production DATABASE_URL.
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { requireResearchPriceEnvelope, ResearchPricingUnavailable } from "../server/research-price-policy.js";
 
 // HTTP smoke uses the actual wall clock and live server-owned registry. The
@@ -18,7 +18,18 @@ function expectedDisabledGeminiPricing(model = "gemini-2.5-flash") {
   }
 }
 
-if (!process.env.DATABASE_URL?.includes("localhost:5432/pilot_test")) {
+// Require the exact disposable CI target before any database connection.
+// Reject misleading substring matches and an alternate direct database URL.
+function disposableSmokeDatabase(value) {
+  try {
+    const url = new URL(value);
+    return ["postgresql:", "postgres:"].includes(url.protocol) &&
+      url.hostname === "localhost" && url.port === "5432" &&
+      url.pathname === "/pilot_test" && !url.search && !url.hash;
+  } catch { return false; }
+}
+if (!disposableSmokeDatabase(process.env.DATABASE_URL) ||
+    !disposableSmokeDatabase(process.env.DIRECT_URL ?? process.env.DATABASE_URL)) {
   throw new Error("Smoke test requires the disposable CI database");
 }
 const origin = "http://127.0.0.1:4357";
@@ -40,6 +51,20 @@ const env = {
   RESEND_API_KEY: "ci-only-resend-token",
   PARTNER_INVITE_FROM: "SnapyCall <invites@example.test>",
   PILOT_GOOGLE_MOCK: "integration-only",
+  // Enable only inert planning. No execution/inspection worker or paid route
+  // may start, even if a caller accidentally inherits enabled flags.
+  AI_AGENT_RESEARCH_ENABLED: "true",
+  AI_AGENT_EXECUTOR_ENABLED: "false",
+  AI_AGENT_AUTORUN_ENABLED: "false",
+  AI_WEB_RESEARCH_ENABLED: "false",
+  AI_GEMINI3_SINGLE_TEST_ENABLED: "false",
+  AI_FULL_RUN_ENABLED: "false",
+  AI_PERSON_SOURCE_APPROVAL_ENABLED: "false",
+  AI_PERSON_SOURCE_EXECUTOR_ENABLED: "false",
+  AI_GROUNDING_RESOLUTION_ENABLED: "false",
+  AI_EMAIL_TRIAGE_ENABLED: "false",
+  AI_CONTACT_BATCH_ENABLED: "false",
+  AI_PUBLIC_CONTACT_INSPECTION_ENABLED: "false",
   // Mirror Render's one-hop trusted reverse proxy for HTTP client identity.
   TRUST_PROXY: "1",
 };
@@ -1368,6 +1393,152 @@ try {
       data: { googleSub: "outsider-google-sub" } });
     const outsiderCookie = "pilot_partner_session=" +
       createPartnerSession(outsider.id, env.SESSION_SIGNING_KEY);
+    {
+      // Real enabled campaign creation with persisted v1 and v2 plans.
+      // These are synthetic fixtures in the disposable CI database only.
+      // Preserve all existing spend/quota/lease rows: earlier smoke phases
+      // intentionally exercise their contracts, so compare exact snapshots.
+      const previousSmokeIp = smokeClientIp;
+      smokeClientIp = "198.51.100.40";
+      const { planResearchCampaign, LEGACY_CAMPAIGN_PLAN_VERSION,
+        CURRENT_CAMPAIGN_PLAN_VERSION } = await import("../server/research-campaign-planner.js");
+      const { nextAdaptiveDiscoveryTask } = await import("../server/research-adaptive-discovery.js");
+      const campaignRequest = { query: "Find synthetic AI automation consultants",
+        targetCount: 100, idempotencyKey: randomUUID() };
+      const ledgerSnapshot = () => Promise.all([
+        partnerDb.researchSpendReservation.findMany({ orderBy: { id: "asc" } }),
+        partnerDb.researchSpendMonth.findMany({ orderBy: [{ ownerId: "asc" }, { monthUtc: "asc" }] }),
+        partnerDb.researchDailyQuota.findMany({ orderBy: [{ scopeKey: "asc" }, { dayUtc: "asc" }] }),
+        partnerDb.researchRunLease.findMany({ orderBy: { id: "asc" } }),
+      ]);
+      const ledgerBefore = await ledgerSnapshot();
+      const snapshotCampaign = id => partnerDb.researchCampaign.findUniqueOrThrow({
+        where: { id }, include: { tasks: { orderBy: { taskIndex: "asc" } },
+          approvedRun: true, fullRun: true },
+      });
+      const createPlan = (workspaceId, session, body) => call(
+        "/research-campaigns?workspaceId=" + workspaceId, {
+          method: "POST", headers: { cookie: session, origin, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      const readCreation = async (response, status) => {
+        assert.equal(response.status, status);
+        const result = await response.json();
+        assert.equal(result.providerCallsAuthorized, false);
+        assert.equal(result.sendingEnabled, false);
+        assert.equal(result.created, status === 201);
+        return result;
+      };
+      const assertPersistedPlan = (snapshot, plan) => {
+        assert.equal(snapshot.planVersion, plan.planVersion);
+        assert.deepEqual(snapshot.tasks.map(t => ({
+          index: t.taskIndex, key: t.taskKey, query: t.query,
+          region: t.region, facet: t.facet, limit: t.resultLimit,
+        })), plan.tasks);
+      };
+
+      const v2Created = await readCreation(await createPlan(firstWorkspace,
+        partnerCookie, campaignRequest), 201);
+      assert.equal(v2Created.plannedTasks, 24);
+      const v2Before = await snapshotCampaign(v2Created.id);
+      assert.equal(v2Before.planVersion, CURRENT_CAMPAIGN_PLAN_VERSION);
+      assertPersistedPlan(v2Before, planResearchCampaign(campaignRequest));
+      assert.equal(v2Before.approvedRun, null);
+      assert.equal(v2Before.fullRun, null);
+      const v2Replay = await readCreation(await createPlan(firstWorkspace,
+        partnerCookie, campaignRequest), 200);
+      assert.equal(v2Replay.id, v2Created.id);
+      assert.equal(v2Replay.plannedTasks, 24);
+      for (const changed of [{ query: campaignRequest.query + " changed" }, { targetCount: 20 }]) {
+        assert.equal((await createPlan(firstWorkspace, partnerCookie,
+          { ...campaignRequest, ...changed })).status, 409);
+      }
+      assert.equal((await createPlan(firstWorkspace, partnerCookie,
+        { ...campaignRequest, planVersion: LEGACY_CAMPAIGN_PLAN_VERSION })).status, 400);
+
+      const legacyRequest = { ...campaignRequest, idempotencyKey: randomUUID() };
+      const legacyPlan = planResearchCampaign(legacyRequest, {
+        planVersion: LEGACY_CAMPAIGN_PLAN_VERSION,
+      });
+      const legacyTasks = [...legacyPlan.tasks, nextAdaptiveDiscoveryTask({
+        ...legacyRequest, planVersion: legacyPlan.planVersion,
+      }, 24)];
+      const approvalExpiry = new Date(Date.now() + 60_000);
+      const legacyCampaign = await partnerDb.researchCampaign.create({ data: {
+        workspaceId: secondWorkspace, ownerId: member.id,
+        ...legacyRequest, planVersion: legacyPlan.planVersion, status: "PARTIAL",
+        tasks: { create: legacyTasks.map(task => ({
+          taskIndex: task.index, taskKey: task.key, query: task.query,
+          region: task.region, facet: task.facet, resultLimit: task.limit,
+          status: "CANCELLED",
+        })) },
+        approvedRun: { create: {
+          workspaceId: secondWorkspace, ownerId: member.id,
+          provider: "gemini", model: "gemini-3-flash-preview",
+          priceVersion: "tavily-basic-gemini3-flash-preview-2026-12-01",
+          worstCasePerCallCents: 3, maxTasks: 25, maxWorstCaseCents: 75,
+          status: "COMPLETED", expiresAt: approvalExpiry,
+        } },
+        fullRun: { create: {
+          workspaceId: secondWorkspace, ownerId: member.id,
+          provider: "gemini", model: "gemini-3-flash-preview",
+          priceVersion: "tavily-basic-gemini3-flash-preview-2026-12-01",
+          targetQualifiedContacts: 100, maxDiscoveryCalls: 25, maxSourceCalls: 20,
+          maxEmailInspectionPages: 250, maxDiscoveryWorstCaseCents: 75,
+          maxSourceWorstCaseCents: 60, maxTotalWorstCaseCents: 135,
+          publicInspectionAuthorized: true, status: "PARTIAL", expiresAt: approvalExpiry,
+          lastCode: "SOURCE_ZERO_YIELD_EARLY_STOP",
+        } },
+      } });
+      const legacyBefore = await snapshotCampaign(legacyCampaign.id);
+      assertPersistedPlan(legacyBefore, { ...legacyPlan, tasks: legacyTasks });
+      const legacyReplay = await readCreation(await createPlan(secondWorkspace,
+        partnerCookie, legacyRequest), 200);
+      assert.equal(legacyReplay.id, legacyCampaign.id);
+      assert.equal(legacyReplay.plannedTasks, 25);
+      for (const changed of [{ query: legacyRequest.query + " changed" }, { targetCount: 20 }]) {
+        assert.equal((await createPlan(secondWorkspace, partnerCookie,
+          { ...legacyRequest, ...changed })).status, 409);
+      }
+      const unknownRequest = { ...campaignRequest, idempotencyKey: randomUUID() };
+      const unknown = await partnerDb.researchCampaign.create({ data: {
+        workspaceId: secondWorkspace, ownerId: member.id, ...unknownRequest,
+        planVersion: "unknown-fixture-version", status: "PARTIAL",
+      } });
+      const unknownBefore = await snapshotCampaign(unknown.id);
+      assert.equal((await createPlan(secondWorkspace, partnerCookie, unknownRequest)).status, 409);
+
+      // Same key is scoped to the owner AND workspace, not a global lookup.
+      const otherWorkspace = await readCreation(await createPlan(secondWorkspace,
+        partnerCookie, campaignRequest), 201);
+      assert.notEqual(otherWorkspace.id, v2Created.id);
+      const otherOwner = await readCreation(await createPlan(secondWorkspace,
+        outsiderCookie, legacyRequest), 201);
+      assert.notEqual(otherOwner.id, legacyCampaign.id);
+      const otherOwnerSnapshot = await snapshotCampaign(otherOwner.id);
+      assert.equal(otherOwnerSnapshot.ownerId, outsider.id);
+      assert.equal(otherOwnerSnapshot.workspaceId, secondWorkspace);
+      assertPersistedPlan(otherOwnerSnapshot, planResearchCampaign(legacyRequest));
+      const otherWorkspaceSnapshot = await snapshotCampaign(otherWorkspace.id);
+      assert.equal(otherWorkspaceSnapshot.ownerId, member.id);
+      assert.equal(otherWorkspaceSnapshot.workspaceId, secondWorkspace);
+      assert.equal((await createPlan(firstWorkspace, outsiderCookie, campaignRequest)).status, 403);
+      assert.equal((await createPlan(firstWorkspace, cookie, campaignRequest)).status, 403);
+
+      assert.deepEqual(await snapshotCampaign(v2Created.id), v2Before);
+      assert.deepEqual(await snapshotCampaign(legacyCampaign.id), legacyBefore);
+      assert.deepEqual(await snapshotCampaign(unknown.id), unknownBefore);
+      assert.equal(await partnerDb.researchCampaign.count({ where: {
+        workspaceId: firstWorkspace, ownerId: member.id, idempotencyKey: campaignRequest.idempotencyKey,
+      } }), 1);
+      assert.equal(await partnerDb.researchCampaign.count({ where: {
+        workspaceId: secondWorkspace, ownerId: member.id, idempotencyKey: legacyRequest.idempotencyKey,
+      } }), 1);
+      assert.deepEqual(await ledgerSnapshot(), ledgerBefore, "Planning cannot reserve money, quota or leases");
+      assert.equal(logs.includes("SMOKE_UNEXPECTED_AI_PROVIDER_DISPATCH"), false);
+      console.log("RD-04 HTTP campaign idempotency regression passed: v2 create/replay, v1 replay, conflicts, tenant isolation, immutable tasks/approvals, zero provider dispatch and ledger changes");
+      smokeClientIp = previousSmokeIp;
+    }
     const outsiderGmail = await call("/partner/google/gmail", { headers: { cookie: outsiderCookie } });
     assert.equal((await outsiderGmail.json()).connected, false);
     assert.equal((await call("/partner/google/gmail", {
@@ -1616,6 +1787,8 @@ try {
     method: "POST", headers: protectedHeaders,
   })).status, 409, "Legacy manual record must meet contact review gate");
   assert.equal((await call("/send", { method: "POST", headers: protectedHeaders })).status, 404);
+  assert.equal(logs.includes("SMOKE_UNEXPECTED_AI_PROVIDER_DISPATCH"), false,
+    "No AI provider transport may be attempted during HTTP smoke");
   console.log("HTTP integration smoke passed: auth, CSRF, encrypted key storage, candidates, no sending");
 } finally {
   server.kill("SIGTERM");
