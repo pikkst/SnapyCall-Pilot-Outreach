@@ -3,6 +3,20 @@
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { requireResearchPriceEnvelope, ResearchPricingUnavailable } from "../server/research-price-policy.js";
+
+// HTTP smoke uses the actual wall clock and live server-owned registry. The
+// offline pricing unit tests independently verify tariff values and expiry.
+// A disabled research feature must never become billable in either state.
+function expectedDisabledGeminiPricing() {
+  try {
+    const policy = requireResearchPriceEnvelope({ provider: "gemini", model: "gemini-2.5-flash" });
+    return { pricingStatus: "RESEARCH_DISABLED", worstCaseCents: policy.worstCaseCents };
+  } catch (error) {
+    if (!(error instanceof ResearchPricingUnavailable)) throw error;
+    return { pricingStatus: "MODEL_PRICING_UNAVAILABLE", worstCaseCents: null };
+  }
+}
 
 if (!process.env.DATABASE_URL?.includes("localhost:5432/pilot_test")) {
   throw new Error("Smoke test requires the disposable CI database");
@@ -831,7 +845,7 @@ try {
     })).json(), {
       monthlyLimitCents: null, currency: "USD", enforcedForPaidSearch: false,
       provider: "gemini", model: "gemini-2.5-flash",
-      pricingStatus: "RESEARCH_DISABLED", worstCaseCents: 200,
+      ...expectedDisabledGeminiPricing(),
       ledger: { monthUtc: new Date().toISOString().slice(0, 7) + "-01",
         reservedCents: 0, settledCents: 0, pendingReservations: 0,
         historicalTestExcludedCents: 0, effectiveSettledCents: 0,
@@ -857,7 +871,7 @@ try {
     assert.deepEqual(await budgetSaved.json(), {
       monthlyLimitCents: 500, currency: "USD", enforcedForPaidSearch: false,
       provider: "gemini", model: "gemini-2.5-flash",
-      pricingStatus: "RESEARCH_DISABLED", worstCaseCents: 200,
+      ...expectedDisabledGeminiPricing(),
       ledger: { monthUtc: new Date().toISOString().slice(0, 7) + "-01",
         reservedCents: 0, settledCents: 0, pendingReservations: 0,
         historicalTestExcludedCents: 0, effectiveSettledCents: 0,
