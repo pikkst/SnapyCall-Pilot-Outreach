@@ -674,8 +674,7 @@ test("pending December tariffs and retired Gemini 2.5 block discovery before key
   try {
     mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
     for (const [provider, model] of [["anthropic", "claude-sonnet-4-6"],
-      ["openai", "gpt-4.1-mini"], ["gemini", "gemini-3-flash-preview"],
-      ["gemini", "gemini-2.5-flash"]]) {
+      ["openai", "gpt-4.1-mini"], ["gemini", "gemini-2.5-flash"]]) {
       let touches = 0;
       const forbidden = async () => { touches++; throw new Error("Must not dispatch or reserve"); };
       const db = { aiSetting: { findUnique: async () => ({
@@ -688,5 +687,46 @@ test("pending December tariffs and retired Gemini 2.5 block discovery before key
       }), ResearchPricingUnavailable);
       assert.equal(touches, 0);
     }
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
+});
+
+test("renewed Gemini discovery still requires account gate and a matching new approval", async () => {
+  try {
+    mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
+    const setting = { provider: "gemini", model: "gemini-3-flash-preview",
+      encryptedApiKey: "synthetic-only" };
+    for (const overrides of [{ accountCapVerified: false }, { tavilyEnabled: false },
+      { tavilyApiKey: undefined }]) {
+      let touches = 0;
+      const forbidden = async () => { touches++; throw new Error("Must not dispatch or reserve"); };
+      const db = { aiSetting: { findUnique: async () => setting }, $transaction: forbidden };
+      await assert.rejects(() => runOneCampaignTask(db, input, {
+        search: forbidden, decrypt: forbidden, tavilyApiKey: "tvly-synthetic-test-key",
+        tavilyEnabled: true, accountCapVerified: true, ...overrides,
+      }), error => error instanceof ResearchWorkerPreflightError &&
+        error.code === "TAVILY_ACCOUNT_NOT_VERIFIED");
+      assert.equal(touches, 0);
+    }
+    // Existing successful worker fixture uses synthetic transports only.
+    const { db, events, getReservation } = fakeDatabase();
+    db.aiSetting.findUnique = async () => setting;
+    const result = await runOneCampaignTask(db, input, {
+      search: async ({ model, tavilyApiKey, maxInputTokens }) => {
+        events.push("provider-called");
+        assert.equal(model, "gemini-3-flash-preview");
+        assert.equal(tavilyApiKey, "tvly-synthetic-test-key");
+        assert.equal(maxInputTokens, 16_384);
+        return { candidates: [{ name: "Synthetic Expert", category: "AI_AUTOMATION",
+          sourceUrl: "https://example.org/people/synthetic", rationale: "Synthetic professional source" }],
+          sources: [{ url: "https://example.org/people/synthetic", title: "Synthetic profile" }] };
+      },
+      decrypt: () => "synthetic-key", tavilyApiKey: "tvly-synthetic-test-key",
+      tavilyEnabled: true, accountCapVerified: true,
+    });
+    assert.equal(result.status, "COMPLETED");
+    assert.equal(result.sendingEnabled, false);
+    assert.equal(events.filter(x => x === "provider-called").length, 1);
+    assert.ok(events.indexOf("money-reserved") < events.indexOf("provider-called"));
+    assert.equal(getReservation().chargedCents, 3);
   } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
 });

@@ -7,7 +7,7 @@ import { approveCampaignRun, reserveApprovedRunCall, finishApprovedRunTask,
   validateCampaignRunApproval, stopApprovedCampaignRun, ApprovedRunBlocked }
   from "../server/research-campaign-run-approval.js";
 import { tickApprovedCampaignRun } from "../server/research-approved-runner.js";
-import { researchPricePolicyRegistry, ResearchPricingUnavailable } from "../server/research-price-policy.js";
+import { researchPricePolicyRegistry, ResearchPricingUnavailable, requireResearchPriceEnvelope } from "../server/research-price-policy.js";
 
 const campaignId = "cmabcdefghijklmnopqrstu";
 const workspaceId = "cmabcdefghijklmnopqrstv";
@@ -405,8 +405,7 @@ test("December pending tariffs cannot create new spending approvals", async () =
   try {
     mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
     for (const [provider, model] of [["anthropic", "claude-sonnet-4-6"],
-      ["openai", "gpt-4.1-mini"], ["gemini", "gemini-3-flash-preview"],
-      ["gemini", "gemini-2.5-flash"]]) {
+      ["openai", "gpt-4.1-mini"], ["gemini", "gemini-2.5-flash"]]) {
       let transactions = 0;
       const db = { aiSetting: { findUnique: async () => ({ provider, model }) },
         $transaction: async () => { transactions++; throw new Error("Must not approve"); } };
@@ -432,11 +431,51 @@ test("existing approved runs cannot reserve against a December tariff version", 
       },
       researchCampaignTask: { count: async () => 0 },
     };
-    // This is a lower-level synthetic fencing test only. Production preflight
-    // will not return the disabled pending policy.
+    // Disabled candidates are used here only for lower-level synthetic fencing;
+    // Gemini's December policy is now selected by the real preflight.
     await assert.rejects(() => reserveApprovedRunCall(tx, {
       campaignId, workspaceId, ownerId, provider, model, price: pending,
     }), error => error instanceof ApprovedRunBlocked && error.code === "RUN_PRICE_OR_MODEL_CHANGED");
     assert.equal(writes, 0);
   }
+});
+
+test("new December Gemini approval binds the renewed price and cannot rewrite an old approval", async () => {
+  try {
+    mock.timers.setTime(Date.parse("2026-12-01T00:00:00Z"));
+    const setting = { provider: "gemini", model: "gemini-3-flash-preview" };
+    const renewed = requireResearchPriceEnvelope(setting);
+    const approvedLimits = { ...limits, maxWorstCaseCents: 9 };
+    let prior = null;
+    let writes = 0;
+    const tx = {
+      $queryRaw: async parts => parts.join(" ").includes("PartnerMembership")
+        ? [{ revokedAt: null }] : [{ id: campaignId, status: "QUEUED" }],
+      researchCampaignRun: {
+        findUnique: async () => prior,
+        create: async ({ data }) => {
+          writes++;
+          assert.equal(data.priceVersion, "tavily-basic-gemini3-flash-preview-2026-12-01");
+          assert.equal(data.worstCasePerCallCents, 3);
+          return { ...fakeRun, ...data };
+        },
+        updateMany: async () => { writes++; throw new Error("Must not reserve stale approval"); },
+      },
+      researchCampaignTask: { count: async () => 0 },
+      researchCampaignObservation: { count: async () => 0 },
+      auditEvent: { create: async () => {} },
+    };
+    const db = { aiSetting: { findUnique: async () => setting }, $transaction: fn => fn(tx) };
+    const request = { campaignId, workspaceId, ownerId, input: approvedLimits };
+    const result = await approveCampaignRun(db, request);
+    assert.equal(result.status, 201);
+    assert.equal(writes, 1);
+    prior = { ...fakeRun, ...setting, maxWorstCaseCents: 9,
+      worstCasePerCallCents: 3, priceVersion: "tavily-basic-gemini3-flash-preview-2026-11-18" };
+    assert.equal((await approveCampaignRun(db, request)).code, "RUN_APPROVAL_IMMUTABLE");
+    await assert.rejects(() => reserveApprovedRunCall(tx, {
+      campaignId, workspaceId, ownerId, ...setting, price: renewed,
+    }), error => error instanceof ApprovedRunBlocked && error.code === "RUN_PRICE_OR_MODEL_CHANGED");
+    assert.equal(writes, 1);
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
 });

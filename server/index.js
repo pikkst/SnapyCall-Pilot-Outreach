@@ -1086,7 +1086,9 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
   // reserve/settle integration and verified prices land in #44.
   let priceEnvelope;
   try {
-    priceEnvelope = requireResearchPriceEnvelope({ provider: setting.provider, model: setting.model });
+    priceEnvelope = requireResearchPriceEnvelope({
+      provider: setting.provider, model: setting.model,
+    }, { nativeSearchOnly: true });
   } catch (error) {
     if (error instanceof ResearchPricingUnavailable) {
       return res.status(503).json({

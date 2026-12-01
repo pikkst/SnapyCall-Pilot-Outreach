@@ -476,7 +476,11 @@ test("approved tariffs fail closed at the exact expiry boundary and afterwards",
       const expiry = requireResearchPriceEnvelope(setting).expiresAt.getTime();
       mock.timers.setTime(expiry - 1);
       assert.doesNotThrow(() => requireResearchPriceEnvelope(setting));
-      for (const time of [expiry, expiry + 1]) {
+      // Gemini 3 switches to a separately approved December version at the
+      // November boundary. All other November tariffs still expire there.
+      const finalExpiry = setting.model === "gemini-3-flash-preview"
+        ? Date.parse("2027-01-01T00:00:00Z") : expiry;
+      for (const time of [finalExpiry, finalExpiry + 1]) {
         mock.timers.setTime(time);
         assert.throws(() => requireResearchPriceEnvelope(setting), ResearchPricingUnavailable);
         const readiness = researchPriceReadiness({ setting, enabled: true, remainingCents: 100_000 });
@@ -489,7 +493,7 @@ test("approved tariffs fail closed at the exact expiry boundary and afterwards",
   }
 });
 
-test("December candidates retain exact reviewed monetary bounds but are not dispatchable", () => {
+test("December windows retain reviewed bounds; only Tavily and Gemini 3 are enabled", () => {
   const cases = [
     ["anthropic:claude-sonnet-4-6", "anthropic-sonnet-4-6-web-search-2026-12-01", 400, 308],
     ["openai:gpt-4.1-mini", "openai-gpt-4.1-mini-web-search-2026-12-01", 150, 47],
@@ -505,7 +509,8 @@ test("December candidates retain exact reviewed monetary bounds but are not disp
       assert.equal(pending.priceVersion, version);
       assert.notEqual(pending.priceVersion, historical.priceVersion);
       assert.equal(pending.billingContractVersion, historical.billingContractVersion);
-      assert.equal(pending.enforcementReady, false);
+      const activated = key === "gemini:gemini-3-flash-preview";
+      assert.equal(pending.enforcementReady, activated);
       assert.equal(pending.worstCaseCents, reserve);
       assert.equal(calculateResearchPricePolicyCeilingCents(pending), modeled);
       assert.ok(Object.isFrozen(pending));
@@ -519,14 +524,34 @@ test("December candidates retain exact reviewed monetary bounds but are not disp
       for (const instant of [pending.validFrom, "2026-12-15T00:00:00Z",
         "2026-12-31T23:59:59.999Z", pending.expiresAt]) {
         mock.timers.setTime(Date.parse(instant));
-        assert.throws(() => requireResearchPriceEnvelope({ provider, model,
-          enforcementReady: true, priceVersion: version,
-          expiresAt: new Date("2099-01-01") }), ResearchPricingUnavailable);
-        assert.deepEqual(researchPriceReadiness({ setting: { provider, model },
-          enabled: true, remainingCents: 100_000 }), {
-          provider, model, pricingStatus: "MODEL_PRICING_UNAVAILABLE",
-          worstCaseCents: null, enforcedForPaidSearch: false,
-        });
+        const setting = { provider, model };
+        if (activated && Date.now() < Date.parse(pending.expiresAt)) {
+          const renewed = requireResearchPriceEnvelope({
+            ...setting, priceVersion: historical.priceVersion, worstCaseCents: 1,
+            expiresAt: new Date("2099-01-01"),
+          });
+          assert.equal(renewed.priceVersion, version);
+          assert.equal(renewed.worstCaseCents, 3);
+          assert.equal(renewed.expiresAt.toISOString(), "2027-01-01T00:00:00.000Z");
+          assert.deepEqual(researchPriceReadiness({ setting,
+            enabled: true, remainingCents: 3 }), {
+            provider, model, pricingStatus: "READY",
+            worstCaseCents: 3, enforcedForPaidSearch: true,
+          });
+          assert.equal(researchPriceReadiness({ setting, enabled: true,
+            remainingCents: 2 }).pricingStatus, "INSUFFICIENT_APP_BUDGET");
+          assert.equal(researchPriceReadiness({ setting, enabled: false,
+            remainingCents: 100_000 }).enforcedForPaidSearch, false);
+        } else {
+          assert.throws(() => requireResearchPriceEnvelope({ ...setting,
+            enforcementReady: true, priceVersion: version,
+            expiresAt: new Date("2099-01-01") }), ResearchPricingUnavailable);
+          assert.deepEqual(researchPriceReadiness({ setting,
+            enabled: true, remainingCents: 100_000 }), {
+            provider, model, pricingStatus: "MODEL_PRICING_UNAVAILABLE",
+            worstCaseCents: null, enforcedForPaidSearch: false,
+          });
+        }
       }
     }
     const openai = researchPricePolicyRegistry["openai:gpt-4.1-mini"][1];
@@ -542,5 +567,20 @@ test("December candidates retain exact reviewed monetary bounds but are not disp
       assert.throws(() => requireResearchPriceEnvelope({ provider: "gemini", model }),
         ResearchPricingUnavailable);
     }
+  } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
+});
+
+test("native search cannot use the Tavily text-only tariff in either reviewed window", () => {
+  const setting = { provider: "gemini", model: "gemini-3-flash-preview" };
+  try {
+    for (const instant of [REVIEWED_RESEARCH_TIME, Date.parse("2026-12-01T00:00:00Z")]) {
+      mock.timers.setTime(instant);
+      assert.equal(requireResearchPriceEnvelope(setting).worstCaseCents, 3);
+      assert.throws(() => requireResearchPriceEnvelope(setting,
+        { nativeSearchOnly: true }), ResearchPricingUnavailable);
+    }
+    mock.timers.setTime(REVIEWED_RESEARCH_TIME);
+    assert.equal(requireResearchPriceEnvelope({ provider: "gemini", model: "gemini-2.5-flash" },
+      { nativeSearchOnly: true }).worstCaseCents, 200);
   } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
 });

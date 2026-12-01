@@ -112,12 +112,15 @@ export const researchPricePolicyRegistry = Object.freeze({
         inputCentsPerMillion: 50, outputCentsPerMillion: 300,
       }),
     }),
-    // Founder approved candidate envelope; account/billing verification pending.
+    // Founder approved the December renewal and attested the deployed
+    // Tavily Researcher key (PAYG off) and standard Gemini model entitlement.
+    // The existing worker account-cap, credential and immutable approval gates
+    // are still required; this tariff does not authorize a provider call.
     Object.freeze({
       provider: "gemini",
       model: "gemini-3-flash-preview",
       retrievalProvider: "tavily",
-      enforcementReady: false,
+      enforcementReady: true,
       priceVersion: "tavily-basic-gemini3-flash-preview-2026-12-01",
       validFrom: "2026-12-01T00:00:00Z",
       expiresAt: "2027-01-01T00:00:00Z",
@@ -205,7 +208,7 @@ export class ResearchPricingUnavailable extends Error {
 // Fail closed for every provider/model/tool combination not explicitly
 // approved under a versioned, bounded price envelope. Never accept browser
 // pricing, unbounded provider search calls or a wildcard model allowance.
-export function requireResearchPriceEnvelope({ provider, model }) {
+export function requireResearchPriceEnvelope({ provider, model }, { nativeSearchOnly = false } = {}) {
   if (typeof provider !== "string" || typeof model !== "string" ||
       !/^[a-z0-9][a-z0-9._-]{1,79}$/.test(model)) {
     throw new ResearchPricingUnavailable();
@@ -223,6 +226,9 @@ export function requireResearchPriceEnvelope({ provider, model }) {
   });
   const policy = current.length === 1 ? current[0] : null;
   if (!policy || policy.enforcementReady !== true ||
+      // The legacy native-search endpoint must never borrow a text-only
+      // dual-provider tariff to dispatch differently billed Google grounding.
+      (nativeSearchOnly && policy.billingContractVersion === "tavily-basic-gemini3-text-v1") ||
       !Number.isSafeInteger(policy.worstCaseCents) ||
       policy.worstCaseCents <= 0 ||
       // A positive client-independent amount alone proves nothing. Require
