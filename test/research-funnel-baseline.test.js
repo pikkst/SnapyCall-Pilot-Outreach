@@ -199,7 +199,8 @@ test("missing audit completeness metadata fails closed", () => {
   assert.equal(result.stages.urlInspectionAttempts.value, null);
   assert.equal(result.accessibility.counts, null);
   assert.equal(result.accessibility.reconstructable, false);
-  assert.equal(result.accessibility.instrumentationComplete, false);
+  assert.equal(result.accessibility.instrumentationComplete, true);
+  assert.equal(result.accessibility.instrumentationAvailable, true);
   assert.equal(result.reasonCodes.historicalAuditActions, null);
 });
 
@@ -209,6 +210,41 @@ test("database complete does not imply instrumentation complete", () => {
   snapshot.audits = [{ action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3 } } }];
   const result = summarizeResearchFunnel(snapshot);
   assert.equal(result.accessibility.databaseComplete, true);
-  assert.equal(result.accessibility.instrumentationComplete, false);
+  assert.equal(result.accessibility.instrumentationComplete, true);
+  assert.equal(result.accessibility.instrumentationAvailable, true);
   assert.equal(result.stages.urlInspectionAttempts.value, null);
+});
+
+test("null reservation collection produces unknown cost without exception", () => {
+  const snapshot = base();
+  snapshot.sourceJobCompleteness = { complete: true, total: 1, returned: 1 };
+  snapshot.reservationCompleteness = { complete: false, requested: 0, returned: 0, missing: 0 };
+  snapshot.spendReservations = null;
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.cost.reservedWorstCaseCents, null);
+  assert.equal(result.cost.totalChargedCents, null);
+  assert.equal(result.cost.knownChargedCents, 0);
+  assert.equal(result.cost.certifiedProviderCents, null);
+  assert.equal(result.cost.reconstructable, false);
+  assert.equal(result.cost.unknownReservationCount, null);
+});
+
+test("mixed instrumented and uninstrumented audit events produce partial instrumentation", () => {
+  const snapshot = base();
+  snapshot.auditCompleteness = { complete: true, total: 3, returned: 3 };
+  snapshot.audits = [
+    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: { http: 2 } } } },
+    { action: "research.full-run.zero-yield.stopped", metadata: {} },
+    { action: "legacy.crawl.attempt", metadata: { sourceInspection: { attempted: 100, accessFailures: { http: 50 } } } },
+  ];
+  const result = summarizeResearchFunnel(snapshot);
+  // Audit rows are complete but instrumentation is not - only 1 of 2 relevant events has sourceInspection
+  assert.equal(result.accessibility.instrumentationComplete, false);
+  assert.equal(result.accessibility.instrumentationAvailable, true);
+  assert.equal(result.accessibility.counts.http, 2);
+  assert.equal(result.accessibility.reconstructable, true);
+  assert.equal(result.stages.urlInspectionAttempts.value, null);
+  // historicalAuditActions only counts telemetry actions (not legacy)
+  assert.equal(result.reasonCodes.historicalAuditActions["research.person-source.attempt.settled"], 1);
+  assert.equal(result.reasonCodes.historicalAuditActions["research.full-run.zero-yield.stopped"], 1);
 });

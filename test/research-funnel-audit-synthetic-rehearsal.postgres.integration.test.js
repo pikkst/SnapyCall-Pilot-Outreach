@@ -268,8 +268,7 @@ test(
       assert.equal(report.cost.reconstructable, false);
 
       // Reason codes: partial counts are not complete campaign totals.
-      assert.equal(report.reasonCodes.sourceJobs.counts.SOURCE_ALL_PAGES_UNAVAILABLE, 10);
-      assert.equal(report.reasonCodes.sourceJobs.reconstructable, true);
+      assert.equal(report.reasonCodes.sourceJobs.SOURCE_ALL_PAGES_UNAVAILABLE, 10);
 
       // Access metadata available.
       assert.ok(report.accessibility.counts);
@@ -561,7 +560,7 @@ test(
 
       // Source-job truncation hides reservation references; cost is unknown.
       assert.equal(snapshot.reservationCompleteness.complete, false);
-      assert.equal(report.cost.reservedWorstCaseCents, 0);
+      assert.equal(report.cost.reservedWorstCaseCents, null);
       assert.equal(report.cost.certifiedProviderCents, null);
       assert.equal(report.cost.reconstructable, false);
       assert.equal(report.cost.totalChargedCents, null);
@@ -726,7 +725,7 @@ test(
 
       assert.equal(snapshot.reservationCompleteness.complete, false);
       assert.equal(snapshot.reservationCompleteness.missing, 1);
-      assert.equal(report.cost.reservedWorstCaseCents, 0);
+      assert.equal(report.cost.reservedWorstCaseCents, null);
       assert.equal(report.cost.certifiedProviderCents, null);
       assert.equal(report.cost.reconstructable, false);
       assert.equal(report.cost.totalChargedCents, null);

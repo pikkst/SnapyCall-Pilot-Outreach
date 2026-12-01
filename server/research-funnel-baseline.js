@@ -104,6 +104,12 @@ export function summarizeResearchFunnel(snapshot) {
     row?.emailTriageStatus === "REVIEW_REQUIRED").length;
   const attemptedUrls = inspectionAttempts(audits);
   const failures = failureCounts(audits);
+  // Independent instrumentation completeness: distinguish complete audit-row
+  // retrieval from actual source-inspection telemetry availability.
+  const instrumentationAvailable = audits.some(event =>
+    TELEMETRY_ACTIONS.has(event?.action) && event?.metadata?.sourceInspection?.attempted !== undefined);
+  const instrumentationComplete = audits.length > 0 && audits.every(event =>
+    !TELEMETRY_ACTIONS.has(event?.action) || (event?.metadata?.sourceInspection?.attempted !== undefined && Number.isSafeInteger(event.metadata.sourceInspection.attempted) && event.metadata.sourceInspection.attempted >= 0));
   const sourceCompleted = jobs.filter(row => row?.status === "COMPLETED").length;
   const sourceAttempted = jobs.filter(row => Number.isSafeInteger(row?.attempts) && row.attempts > 0).length;
   const costs = Array.isArray(snapshot.spendReservations) ? snapshot.spendReservations : null;
@@ -119,7 +125,7 @@ export function summarizeResearchFunnel(snapshot) {
     sourceJobsAttempted: metric(sourceJobsComplete ? sourceAttempted : null, "source jobs with attempts > 0", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.attempts", sourceJobsComplete && snapshot.sourceJobCompleteness?.total !== null),
     sourceJobsCompleted: metric(sourceJobsComplete ? sourceCompleted : null, "source jobs status COMPLETED", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.status", sourceJobsComplete),
     providerCitedUrls: metric(sourceJobsComplete ? new Set(jobs.map(row => row?.proposedSourceUrl).filter(url => typeof url === "string" && url.length > 0)).size : null, "distinct persisted proposed source URLs", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.proposedSourceUrl", sourceJobsComplete),
-    urlInspectionAttempts: metric(auditComplete ? attemptedUrls : null, "URL inspection attempts", null, "AuditEvent.metadata.sourceInspection.attempted", auditComplete && attemptedUrls !== null),
+    urlInspectionAttempts: metric(auditComplete && instrumentationComplete ? attemptedUrls : null, "URL inspection attempts", null, "AuditEvent.metadata.sourceInspection.attempted", auditComplete && instrumentationComplete && attemptedUrls !== null),
     readablePages: metric(observationsComplete ? readable : null, "readable inspection outcomes", observationsComplete ? inspected : null, "ResearchCampaignObservation.emailTriageStatus", observationsComplete),
     reviewRequired: metric(complete ? reviewRequired : null, "review-required observation rows", observationsComplete ? inspected : null, "ResearchCampaignObservation.emailTriageStatus", complete),
     namedPersonEmailEvidence: metric(complete ? namedEmailEvidence : null, "named-email evidence rows requiring review", observationsComplete ? inspected : null, "ResearchCampaignObservation.emailTriageStatus + emailTriageCode", complete),
@@ -133,24 +139,28 @@ export function summarizeResearchFunnel(snapshot) {
     historicalAuditActions: auditComplete ? countBy(audits, "action") : null,
   });
   const accessibility = Object.freeze({
-    counts: auditComplete && failures.available ? failures.counts : null,
+    counts: instrumentationAvailable && failures.available ? failures.counts : null,
     source: "AuditEvent.metadata.sourceInspection.accessFailures",
-    reconstructable: auditComplete && failures.available,
-    instrumentationComplete: auditComplete,
+    reconstructable: instrumentationAvailable && failures.available,
+    instrumentationComplete,
+    instrumentationAvailable,
     databaseComplete,
-    note: !auditComplete ? "Audit snapshot is truncated; access categories are unknown." : failures.available ? "Current allowlisted access-failure counters only; legacy events are unknown." : "No access-failure metadata was persisted; do not infer zeros.",
+    note: !auditComplete ? "Audit snapshot is truncated; access categories are unknown." : !instrumentationAvailable ? "No source-inspection instrumentation persisted; access categories are unknown." : instrumentationComplete && failures.available ? "Current allowlisted access-failure counters only; legacy events are unknown." : "Instrumentation is incomplete; some telemetry counters may be missing.",
   });
   const missingReservations = snapshot.reservationCompleteness?.missing ?? null;
-  const unknownReservationCount = sourceJobsComplete
+  const unknownReservationCount = sourceJobsComplete && costs !== null
     ? (missingReservations ?? 0) + costs.filter(row => !Number.isSafeInteger(row?.chargedCents)).length
     : null;
-  const reservedWorstCaseCents = costs === null ? null
-    : costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.reservedCents) ? row.reservedCents : 0), 0);
-  const knownChargedCents = costs === null ? 0
-    : costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.chargedCents) ? row.chargedCents : 0), 0);
+  const reservedWorstCaseCents = costs !== null
+    ? costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.reservedCents) ? row.reservedCents : 0), 0)
+    : null;
+  const knownChargedCents = costs !== null
+    ? costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.chargedCents) ? row.chargedCents : 0), 0)
+    : 0;
   const allChargedSafe = costs !== null && costs.every(row => Number.isSafeInteger(row?.chargedCents));
   const allReservedSafe = costs !== null && costs.every(row => Number.isSafeInteger(row?.reservedCents));
   const costReconstructable = reservationComplete && allChargedSafe;
+  const reservedComplete = reservationComplete && allReservedSafe;
   const cost = costs === null ? Object.freeze({
     reservedWorstCaseCents: null,
     certifiedProviderCents: null,
@@ -161,14 +171,14 @@ export function summarizeResearchFunnel(snapshot) {
     reconstructable: false,
     note: "Unknown or unreconciled cost is not zero.",
   }) : Object.freeze({
-    reservedWorstCaseCents: allReservedSafe ? reservedWorstCaseCents : null,
+    reservedWorstCaseCents: reservedComplete ? reservedWorstCaseCents : null,
     certifiedProviderCents: null,
     totalChargedCents: costReconstructable ? costs.reduce((sum, row) => sum + row.chargedCents, 0) : null,
     knownChargedCents,
     unknownReservationCount,
     source: "ResearchSpendReservation.chargedCents",
     reconstructable: costReconstructable,
-    note: !reservationComplete ? "Some source-job reservations were not returned; totalChargedCents is unknown." : costs.some(row => row?.chargedCents == null) ? "Some reservations are unreconciled; totalChargedCents is unknown." : "All supplied reservations have charged cents.",
+    note: !reservationComplete ? "Some source-job reservations were not returned; totalChargedCents is unknown." : !allReservedSafe ? "Some reserved cents are unavailable; reservedWorstCaseCents is unknown." : costs.some(row => row?.chargedCents == null) ? "Some reservations are unreconciled; totalChargedCents is unknown." : "All supplied reservations have charged cents.",
   });
   // Persisted terminal evidence only; never infer a cause from a campaign status.
   const terminalStates = new Set(["PARTIAL", "READY_FOR_REVIEW", "NEEDS_REVIEW"]);

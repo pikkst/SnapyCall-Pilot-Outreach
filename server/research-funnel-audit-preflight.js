@@ -75,7 +75,15 @@ export async function checkAuditDatabase(tx, selection) {
   // Table ownership must not exist (no ownership of application tables).
   const [ownership] = await tx.$queryRaw`SELECT count(*) AS owned_tables FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user`;
   if (!ownership || Number(ownership.owned_tables) > 0) return Object.freeze({ ok: false, code: "AUDIT_ROLE_NOT_RESTRICTED" });
+  // Approved SELECT privilege surface: audit_reader must have SELECT on every
+  // audit table. Check SELECT authorization BEFORE schema compatibility because
+  // information_schema column visibility depends on table-level SELECT privilege.
+  const selectPrivilegesSql = `SELECT table_name, has_table_privilege(current_user, 'public.' || quote_ident(table_name), 'SELECT') AS can_select FROM (VALUES ${valuesList()}) AS tables(table_name)`;
+  const selectPrivileges = await tx.$queryRawUnsafe(selectPrivilegesSql);
+  if (selectPrivileges.some(row => row.can_select !== true)) return Object.freeze({ ok: false, code: "AUDIT_SELECT_SURFACE_INCOMPLETE" });
   // Schema compatibility: required columns must exist on each audit table.
+  // Only checked after SELECT is verified so information_schema.columns
+  // is guaranteed visible for all audit tables.
   const columnsSql = `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'`;
   const columns = await tx.$queryRawUnsafe(columnsSql);
   const found = new Map();
@@ -87,11 +95,6 @@ export async function checkAuditDatabase(tx, selection) {
   const schemaCompatible = [...REQUIRED_SCHEMA].every(([table, required]) =>
     required.every(column => found.get(table.toLowerCase())?.includes(column)));
   if (!schemaCompatible) return Object.freeze({ ok: false, code: "AUDIT_SCHEMA_INCOMPATIBLE" });
-  // Approved SELECT privilege surface: audit_reader must have SELECT on every
-  // audit table (additive check, after Revision 3 privilege rejection checks).
-  const selectPrivilegesSql = `SELECT table_name, has_table_privilege(current_user, 'public.' || quote_ident(table_name), 'SELECT') AS can_select FROM (VALUES ${valuesList()}) AS tables(table_name)`;
-  const selectPrivileges = await tx.$queryRawUnsafe(selectPrivilegesSql);
-  if (selectPrivileges.some(row => row.can_select !== true)) return Object.freeze({ ok: false, code: "AUDIT_SELECT_SURFACE_INCOMPLETE" });
   return Object.freeze({ ok: true, database: identity.database, role: identity.role, schemaCompatible });
 }
 

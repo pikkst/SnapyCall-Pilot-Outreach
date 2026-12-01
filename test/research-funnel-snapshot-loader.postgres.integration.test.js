@@ -69,10 +69,12 @@ test("PostgreSQL read-only snapshot accepts active membership and rejects revoke
 });
 
 test("PostgreSQL preflight rejects prohibited role memberships, outside-set column grants, ownership, and incomplete SELECT surface", { skip: !integration }, async () => {
+  assertAuditFixtureUrls();
   const writer = new PrismaClient();
   const auditDb = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
   const nonce = randomUUID().slice(0, 8);
   try {
+    await verifyAuditFixtureConnections(writer, auditDb);
     const user = await writer.partnerUser.create({ data: {
       emailNormalized: `rd01c-${nonce}@example.org`, googleSub: `rd01c-${nonce}`,
     } });
@@ -90,34 +92,46 @@ test("PostgreSQL preflight rejects prohibited role memberships, outside-set colu
 
     // Prohibited role membership: audit_reader must not be a member of any role.
     await writer.$executeRawUnsafe(`CREATE ROLE rd01c_member_${nonce} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD 'audit_pw'`);
-    await writer.$executeRawUnsafe(`GRANT rd01c_member_${nonce} TO audit_reader`);
-    const roleMember = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
-    assert.equal(roleMember.code, "AUDIT_ROLE_NOT_RESTRICTED");
-    await writer.$executeRawUnsafe(`REVOKE rd01c_member_${nonce} FROM audit_reader`);
-    await writer.$executeRawUnsafe(`DROP ROLE IF EXISTS rd01c_member_${nonce}`);
+    try {
+      await writer.$executeRawUnsafe(`GRANT rd01c_member_${nonce} TO audit_reader`);
+      const roleMember = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
+      assert.equal(roleMember.code, "AUDIT_ROLE_NOT_RESTRICTED");
+    } finally {
+      await writer.$executeRawUnsafe(`REVOKE rd01c_member_${nonce} FROM audit_reader`);
+      await writer.$executeRawUnsafe(`DROP ROLE IF EXISTS rd01c_member_${nonce}`);
+    }
 
     // Outside-set column grant: INSERT on a column of a non-audit table must be rejected.
     await writer.$executeRawUnsafe('GRANT INSERT ("id") ON TABLE "ResearchCampaign" TO audit_reader');
-    const outsideColumn = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
-    assert.equal(outsideColumn.code, "AUDIT_ROLE_NOT_RESTRICTED");
-    await writer.$executeRawUnsafe('REVOKE INSERT ("id") ON TABLE "ResearchCampaign" FROM audit_reader');
+    try {
+      const outsideColumn = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
+      assert.equal(outsideColumn.code, "AUDIT_ROLE_NOT_RESTRICTED");
+    } finally {
+      await writer.$executeRawUnsafe('REVOKE INSERT ("id") ON TABLE "ResearchCampaign" FROM audit_reader');
+    }
 
     // Table ownership: audit_reader must not own any application table.
     const [originalOwner] = await writer.$queryRawUnsafe(
       `SELECT tableowner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'ResearchCampaignTask'`
     );
     await writer.$executeRawUnsafe(`ALTER TABLE "ResearchCampaignTask" OWNER TO audit_reader`);
-    const owned = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
-    assert.equal(owned.code, "AUDIT_ROLE_NOT_RESTRICTED");
-    await writer.$executeRawUnsafe(`ALTER TABLE "ResearchCampaignTask" OWNER TO ${originalOwner.tableowner}`);
+    try {
+      const owned = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
+      assert.equal(owned.code, "AUDIT_ROLE_NOT_RESTRICTED");
+    } finally {
+      await writer.$executeRawUnsafe(`ALTER TABLE "ResearchCampaignTask" OWNER TO ${originalOwner.tableowner}`);
+    }
     // ALTER OWNER revokes explicit grants; restore SELECT surface.
     await writer.$executeRawUnsafe('GRANT SELECT ON TABLE "public"."ResearchCampaignTask" TO audit_reader');
 
     // Incomplete SELECT surface: revoking SELECT from an audit table must be rejected.
     await writer.$executeRawUnsafe('REVOKE SELECT ON TABLE "ResearchFullRun" FROM audit_reader');
-    const missingSelect = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
-    assert.equal(missingSelect.code, "AUDIT_SELECT_SURFACE_INCOMPLETE");
-    await writer.$executeRawUnsafe('GRANT SELECT ON TABLE "ResearchFullRun" TO audit_reader');
+    try {
+      const missingSelect = await preflightHistoricalFunnelAudit(auditDb, baseSelection);
+      assert.equal(missingSelect.code, "AUDIT_SELECT_SURFACE_INCOMPLETE");
+    } finally {
+      await writer.$executeRawUnsafe('GRANT SELECT ON TABLE "ResearchFullRun" TO audit_reader');
+    }
 
     // Clean state: all checks pass.
     const clean = await preflightHistoricalFunnelAudit(auditDb, baseSelection);

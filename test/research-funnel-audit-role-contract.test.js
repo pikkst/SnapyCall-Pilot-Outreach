@@ -94,6 +94,9 @@ function db({
       }
       if (q.includes("pg_tables")) return [{ owned_tables: String(ownedTables) }];
       if (q.includes("information_schema.columns")) return columns;
+      if (q.includes("has_table_privilege") && q.includes("'SELECT'")) {
+        return AUDIT_TABLES.map((table) => ({ table_name: table, can_select: true }));
+      }
       if (q.includes("quote_ident")) return wr;
       return [identity];
     },
@@ -253,6 +256,9 @@ test("checkAuditDatabase rejects schema missing a required column", async () => 
       if (q.includes("information_schema.columns") && q.includes("has_column_privilege")) return [];
       if (q.includes("information_schema.tables") && q.includes("has_table_privilege")) return writeRows(false);
       if (q.includes("pg_tables")) return [{ owned_tables: "0" }];
+      if (q.includes("has_table_privilege") && q.includes("'SELECT'")) {
+        return AUDIT_TABLES.map((table) => ({ table_name: table, can_select: true }));
+      }
       if (q.includes("information_schema.columns")) return allColumns;
       if (q.includes("quote_ident")) return writeRows(false);
       return [identityRow()];
