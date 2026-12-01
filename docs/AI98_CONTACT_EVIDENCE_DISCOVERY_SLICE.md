@@ -1,7 +1,8 @@
 # AI98 — Contact-evidence discovery, first bounded engineering slice
 
-**Status:** Candidate for CTO review; no paid or live rollout authorization.  
-**Baseline:** `0e234295949f64307588ee82c1b0cb6cca8715ce`.  
+**Status:** CTO accepted the contact-first discovery implementation on 2026-12-01; Founder authorized merge after exact-HEAD CI. No paid or live rollout authorization.  
+**Original baseline:** `0e234295949f64307588ee82c1b0cb6cca8715ce`.
+**Reconciled main:** `ba9f6b2d801b270e5087e5093e800f8fdada9fd1`.  
 **Scope:** Founder/CTO priority on usable, independently qualified professional contacts; keep pricing renewal PR #202 separate.
 
 ## Root cause and narrow change
@@ -18,7 +19,7 @@ This is a narrow first implementation slice, NOT a measured improvement in email
 
 ## Release holds
 
-- PR #202: Tavily/Gemini December pricing candidate remains fail-closed pending trusted account/billing evidence (especially Tavily hard cap, model entitlement and combined output billing bounds). Other providers remain deferred.
-- No merge, deploy, paid call, real-data audit, automatic acceptance or outbound sending without separate authorization.
+- PR #202 merged at `ba9f6b2d801b270e5087e5093e800f8fdada9fd1`; all four main-push CI workflows passed. December Tavily Basic + Gemini 3 Flash Preview pricing is renewed at 3c per bounded attempt until 2027-01-01T00:00:00Z, based on the documented Founder account attestation. All existing operator account-cap, owner budget and approval gates remain mandatory. Other providers remain disabled. Neither deployment nor live paid execution is authorized by this merge.
+- Founder authorized this PR's merge only after successful exact-HEAD CI; deployment, paid calls, real-data audit, automatic acceptance and outbound sending require separate authorization.
 - No schema migration, new endpoint, new worker, extra retrieval, user-budget change or historical approval mutation.
-- Exact-HEAD CI and CTO review required before rollout. Cost per qualified contact and distinct independently qualified pairs are the outcome metrics; a synthetic source-selection regression is not actual yield.
+- CTO accepted the original implementation HEAD; the reconciled HEAD must pass applicable CI before merge. PR #202 P2-01 enabled HTTP native-search rejection regression remains required before final paid-research release acceptance. Cost per qualified contact and distinct independently qualified pairs are the outcome metrics; a synthetic source-selection regression is not actual yield.
