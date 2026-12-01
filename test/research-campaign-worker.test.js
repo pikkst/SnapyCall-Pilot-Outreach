@@ -19,7 +19,7 @@ function fakeDatabase({ queued = true, member = true,
   memberAtCommit = true, providerResult = "ok", failedCAS = false,
   settlementUnavailable = false, certifiedUsage = null, approvedRun = false,
   failedZeroEvidenceCAS = false, pacingWaitMs = 0,
-  intentAuditUnavailable = false } = {}) {
+  intentAuditUnavailable = false, persistedQuery = "AI workflow consultants" } = {}) {
   const events = [];
   let reservation;
   let membershipLocks = 0;
@@ -33,7 +33,7 @@ function fakeDatabase({ queued = true, member = true,
       }
       if (sql.includes('FROM "ResearchCampaign"')) return [{ id: campaignId }];
       if (sql.includes('FROM "ResearchCampaignTask"')) return queued ?
-        [{ id: "task-1", attempts: 0, query: "AI workflow consultants", resultLimit: 10 }] : [];
+        [{ id: "task-1", attempts: 0, query: persistedQuery, resultLimit: 10 }] : [];
       if (sql.includes('FROM "ResearchUserLimits"')) return [
         { dailyLimit: 50, maxCandidates: 10, maxConcurrent: 1 },
       ];
@@ -729,4 +729,63 @@ test("renewed Gemini discovery still requires account gate and a matching new ap
     assert.ok(events.indexOf("money-reserved") < events.indexOf("provider-called"));
     assert.equal(getReservation().chargedCents, 3);
   } finally { mock.timers.setTime(REVIEWED_RESEARCH_TIME); }
+});
+
+test("persisted v2 planner task reaches actual Tavily request unchanged through reserved worker", async () => {
+  const { planResearchCampaign, LEGACY_CAMPAIGN_PLAN_VERSION } =
+    await import("../server/research-campaign-planner.js");
+  const { researchTavilyGeminiCandidates } = await import("../server/ai-research.js");
+  const { createHash } = await import("node:crypto");
+  const criteria = { query: "Find experienced AI automation consultants",
+    targetCount: 100, idempotencyKey: "6c8d3e48-14fc-4f67-b0c1-e70cf9c48fad" };
+  const plans = [planResearchCampaign(criteria), planResearchCampaign(criteria,
+    { planVersion: LEGACY_CAMPAIGN_PLAN_VERSION })];
+  const url = "https://example.org/people/synthetic";
+  const sourceId = createHash("sha256").update(url, "utf8").digest("hex");
+  for (const plan of plans) {
+    const task = plan.tasks[0];
+    const { db, events, getReservation } = fakeDatabase({ persistedQuery: task.query });
+    db.aiSetting.findUnique = async () => ({
+      provider: "gemini", model: "gemini-3-flash-preview",
+      encryptedApiKey: "synthetic-only",
+    });
+    const calls = [];
+    const output = await runOneCampaignTask(db, input, {
+      search: config => researchTavilyGeminiCandidates(config, {
+        observedAt: () => "2026-11-18T00:00:00.000Z",
+        tavilyPost: async (_url, _headers, body) => {
+          calls.push("tavily");
+          assert.ok(events.includes("money-reserved"));
+          assert.equal(body.query, task.query);
+          assert.equal(body.search_depth, "basic");
+          assert.equal(body.max_results, 20);
+          assert.equal(body.auto_parameters, false);
+          return { results: [{ url, title: "Synthetic professional contact",
+            content: "Synthetic Expert offers AI automation consulting and business inquiries." }],
+            usage: { credits: 1 } };
+        },
+        geminiPost: async (url) => {
+          if (url.endsWith(":countTokens")) {
+            calls.push("count");
+            return { totalTokens: 850 };
+          }
+          assert.ok(url.endsWith(":generateContent"));
+          calls.push("generate");
+          return { candidates: [{ finishReason: "STOP", content: { parts: [{
+            text: JSON.stringify({ candidates: [{ name: "Synthetic Expert",
+              category: "AI_AUTOMATION", sourceId,
+              rationale: "Synthetic public professional source" }] }),
+          }] } }] };
+        },
+      }),
+      decrypt: () => "synthetic-gemini-key",
+      tavilyApiKey: "tvly-synthetic-test-key",
+      tavilyEnabled: true, accountCapVerified: true, now: () => now,
+    });
+    assert.equal(output.status, "COMPLETED");
+    assert.equal(output.observed, 1);
+    assert.equal(output.sendingEnabled, false);
+    assert.deepEqual(calls, ["tavily", "count", "generate"]);
+    assert.equal(getReservation().chargedCents, 3);
+  }
 });

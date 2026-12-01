@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { nextAdaptiveDiscoveryTask, maybeAppendAdaptiveDiscoveryTask }
   from "../server/research-adaptive-discovery.js";
-import { planResearchCampaign } from "../server/research-campaign-planner.js";
+import { createHash } from "node:crypto";
+import { planResearchCampaign, LEGACY_CAMPAIGN_PLAN_VERSION }
+  from "../server/research-campaign-planner.js";
 
 const input = {
   query: "Find experienced independent AI automation consultants",
@@ -108,4 +110,41 @@ test("first 24 tasks are not recreated and do not gain new paid entitlement", as
   const result = await maybeAppendAdaptiveDiscoveryTask(f.tx, f.params);
   assert.equal(result.appended, false);
   assert.deepEqual(f.records, []);
+});
+
+test("v2 adaptive tasks preserve contact intent, user criteria and provider bound for all indexes", () => {
+  const suffix = Math.max(...plan.tasks.map(t => t.query.length - input.query.length));
+  const longest = "A".repeat(350 - suffix);
+  for (const query of [input.query, longest]) {
+    const selected = { ...campaign, query };
+    const generated = Array.from({ length: 226 }, (_, i) =>
+      nextAdaptiveDiscoveryTask(selected, 24 + i));
+    assert.equal(new Set(generated.map(t => t.query)).size, 226);
+    for (const task of generated) {
+      assert.ok(task.query.startsWith(query + "; "));
+      assert.ok(task.query.length <= 350);
+      assert.ok(task.query.includes(task.region));
+      assert.ok(task.query.includes(task.facet));
+      assert.match(task.query, /public named business email/);
+      assert.doesNotMatch(task.query, /More original profiles|Additional direct professional profiles/);
+    }
+  }
+});
+
+test("v1 adaptive history uses the exact historical seed, query and key after planner upgrade", async () => {
+  const old = { ...input, planVersion: LEGACY_CAMPAIGN_PLAN_VERSION };
+  const expected = [input.query, "Additional direct professional profiles in",
+    "United States and Canada;", "independent consultants and freelance practitioners;",
+    "consultants with independent professional biography pages; round", "1"].join(" ");
+  const task = nextAdaptiveDiscoveryTask(old, 24);
+  assert.equal(task.query, expected);
+  assert.equal(task.key, createHash("sha256").update(JSON.stringify([
+    "ai98-adaptive-discovery-v1", LEGACY_CAMPAIGN_PLAN_VERSION, 24, expected,
+  ])).digest("hex"));
+  const f = fixture();
+  f.params.campaign = old;
+  const result = await maybeAppendAdaptiveDiscoveryTask(f.tx, f.params);
+  assert.equal(result.appended, true);
+  assert.equal(f.records[0].query, expected);
+  assert.equal(f.records[0].taskKey, task.key);
 });

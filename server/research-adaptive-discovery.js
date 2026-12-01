@@ -2,7 +2,8 @@
 // These are NEW approved search tasks, never retries of a billable attempt.
 // Each task is generated at most once under the locked campaign row.
 import { createHash } from "node:crypto";
-import { planResearchCampaign } from "./research-campaign-planner.js";
+import { planResearchCampaign, LEGACY_CAMPAIGN_PLAN_VERSION,
+  CURRENT_CAMPAIGN_PLAN_VERSION } from "./research-campaign-planner.js";
 
 const MAX_PLANNED_TASKS = 250;
 const MAX_STORED_EVIDENCE = 250;
@@ -23,9 +24,12 @@ export function nextAdaptiveDiscoveryTask({ query, targetCount, planVersion,
       index >= MAX_PLANNED_TASKS) {
     throw new TypeError("Adaptive discovery index must be within 24..249");
   }
+  if (![LEGACY_CAMPAIGN_PLAN_VERSION, CURRENT_CAMPAIGN_PLAN_VERSION].includes(planVersion)) {
+    throw new TypeError("Known campaign planner version required");
+  }
   const base = planResearchCampaign({
     query, targetCount, idempotencyKey,
-  });
+  }, { planVersion });
   if (base.planVersion !== planVersion || base.tasks.length !== 24) {
     throw new TypeError("Known campaign planner version required");
   }
@@ -38,14 +42,20 @@ export function nextAdaptiveDiscoveryTask({ query, targetCount, planVersion,
   // The original campaign input permits up to 240 characters. The
   // provider query limit remains 350; never make a paid result uncommittable
   // just because a legal input needs a shorter deterministic supplement.
-  const detailed = [
+  const legacy = planVersion === LEGACY_CAMPAIGN_PLAN_VERSION;
+  const detailed = legacy ? [
     query, "Additional direct professional profiles in",
     seed.region + ";", seed.facet + ";", focus + "; round", String(round),
-  ].join(" ");
-  const compact = [
+  ].join(" ") : [
+    seed.query, "individually published business contact", "round " + round,
+  ].join("; ");
+  const compact = legacy ? [
     query, "More original profiles in", seed.region,
     "batch", String(round), "facet", String(index % 24),
-  ].join(" ");
+  ].join(" ") : [
+    query, seed.region, seed.facet, "public named business email",
+    "round " + round,
+  ].join("; ");
   const fullQuery = detailed.length <= 350 ? detailed : compact;
   if (fullQuery.length > 350) {
     throw new TypeError("Adaptive query exceeds provider bound");
@@ -54,7 +64,8 @@ export function nextAdaptiveDiscoveryTask({ query, targetCount, planVersion,
     index, limit: seed.limit, query: fullQuery,
     region: seed.region, facet: seed.facet,
     key: createHash("sha256").update(JSON.stringify([
-      "ai98-adaptive-discovery-v1", planVersion, index, fullQuery,
+      legacy ? "ai98-adaptive-discovery-v1" : "ai98-adaptive-discovery-v2",
+      planVersion, index, fullQuery,
     ])).digest("hex"),
   });
 }
