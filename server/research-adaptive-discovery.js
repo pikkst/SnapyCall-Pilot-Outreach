@@ -18,6 +18,21 @@ const FOCUSES = Object.freeze([
   "independent specialists with clear published expertise",
 ]);
 
+// One genuinely different source type per adaptive round (10 rounds cover
+// indexes 24..249). Compact wording retains the same focus at the query cap.
+const CONTACT_FOCUSES = Object.freeze([
+  "consulting services",
+  "staff directory",
+  "expert biography",
+  "speaker contact",
+  "advisor booking",
+  "founder profile",
+  "author contact",
+  "trainer biography",
+  "practice contact",
+  "association biography",
+]);
+
 export function nextAdaptiveDiscoveryTask({ query, targetCount, planVersion,
   idempotencyKey }, index) {
   if (!Number.isInteger(index) || index < 24 ||
@@ -43,18 +58,20 @@ export function nextAdaptiveDiscoveryTask({ query, targetCount, planVersion,
   // provider query limit remains 350; never make a paid result uncommittable
   // just because a legal input needs a shorter deterministic supplement.
   const legacy = planVersion === LEGACY_CAMPAIGN_PLAN_VERSION;
+  const contactFocus = CONTACT_FOCUSES[round - 1];
+  if (!legacy && !contactFocus) throw new TypeError("Unknown adaptive contact focus");
   const detailed = legacy ? [
     query, "Additional direct professional profiles in",
     seed.region + ";", seed.facet + ";", focus + "; round", String(round),
   ].join(" ") : [
-    seed.query, "individually published business contact", "round " + round,
+    base.query, seed.region, seed.facet,
+    "official " + contactFocus + " pages explicitly publishing a public named business email",
   ].join("; ");
   const compact = legacy ? [
     query, "More original profiles in", seed.region,
     "batch", String(round), "facet", String(index % 24),
   ].join(" ") : [
-    query, seed.region, seed.facet, "public named business email",
-    "round " + round,
+    base.query, seed.region, seed.facet, contactFocus, "public named business email",
   ].join("; ");
   const fullQuery = detailed.length <= 350 ? detailed : compact;
   if (fullQuery.length > 350) {
