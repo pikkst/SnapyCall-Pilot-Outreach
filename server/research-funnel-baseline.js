@@ -5,13 +5,9 @@ import { summarizeQualifiedEmailEvidence } from "./research-qualified-evidence.j
 
 const TERMINAL_INSPECTION = new Set(["REVIEW_REQUIRED", "NO_EMAIL", "BLOCKED", "UNCERTAIN"]);
 const ACCESS = new Set(["robots", "redirect", "dns", "http", "timeout", "content", "linked", "other"]);
-const TELEMETRY_ACTIONS = new Set([
-  "research.person-source.attempt.settled",
-  "research.full-run.stage.changed",
-  "research.full-run.zero-yield.stopped",
-  "research.full-run.qualified-target.reached",
-  "research.qualified-batch.item.processed",
-]);
+// Only the source attempt settlement producer persists sourceInspection.
+// Other audit events remain useful for historical reason counts, not counters.
+const TELEMETRY_ACTIONS = new Set(["research.person-source.attempt.settled"]);
 
 function metric(value, unit, denominator, source, reconstructable = value !== null) {
   return Object.freeze({ value, unit, denominator, source, reconstructable });
@@ -26,12 +22,8 @@ function safeMoney(value) {
 }
 
 function validAccessFailures(failures) {
-  if (!failures || typeof failures !== "object") return true;
-  for (const key of ACCESS) {
-    const value = failures[key];
-    if (typeof value === "number" && (!Number.isSafeInteger(value) || value < 0)) return false;
-  }
-  return true;
+  return !!failures && typeof failures === "object" && !Array.isArray(failures) &&
+    [...ACCESS].every(key => safeCount(failures[key]) !== null);
 }
 
 function countBy(rows, field, values = null) {
@@ -50,7 +42,7 @@ function failureCounts(audits) {
   for (const event of audits) {
     if (!TELEMETRY_ACTIONS.has(event?.action)) continue;
     const failures = event?.metadata?.sourceInspection?.accessFailures;
-    if (!failures || typeof failures !== "object") continue;
+    if (!validAccessFailures(failures)) continue;
     available = true;
     for (const key of ACCESS) {
       const value = failures[key];
@@ -122,17 +114,13 @@ export function summarizeResearchFunnel(snapshot) {
   const reservationComplete = snapshot.reservationCompleteness?.complete === true;
   // Independent instrumentation completeness: distinguish complete audit-row
   // retrieval from actual source-inspection telemetry availability.
-  const instrumentationAvailable = audits.some(event =>
-    TELEMETRY_ACTIONS.has(event?.action) && event?.metadata?.sourceInspection?.attempted !== undefined);
-  // Complete accessibility requires complete audit collection plus complete
-  // and valid instrumentation from the telemetry producer contract only.
-  const instrumentationComplete = auditComplete && audits.length > 0 && audits.every(event =>
-    !TELEMETRY_ACTIONS.has(event?.action) || (
-      event?.metadata?.sourceInspection?.attempted !== undefined &&
-      Number.isSafeInteger(event.metadata.sourceInspection.attempted) &&
-      event.metadata.sourceInspection.attempted >= 0 &&
-      validAccessFailures(event?.metadata?.sourceInspection?.accessFailures)
-    ));
+  const telemetryEvents = audits.filter(event => TELEMETRY_ACTIONS.has(event?.action));
+  const instrumentationAvailable = telemetryEvents.some(event =>
+    safeCount(event?.metadata?.sourceInspection?.attempted) !== null);
+  const attemptsComplete = auditComplete && telemetryEvents.length > 0 &&
+    telemetryEvents.every(event => safeCount(event?.metadata?.sourceInspection?.attempted) !== null);
+  const instrumentationComplete = attemptsComplete &&
+    telemetryEvents.every(event => validAccessFailures(event?.metadata?.sourceInspection?.accessFailures));
   const sourceCompleted = jobs.filter(row => row?.status === "COMPLETED").length;
   const sourceAttempted = jobs.filter(row => Number.isSafeInteger(row?.attempts) && row.attempts > 0).length;
   const costs = Array.isArray(snapshot.spendReservations) ? snapshot.spendReservations : null;
@@ -145,7 +133,7 @@ export function summarizeResearchFunnel(snapshot) {
     sourceJobsAttempted: metric(sourceJobsComplete ? sourceAttempted : null, "source jobs with attempts > 0", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.attempts", sourceJobsComplete && snapshot.sourceJobCompleteness?.total !== null),
     sourceJobsCompleted: metric(sourceJobsComplete ? sourceCompleted : null, "source jobs status COMPLETED", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.status", sourceJobsComplete),
     providerCitedUrls: metric(sourceJobsComplete ? new Set(jobs.map(row => row?.proposedSourceUrl).filter(url => typeof url === "string" && url.length > 0)).size : null, "distinct persisted proposed source URLs", sourceJobsComplete ? snapshot.sourceJobCompleteness?.total ?? null : null, "ResearchPersonSourceJob.proposedSourceUrl", sourceJobsComplete),
-    urlInspectionAttempts: metric(auditComplete && instrumentationComplete ? attemptedUrls : null, "URL inspection attempts", null, "AuditEvent.metadata.sourceInspection.attempted", auditComplete && instrumentationComplete && attemptedUrls !== null),
+    urlInspectionAttempts: metric(attemptsComplete ? attemptedUrls : null, "URL inspection attempts", null, "AuditEvent.metadata.sourceInspection.attempted", attemptsComplete && attemptedUrls !== null),
     readablePages: metric(observationsComplete ? readable : null, "readable inspection outcomes", observationsComplete ? inspected : null, "ResearchCampaignObservation.emailTriageStatus", observationsComplete),
     reviewRequired: metric(complete ? reviewRequired : null, "review-required observation rows", observationsComplete ? inspected : null, "ResearchCampaignObservation.emailTriageStatus", complete),
     namedPersonEmailEvidence: metric(complete ? namedEmailEvidence : null, "named-email evidence rows requiring review", observationsComplete ? inspected : null, "ResearchCampaignObservation.emailTriageStatus + emailTriageCode", complete),

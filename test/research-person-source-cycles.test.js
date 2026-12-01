@@ -1,4 +1,7 @@
 import test from "node:test";
+import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
+
+useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { createNextSourceCycle, finalizeSourceCycle, SOURCE_CYCLE_SIZE }
   from "../server/research-person-source-cycles.js";

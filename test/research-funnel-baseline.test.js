@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { summarizeResearchFunnel } from "../server/research-funnel-baseline.js";
 
 const digest = "a".repeat(64);
+const accessCounters = (overrides = {}) => ({ robots: 0, redirect: 0, dns: 0, http: 0, timeout: 0, content: 0, linked: 0, other: 0, ...overrides });
 const base = () => ({ scope: { workspaceId: "cmabcdefghijklmnopqrstu", ownerId: "cmabcdefghijklmnopqrstv" },
   completeness: { complete: true, totalObservations: 1, returnedObservations: 1 },
   sourceJobCompleteness: { complete: true, total: 1, returned: 1 }, reservationCompleteness: { complete: true, missing: 0 },
@@ -54,7 +55,7 @@ test("unknown qualification, URL attempts, and review-pending batch items stay u
   snapshot.observations = Array.from({ length: 251 }, () => snapshot.observations[0]);
   snapshot.completeness = { complete: true, totalObservations: 251, returnedObservations: 251 };
   snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
-  snapshot.audits = [{ action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3 } } }];
+  snapshot.audits = [{ action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 3 } } }];
   snapshot.acceptedContacts = [{ status: "QUEUED" }, { status: "SAVED", resultCode: "CONTACT_SAVED_REVIEW_PENDING" }];
   const result = summarizeResearchFunnel(snapshot);
   assert.equal(result.stages.qualifiedEvidence.value, null);
@@ -168,13 +169,13 @@ test("mixed legacy and current audit events do not produce falsely complete tota
   const snapshot = base();
   snapshot.auditCompleteness = { complete: true, total: 2, returned: 2 };
   snapshot.audits = [
-    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: { http: 2, timeout: 1 } } } },
+    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: accessCounters({ http: 2, timeout: 1 }) } } },
     { action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3, accessFailures: { robots: 1 } } } },
   ];
   const result = summarizeResearchFunnel(snapshot);
   assert.equal(result.accessibility.counts.http, 2);
   assert.equal(result.accessibility.counts.timeout, 1);
-  assert.equal(result.accessibility.counts.robots, 1);
+  assert.equal(result.accessibility.counts.robots, 0);
   assert.equal(result.accessibility.reconstructable, true);
   assert.equal(result.reasonCodes.historicalAuditActions["research.person-source.attempt.settled"], 1);
   assert.equal(result.reasonCodes.historicalAuditActions["research.full-run.zero-yield.stopped"], 1);
@@ -185,7 +186,7 @@ test("legacy audit events excluded from reducer do not inflate accessibility tot
   snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
   snapshot.audits = [
     { action: "legacy.crawl.attempt", metadata: { sourceInspection: { attempted: 100, accessFailures: { http: 50 } } } },
-    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: { http: 2 } } } },
+    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: accessCounters({ http: 2 }) } } },
   ];
   const result = summarizeResearchFunnel(snapshot);
   assert.equal(result.accessibility.counts.http, 2);
@@ -194,7 +195,7 @@ test("legacy audit events excluded from reducer do not inflate accessibility tot
 
 test("missing audit completeness metadata fails closed", () => {
   const snapshot = base();
-  snapshot.audits = [{ action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3 } } }];
+  snapshot.audits = [{ action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 3 } } }];
   const result = summarizeResearchFunnel(snapshot);
   assert.equal(result.stages.urlInspectionAttempts.value, null);
   assert.equal(result.accessibility.counts, null);
@@ -207,7 +208,7 @@ test("missing audit completeness metadata fails closed", () => {
 test("database complete does not imply instrumentation complete", () => {
   const snapshot = base();
   snapshot.completeness = { complete: true, totalObservations: 1, returnedObservations: 1 };
-  snapshot.audits = [{ action: "research.full-run.zero-yield.stopped", metadata: { sourceInspection: { attempted: 3 } } }];
+  snapshot.audits = [{ action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 3 } } }];
   const result = summarizeResearchFunnel(snapshot);
   assert.equal(result.accessibility.databaseComplete, true);
   assert.equal(result.accessibility.instrumentationComplete, false);
@@ -231,9 +232,10 @@ test("null reservation collection produces unknown cost without exception", () =
 
 test("mixed instrumented and uninstrumented audit events produce partial instrumentation", () => {
   const snapshot = base();
-  snapshot.auditCompleteness = { complete: true, total: 3, returned: 3 };
+  snapshot.auditCompleteness = { complete: true, total: 4, returned: 4 };
   snapshot.audits = [
-    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: { http: 2 } } } },
+    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: accessCounters({ http: 2 }) } } },
+    { action: "research.person-source.attempt.settled", metadata: {} },
     { action: "research.full-run.zero-yield.stopped", metadata: {} },
     { action: "legacy.crawl.attempt", metadata: { sourceInspection: { attempted: 100, accessFailures: { http: 50 } } } },
   ];
@@ -245,7 +247,7 @@ test("mixed instrumented and uninstrumented audit events produce partial instrum
   assert.equal(result.accessibility.reconstructable, false);
   assert.equal(result.stages.urlInspectionAttempts.value, null);
   // historicalAuditActions only counts telemetry actions (not legacy)
-  assert.equal(result.reasonCodes.historicalAuditActions["research.person-source.attempt.settled"], 1);
+  assert.equal(result.reasonCodes.historicalAuditActions["research.person-source.attempt.settled"], 2);
   assert.equal(result.reasonCodes.historicalAuditActions["research.full-run.zero-yield.stopped"], 1);
 });
 
@@ -279,7 +281,7 @@ test("invalid access failure counters do not silently become verified zeros", ()
   const snapshot = base();
   snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
   snapshot.audits = [
-    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: { http: -2, robots: 3 } } } },
+    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: accessCounters({ http: -2, robots: 3 }) } } },
   ];
   const result = summarizeResearchFunnel(snapshot);
   // Negative access failure counters are invalid; counts must not include them.
@@ -292,11 +294,34 @@ test("truncated audits make accessibility not reconstructable", () => {
   const snapshot = base();
   snapshot.auditCompleteness = { complete: false, total: 5001, returned: 5000 };
   snapshot.audits = [
-    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: { http: 2 } } } },
+    { action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures: accessCounters({ http: 2 }) } } },
   ];
   const result = summarizeResearchFunnel(snapshot);
   assert.equal(result.accessibility.instrumentationComplete, false);
   assert.equal(result.accessibility.counts, null);
   assert.equal(result.accessibility.reconstructable, false);
   assert.equal(result.accessibility.note.includes("truncated"), true);
+});
+test("non-producer audit events cannot establish source inspection telemetry", () => {
+  const snapshot = base();
+  snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
+  snapshot.audits = [{ action: "research.full-run.stage.changed", metadata: { sourceInspection: { attempted: 5, accessFailures: accessCounters() } } }];
+  const result = summarizeResearchFunnel(snapshot);
+  assert.equal(result.accessibility.instrumentationAvailable, false);
+  assert.equal(result.accessibility.instrumentationComplete, false);
+  assert.equal(result.accessibility.counts, null);
+  assert.equal(result.stages.urlInspectionAttempts.value, null);
+});
+
+test("missing and non-numeric access counters do not become verified zeros", () => {
+  for (const accessFailures of [{ http: 2 }, accessCounters({ http: "2" }), null]) {
+    const snapshot = base();
+    snapshot.auditCompleteness = { complete: true, total: 1, returned: 1 };
+    snapshot.audits = [{ action: "research.person-source.attempt.settled", metadata: { sourceInspection: { attempted: 5, accessFailures } } }];
+    const result = summarizeResearchFunnel(snapshot);
+    assert.equal(result.stages.urlInspectionAttempts.value, 5);
+    assert.equal(result.accessibility.instrumentationComplete, false);
+    assert.equal(result.accessibility.reconstructable, false);
+    assert.equal(result.accessibility.counts, null);
+  }
 });

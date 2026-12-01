@@ -1,4 +1,7 @@
-import test from "node:test";
+import test, { mock } from "node:test";
+import { REVIEWED_RESEARCH_TIME, useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
+
+useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { requireResearchPriceEnvelope, ResearchPricingUnavailable,
   researchPriceReadiness, calculateBoundedWorstCaseCents , calculateResearchPricePolicyCeilingCents
@@ -457,4 +460,30 @@ test("approved dual-provider tariff still requires separate operator account gat
     setting: { provider: "gemini", model: "gemini-3-flash-preview" },
     enabled: true, remainingCents: 100_000,
   }).enforcedForPaidSearch, true);
+});
+
+test("approved tariffs fail closed at the exact expiry boundary and afterwards", () => {
+  const settings = [
+    { provider: "anthropic", model: "claude-sonnet-4-6" },
+    { provider: "openai", model: "gpt-4.1-mini" },
+    { provider: "gemini", model: "gemini-3-flash-preview" },
+    { provider: "gemini", model: "gemini-2.5-flash" },
+  ];
+  try {
+    for (const setting of settings) {
+      mock.timers.setTime(REVIEWED_RESEARCH_TIME);
+      const expiry = requireResearchPriceEnvelope(setting).expiresAt.getTime();
+      mock.timers.setTime(expiry - 1);
+      assert.doesNotThrow(() => requireResearchPriceEnvelope(setting));
+      for (const time of [expiry, expiry + 1]) {
+        mock.timers.setTime(time);
+        assert.throws(() => requireResearchPriceEnvelope(setting), ResearchPricingUnavailable);
+        const readiness = researchPriceReadiness({ setting, enabled: true, remainingCents: 100_000 });
+        assert.equal(readiness.pricingStatus, "MODEL_PRICING_UNAVAILABLE");
+        assert.equal(readiness.enforcedForPaidSearch, false);
+      }
+    }
+  } finally {
+    mock.timers.setTime(REVIEWED_RESEARCH_TIME);
+  }
 });
