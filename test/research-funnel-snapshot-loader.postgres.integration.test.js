@@ -120,9 +120,9 @@ test("PostgreSQL preflight rejects prohibited role memberships, outside-set colu
       assert.equal(owned.code, "AUDIT_ROLE_NOT_RESTRICTED");
     } finally {
       await writer.$executeRawUnsafe(`ALTER TABLE "ResearchCampaignTask" OWNER TO ${originalOwner.tableowner}`);
+      // ALTER OWNER revokes explicit grants; restore SELECT surface even if assertions fail.
+      await writer.$executeRawUnsafe('GRANT SELECT ON TABLE "public"."ResearchCampaignTask" TO audit_reader');
     }
-    // ALTER OWNER revokes explicit grants; restore SELECT surface.
-    await writer.$executeRawUnsafe('GRANT SELECT ON TABLE "public"."ResearchCampaignTask" TO audit_reader');
 
     // Incomplete SELECT surface: revoking SELECT from an audit table must be rejected.
     await writer.$executeRawUnsafe('REVOKE SELECT ON TABLE "ResearchFullRun" FROM audit_reader');

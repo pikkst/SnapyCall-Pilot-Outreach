@@ -2,7 +2,8 @@
 
 **Status:** Engineering preparation only. READ-ONLY.  
 **Branch:** `ai98/rd02c-audit-execution-readiness`  
-**Baseline commit:** `2d25cff6036ebb41598d7e878056d68ba3c4b58d` (Merge PR #200)
+**Baseline commit:** `2d25cff6036ebb41598d7e878056d68ba3c4b58d` (Merge PR #200)  
+**Current HEAD:** `953b6ee` (RD-02C Revision 6) + Revision 7 P1-04/P1-05/P1-06 corrections
 
 This document prepares the secure, reproducible execution path for the historical research funnel audit. It does **not** execute the audit against any real campaign data. Engineering readiness is not historical audit execution approval.
 

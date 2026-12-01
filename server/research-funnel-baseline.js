@@ -21,6 +21,19 @@ function safeCount(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+function safeMoney(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function validAccessFailures(failures) {
+  if (!failures || typeof failures !== "object") return true;
+  for (const key of ACCESS) {
+    const value = failures[key];
+    if (typeof value === "number" && (!Number.isSafeInteger(value) || value < 0)) return false;
+  }
+  return true;
+}
+
 function countBy(rows, field, values = null) {
   const counts = {};
   for (const row of rows) {
@@ -104,18 +117,25 @@ export function summarizeResearchFunnel(snapshot) {
     row?.emailTriageStatus === "REVIEW_REQUIRED").length;
   const attemptedUrls = inspectionAttempts(audits);
   const failures = failureCounts(audits);
+  const auditComplete = snapshot.auditCompleteness?.complete === true;
+  const databaseComplete = snapshot.completeness?.complete === true;
+  const reservationComplete = snapshot.reservationCompleteness?.complete === true;
   // Independent instrumentation completeness: distinguish complete audit-row
   // retrieval from actual source-inspection telemetry availability.
   const instrumentationAvailable = audits.some(event =>
     TELEMETRY_ACTIONS.has(event?.action) && event?.metadata?.sourceInspection?.attempted !== undefined);
-  const instrumentationComplete = audits.length > 0 && audits.every(event =>
-    !TELEMETRY_ACTIONS.has(event?.action) || (event?.metadata?.sourceInspection?.attempted !== undefined && Number.isSafeInteger(event.metadata.sourceInspection.attempted) && event.metadata.sourceInspection.attempted >= 0));
+  // Complete accessibility requires complete audit collection plus complete
+  // and valid instrumentation from the telemetry producer contract only.
+  const instrumentationComplete = auditComplete && audits.length > 0 && audits.every(event =>
+    !TELEMETRY_ACTIONS.has(event?.action) || (
+      event?.metadata?.sourceInspection?.attempted !== undefined &&
+      Number.isSafeInteger(event.metadata.sourceInspection.attempted) &&
+      event.metadata.sourceInspection.attempted >= 0 &&
+      validAccessFailures(event?.metadata?.sourceInspection?.accessFailures)
+    ));
   const sourceCompleted = jobs.filter(row => row?.status === "COMPLETED").length;
   const sourceAttempted = jobs.filter(row => Number.isSafeInteger(row?.attempts) && row.attempts > 0).length;
   const costs = Array.isArray(snapshot.spendReservations) ? snapshot.spendReservations : null;
-  const auditComplete = snapshot.auditCompleteness?.complete === true;
-  const databaseComplete = snapshot.completeness?.complete === true;
-  const reservationComplete = snapshot.reservationCompleteness?.complete === true;
 
   const stages = Object.freeze({
     discoveryCalls: metric(discoveryCalls, "provider calls started", discoveryCalls, "ResearchCampaignRun.startedTasks", discoveryCalls !== null),
@@ -139,27 +159,27 @@ export function summarizeResearchFunnel(snapshot) {
     historicalAuditActions: auditComplete ? countBy(audits, "action") : null,
   });
   const accessibility = Object.freeze({
-    counts: instrumentationAvailable && failures.available ? failures.counts : null,
+    counts: instrumentationComplete && failures.available ? failures.counts : null,
     source: "AuditEvent.metadata.sourceInspection.accessFailures",
-    reconstructable: instrumentationAvailable && failures.available,
+    reconstructable: instrumentationComplete && failures.available,
     instrumentationComplete,
     instrumentationAvailable,
     databaseComplete,
-    note: !auditComplete ? "Audit snapshot is truncated; access categories are unknown." : !instrumentationAvailable ? "No source-inspection instrumentation persisted; access categories are unknown." : instrumentationComplete && failures.available ? "Current allowlisted access-failure counters only; legacy events are unknown." : "Instrumentation is incomplete; some telemetry counters may be missing.",
+    note: !auditComplete ? "Audit snapshot is truncated; access categories are unknown." : !instrumentationAvailable ? "No source-inspection instrumentation persisted; access categories are unknown." : !instrumentationComplete ? "Instrumentation is incomplete; some telemetry counters are missing or invalid." : instrumentationComplete && failures.available ? "Current allowlisted access-failure counters only; legacy events are unknown." : "Instrumentation is complete but no access-failure counters were persisted.",
   });
   const missingReservations = snapshot.reservationCompleteness?.missing ?? null;
   const unknownReservationCount = sourceJobsComplete && costs !== null
-    ? (missingReservations ?? 0) + costs.filter(row => !Number.isSafeInteger(row?.chargedCents)).length
+    ? (missingReservations ?? 0) + costs.filter(row => safeMoney(row?.chargedCents) === null).length
     : null;
   const reservedWorstCaseCents = costs !== null
-    ? costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.reservedCents) ? row.reservedCents : 0), 0)
+    ? costs.reduce((sum, row) => sum + (safeMoney(row?.reservedCents) ?? 0), 0)
     : null;
   const knownChargedCents = costs !== null
-    ? costs.reduce((sum, row) => sum + (Number.isSafeInteger(row?.chargedCents) ? row.chargedCents : 0), 0)
+    ? costs.reduce((sum, row) => sum + (safeMoney(row?.chargedCents) ?? 0), 0)
     : 0;
-  const allChargedSafe = costs !== null && costs.every(row => Number.isSafeInteger(row?.chargedCents));
-  const allReservedSafe = costs !== null && costs.every(row => Number.isSafeInteger(row?.reservedCents));
-  const costReconstructable = reservationComplete && allChargedSafe;
+  const allChargedSafe = costs !== null && costs.every(row => safeMoney(row?.chargedCents) !== null);
+  const allReservedSafe = costs !== null && costs.every(row => safeMoney(row?.reservedCents) !== null);
+  const costReconstructable = reservationComplete && allChargedSafe && allReservedSafe;
   const reservedComplete = reservationComplete && allReservedSafe;
   const cost = costs === null ? Object.freeze({
     reservedWorstCaseCents: null,
