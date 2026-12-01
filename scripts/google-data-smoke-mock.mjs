@@ -7,6 +7,35 @@ if (!process.env.DATABASE_URL?.includes("localhost:5432/pilot_test") ||
   throw new Error("Google mock must never run outside the disposable CI smoke");
 }
 
+// Only the isolated enabled-negative HTTP subprocess receives a fixed clock.
+// Keep the original smoke's real-time and disabled-feature behavior intact.
+const pricingSmoke = process.env.PILOT_PRICING_SMOKE === "integration-only";
+if (pricingSmoke) {
+  const disposable = value => {
+    try {
+      const url = new URL(value);
+      return ["postgresql:", "postgres:"].includes(url.protocol) &&
+        url.hostname === "localhost" && url.port === "5432" &&
+        url.pathname === "/pilot_test" && !url.search && !url.hash;
+    } catch { return false; }
+  };
+  if (!disposable(process.env.DATABASE_URL) ||
+      !disposable(process.env.DIRECT_URL ?? process.env.DATABASE_URL) ||
+      process.env.PORT !== "4358" ||
+      process.env.AI_WEB_RESEARCH_ENABLED !== "true" ||
+      ["AI_AGENT_RESEARCH_ENABLED", "AI_AGENT_EXECUTOR_ENABLED",
+        "AI_AGENT_AUTORUN_ENABLED", "AI_GEMINI3_SINGLE_TEST_ENABLED",
+        "AI_FULL_RUN_ENABLED", "AI_PERSON_SOURCE_APPROVAL_ENABLED",
+        "AI_PERSON_SOURCE_EXECUTOR_ENABLED", "AI_GROUNDING_RESOLUTION_ENABLED",
+        "AI_EMAIL_TRIAGE_ENABLED", "AI_CONTACT_BATCH_ENABLED",
+        "AI_PUBLIC_CONTACT_INSPECTION_ENABLED"].some(flag => process.env[flag] !== "false")) {
+    throw new Error("Enabled pricing mock requires isolated negative-only CI configuration");
+  }
+  const { mock } = await import("node:test");
+  mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T12:00:00Z") });
+  console.log("SMOKE_PRICING_CLOCK_ACTIVE");
+}
+
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: "jwk" }), kid: "smoke-google-jwks",
   use: "sig", alg: "RS256" };
@@ -33,7 +62,7 @@ globalThis.fetch = async (url, options) => {
   // All current AI research transports use fetch. Fail closed, even if
   // application code catches the exception; the parent asserts the marker.
   const host = new URL(target).hostname;
-  if (["api.tavily.com", "generativelanguage.googleapis.com",
+  if (pricingSmoke || ["api.tavily.com", "generativelanguage.googleapis.com",
     "api.openai.com", "api.anthropic.com"].includes(host)) {
     console.error("SMOKE_UNEXPECTED_AI_PROVIDER_DISPATCH");
     throw new Error("AI provider dispatch forbidden in disposable HTTP smoke");

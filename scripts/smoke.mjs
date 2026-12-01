@@ -51,6 +51,7 @@ const env = {
   RESEND_API_KEY: "ci-only-resend-token",
   PARTNER_INVITE_FROM: "SnapyCall <invites@example.test>",
   PILOT_GOOGLE_MOCK: "integration-only",
+  PILOT_PRICING_SMOKE: "",
   // Enable only inert planning. No execution/inspection worker or paid route
   // may start, even if a caller accidentally inherits enabled flags.
   AI_AGENT_RESEARCH_ENABLED: "true",
@@ -920,6 +921,98 @@ try {
     const expectedRenewed = expectedDisabledGeminiPricing(renewedModel);
     assert.equal(renewedBudget.pricingStatus, expectedRenewed.pricingStatus);
     assert.equal(renewedBudget.worstCaseCents, expectedRenewed.worstCaseCents);
+    // P2-01: an active dual-provider price must not authorize the legacy
+    // native-search endpoint. Use a separate process so the existing disabled
+    // route and real-clock readiness checks above retain their contracts.
+    {
+      const pricingOrigin = "http://127.0.0.1:4358";
+      const pricingTime = Date.parse("2026-12-15T12:00:00Z");
+      const pricingCookie = "pilot_partner_session=" +
+        createPartnerSession(member.id, env.SESSION_SIGNING_KEY, pricingTime);
+      const pricingChild = spawn(process.execPath,
+        ["--import", "./scripts/google-data-smoke-mock.mjs", "server/index.js"], {
+          env: { ...env, PORT: "4358", AI_AGENT_RESEARCH_ENABLED: "false",
+            AI_WEB_RESEARCH_ENABLED: "true", PILOT_PRICING_SMOKE: "integration-only" },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      let pricingLogs = "";
+      for (const stream of [pricingChild.stdout, pricingChild.stderr]) {
+        stream.on("data", chunk => { pricingLogs += chunk.toString(); });
+      }
+      const pricingCall = (path, init = {}) => fetch(pricingOrigin + "/api" + path, {
+        ...init, headers: { cookie: pricingCookie, origin: pricingOrigin,
+          "content-type": "application/json", ...init.headers },
+      });
+      const snapshot = () => Promise.all([
+        partnerDb.researchSpendReservation.findMany({ orderBy: { id: "asc" } }),
+        partnerDb.researchSpendMonth.findMany({ orderBy: [{ ownerId: "asc" }, { monthUtc: "asc" }] }),
+        partnerDb.researchDailyQuota.findMany({ orderBy: [{ scopeKey: "asc" }, { dayUtc: "asc" }] }),
+        partnerDb.researchRunLease.findMany({ orderBy: { id: "asc" } }),
+        partnerDb.auditEvent.findMany({ orderBy: { id: "asc" } }),
+      ]);
+      const setting = await partnerDb.aiSetting.findUniqueOrThrow({ where: { ownerId: member.id } });
+      try {
+        let ready = false;
+        for (let attempt = 0; attempt < 70; attempt++) {
+          if (pricingChild.exitCode !== null) break;
+          try {
+            if ((await pricingCall("/ready")).status === 200) { ready = true; break; }
+          } catch {}
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        assert.equal(ready, true, "Enabled pricing smoke server must become ready");
+        assert.ok(pricingLogs.includes("SMOKE_PRICING_CLOCK_ACTIVE"));
+        // Positive control: the same runtime registry must expose an ACTIVE
+        // dual tariff with sufficient owner budget, not an expired tariff.
+        const readiness = await pricingCall("/research-budget");
+        assert.equal(readiness.status, 200);
+        const price = await readiness.json();
+        assert.equal(price.provider, "gemini");
+        assert.equal(price.model, renewedModel);
+        assert.equal(price.pricingStatus, "READY");
+        assert.equal(price.worstCaseCents, 3);
+        assert.equal(price.enforcedForPaidSearch, true);
+        assert.equal(price.ledger.monthUtc, "2026-12-01");
+        assert.equal(price.ledger.availableCents, 500);
+        const { decryptKey: decryptFixtureKey } = await import("../server/security.js");
+        assert.equal(decryptFixtureKey(setting.encryptedApiKey, env.AI_ENCRYPTION_KEY),
+          "partner-personal-api-key-for-ci");
+        const before = await snapshot();
+        const rejectNative = async () => {
+          const response = await pricingCall("/discovery/ai-research?workspaceId=" + firstWorkspace, {
+            method: "POST", body: JSON.stringify({
+              query: "Find synthetic professional automation consultants", limit: 1,
+            }),
+          });
+          assert.equal(response.status, 503);
+          assert.deepEqual(await response.json(), {
+            code: "RESEARCH_PRICING_UNAVAILABLE",
+            error: "Paid research cannot run until pricing and monetary controls are approved",
+          });
+          assert.deepEqual(await snapshot(), before,
+            "Rejected native route must not reserve money, quota, leases or write audit events");
+          assert.equal(pricingLogs.includes("SMOKE_UNEXPECTED_AI_PROVIDER_DISPATCH"), false);
+        };
+        await rejectNative();
+        // A corrupt ciphertext is a negative control for guard ordering:
+        // reaching decryption first would instead return RESEARCH_KEY_UNAVAILABLE.
+        await partnerDb.aiSetting.update({ where: { ownerId: member.id },
+          data: { encryptedApiKey: "invalid-smoke-ciphertext" } });
+        await rejectNative();
+        console.log("P2-01 enabled HTTP native pricing regression passed: active dual tariff, valid/corrupt BYOK, pricing rejection before decryption, unchanged ledger/quota/lease/audit, zero dispatch");
+      } finally {
+        pricingChild.kill("SIGTERM");
+        await new Promise(resolve => {
+          if (pricingChild.exitCode !== null || pricingChild.signalCode !== null) return resolve();
+          pricingChild.once("exit", resolve);
+          setTimeout(() => { pricingChild.kill("SIGKILL"); resolve(); }, 3000).unref();
+        });
+        await partnerDb.aiSetting.update({ where: { ownerId: member.id },
+          data: { encryptedApiKey: setting.encryptedApiKey } });
+        assert.equal(pricingLogs.includes("SMOKE_UNEXPECTED_AI_PROVIDER_DISPATCH"), false,
+          "Enabled pricing smoke must never attempt outbound AI transport");
+      }
+    }
     // Restore the existing smoke fixture's model for unrelated later checks.
     assert.equal((await call("/ai-settings", { method: "PUT",
       headers: { cookie: partnerCookie, origin, "content-type": "application/json" },
