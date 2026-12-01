@@ -1,7 +1,11 @@
 import test from "node:test";
+import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
+
+useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { PrismaClient } from "@prisma/client";
 import { randomUUID } from "node:crypto";
+import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
 import { stopFullRunSourceOnZeroYield } from "../server/research-full-run-stages.js";
 import { claimPersonSourceJob } from "../server/research-person-source-executor.js";
 import { createNextSourceCycle } from "../server/research-person-source-cycles.js";
@@ -12,11 +16,15 @@ import { requireResearchPriceEnvelope } from "../server/research-price-policy.js
 // CI supplies an isolated, migrated PostgreSQL instance. Never point this
 // fixture-writing test at production or a manually supplied DATABASE_URL.
 const integration = process.env.AI98_TEST_POSTGRES === "isolated-ci";
+if (integration) assertAuditFixtureUrls();
 const price = requireResearchPriceEnvelope({
   provider: "gemini", model: "gemini-3-flash-preview",
 });
 const future = () => new Date(Date.now() + 60 * 60_000);
 async function fixture(db, { futureCycle = false, invalidQueued = false } = {}) {
+  const auditDb = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
+  try { await verifyAuditFixtureConnections(db, auditDb); }
+  finally { await auditDb.$disconnect(); }
   const nonce = randomUUID().slice(0, 8);
   const user = await db.partnerUser.create({ data: {
     emailNormalized: `test-${nonce}@example.org`,

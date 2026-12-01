@@ -8,6 +8,13 @@ on:
       - "server/research-person-source-executor.js"
       - "test/ai98-zero-yield-postgres.integration.test.js"
       - "server/research-funnel-snapshot-loader.js"
+      - "server/research-funnel-audit-preflight.js"
+      - "server/research-funnel-baseline.js"
+      - "scripts/research-funnel-baseline.mjs"
+      - "test/research-funnel-audit-synthetic-rehearsal.postgres.integration.test.js"
+      - "test/helpers/audit-postgres-target.js"
+      - "test/helpers/reviewed-research-clock.js"
+      - "server/research-price-policy.js"
       - "test/research-funnel-snapshot-loader.postgres.integration.test.js"
       - "test/research-funnel-audit.e2e.integration.test.js"
       - "prisma/**"
@@ -20,6 +27,13 @@ on:
       - "server/research-person-source-executor.js"
       - "test/ai98-zero-yield-postgres.integration.test.js"
       - "server/research-funnel-snapshot-loader.js"
+      - "server/research-funnel-audit-preflight.js"
+      - "server/research-funnel-baseline.js"
+      - "scripts/research-funnel-baseline.mjs"
+      - "test/research-funnel-audit-synthetic-rehearsal.postgres.integration.test.js"
+      - "test/helpers/audit-postgres-target.js"
+      - "test/helpers/reviewed-research-clock.js"
+      - "server/research-price-policy.js"
       - "test/research-funnel-snapshot-loader.postgres.integration.test.js"
       - "test/research-funnel-audit.e2e.integration.test.js"
       - "prisma/**"
@@ -34,7 +48,7 @@ jobs:
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:16
+        image: postgres:17
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
@@ -63,5 +77,7 @@ jobs:
       - name: Create restricted audit role
         run: |
           PGPASSWORD=test psql -h localhost -U test -d snapycall_ci -v ON_ERROR_STOP=1 -c "CREATE ROLE audit_reader LOGIN PASSWORD 'audit_reader' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
-          PGPASSWORD=test psql -h localhost -U test -d snapycall_ci -v ON_ERROR_STOP=1 -c "GRANT CONNECT ON DATABASE snapycall_ci TO audit_reader; GRANT USAGE ON SCHEMA public TO audit_reader; GRANT SELECT ON ALL TABLES IN SCHEMA public TO audit_reader; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO audit_reader"
-      - run: node --test test/ai98-zero-yield-postgres.integration.test.js test/research-funnel-snapshot-loader.postgres.integration.test.js test/research-funnel-audit.e2e.integration.test.js
+          PGPASSWORD=test psql -h localhost -U test -d snapycall_ci -v ON_ERROR_STOP=1 -c "GRANT CONNECT ON DATABASE snapycall_ci TO audit_reader; GRANT USAGE ON SCHEMA public TO audit_reader; GRANT SELECT ON TABLE \"public\".\"PartnerMembership\", \"public\".\"PartnerUser\", \"public\".\"ResearchCampaign\", \"public\".\"ResearchCampaignObservation\", \"public\".\"ResearchPersonSourceJob\", \"public\".\"ResearchSpendReservation\", \"public\".\"AuditEvent\", \"public\".\"ResearchCampaignTask\", \"public\".\"ResearchCampaignRun\", \"public\".\"ResearchFullRun\", \"public\".\"ResearchContactBatch\", \"public\".\"ResearchContactBatchItem\" TO audit_reader; ALTER ROLE audit_reader SET statement_timeout = '30s'; ALTER ROLE audit_reader SET lock_timeout = '5s'; ALTER ROLE audit_reader SET idle_in_transaction_session_timeout = '60s'"
+      # Privilege regression tests temporarily modify the same audit role.
+      # Serialize files so a legitimate reader cannot race with those grants.
+      - run: node --test --test-concurrency=1 test/ai98-zero-yield-postgres.integration.test.js test/research-funnel-snapshot-loader.postgres.integration.test.js test/research-funnel-audit.e2e.integration.test.js test/research-funnel-audit-synthetic-rehearsal.postgres.integration.test.js

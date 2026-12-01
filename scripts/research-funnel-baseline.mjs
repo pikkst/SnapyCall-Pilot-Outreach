@@ -26,7 +26,10 @@ if (!campaignId || !workspaceId || !ownerId || !environment || !process.env.DATA
           codeVersion: process.env.GIT_COMMIT_SHA ?? "unknown", campaignStatus: snapshot.campaign.status,
           completeness: snapshot.completeness, funnel: report.stages,
           reasonCodes: report.reasonCodes, accessibility: report.accessibility,
-          cost: report.cost, readOnly: true };
+          cost: report.cost, termination: report.termination,
+          collectionCompleteness: report.collectionCompleteness,
+          collectionCounts: { tasks: snapshot.taskCompleteness, sourceJobs: snapshot.sourceJobCompleteness,
+            reservations: snapshot.reservationCompleteness, batchItems: snapshot.batchCompleteness, audits: snapshot.auditCompleteness }, readOnly: true };
       process.stdout.write(JSON.stringify(output) + "\n");
     }
   } catch {

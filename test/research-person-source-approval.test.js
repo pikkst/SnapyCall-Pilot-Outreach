@@ -1,4 +1,7 @@
 import test from "node:test";
+import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
+
+useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { approvePersonSourceResearch, personSourceJobSnapshot,
   validatePersonSourceApproval } from "../server/research-person-source-approval.js";
