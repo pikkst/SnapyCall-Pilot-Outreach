@@ -4,7 +4,7 @@ import { lockActiveWorkspaceMembership } from "./workspace-access.js";
 import { personSourceJobSnapshot } from "./research-person-source-approval.js";
 import { personSourceFingerprint } from "./research-person-source-queue.js";
 import { requireResearchPriceEnvelope } from "./research-price-policy.js";
-import { readAllocationHistory, allocationMembership, allocationFields } from "./research-source-allocation-policy.js";
+import { readAllocationHistory, allocationMembership, allocationFields, allocationExecutionAuthorized } from "./research-source-allocation-policy.js";
 import { checkEnrolledSourceStopLocked } from "./research-full-run-stages.js";
 
 // Shared continuation-eligibility contract for an unattempted job.
@@ -40,7 +40,7 @@ const ACTIVE = new Set(["APPROVED", "RUNNING"]);
 
 export async function createNextSourceCycle(db, {
   campaignId, workspaceId, ownerId,
-}, { now = new Date() } = {}) {
+}, { now = new Date(), allocationExecution } = {}) {
   return db.$transaction(async tx => {
     if (!await lockActiveWorkspaceMembership(tx, {
       workspaceId, userId: ownerId,
@@ -92,6 +92,8 @@ export async function createNextSourceCycle(db, {
     const history=await readAllocationHistory(tx,{campaignId,workspaceId,ownerId},{initial:first,full,cycles,now,price});
     if(history.code)return {status:"BLOCKED",code:history.code};
     if(history.enrolled){
+      if(!allocationExecutionAuthorized(allocationExecution,{campaignId,workspaceId,ownerId}))
+        return {status:"BLOCKED",code:"SOURCE_ALLOCATION_ACTIVATION_DISABLED"};
       const stop=await checkEnrolledSourceStopLocked(tx,{campaignId,workspaceId,ownerId},now);
       if(stop)return {status:"BLOCKED",code:stop};
     }

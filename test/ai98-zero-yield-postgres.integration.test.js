@@ -418,7 +418,7 @@ test("real PostgreSQL: a paid claim committing first prevents premature QUALITY_
 // mechanisms. These tests deliberately do NOT activate the proposed policy or
 // dispatch any provider. New-policy integration remains a separate release gate.
 const provider = { provider: "gemini", model: "gemini-3-flash-preview" };
-const claim = (db, scope) => claimPersonSourceJob(db, { ...scope, ...provider });
+const claim = (db, scope) => claimPersonSourceJob(db, { ...scope, ...provider }, {allocationExecution:scope});
 const ownerBudget = (db, scope, cents = 1000) => db.researchOwnerBudget.create({
   data: { ownerId: scope.ownerId, monthlyLimitCents: cents },
 });
@@ -841,7 +841,7 @@ policyTransactionTest("committed claim survives actual worker process exit and r
     const scope = JSON.parse(process.argv[1]);
     const result = await claimPersonSourceJob(db, {
       ...scope, provider:"gemini", model:"gemini-3-flash-preview"
-    });
+    },{allocationExecution:scope});
     writeSync(1, JSON.stringify({ status:result.status, code:result.code ?? null }));
     // Exit after the real transaction committed, before settlement or any
     // provider dispatch. Intentionally omit the graceful client disconnect.
@@ -1071,20 +1071,21 @@ integrationTest("enrolled campaign-wide accounting and exploration-aware immutab
   await settleFixture(db,c);
   await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{status:"PARTIAL_BUDGET"}});
   const first=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
-  assert.equal((await createNextSourceCycle(db,scope)).count,4);
+  assert.equal((await createNextSourceCycle(db,scope)).code,"SOURCE_ALLOCATION_ACTIVATION_DISABLED");
+  assert.equal((await createNextSourceCycle(db,scope,{allocationExecution:scope})).count,4);
   const cycle=await db.researchPersonSourceCycle.findFirst({where:{campaignId:scope.campaignId}});
   const full=await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}});
   assert.equal(cycle.allocationPolicyDigest,cycleDigest(cycle,first.allocationPolicyDigest,full.allocationPolicyDigest));
   const membership=await db.researchPersonSourceJob.findMany({where:{campaignId:scope.campaignId,cycleIndex:1}});
   assert.deepEqual(allocationReasons.map(reason=>membership.filter(j=>j.reason===reason).length),[1,2,1]);
   assert.equal(cycle.jobSnapshotHash,personSourceJobSnapshot(membership));
-  assert.equal((await createNextSourceCycle(db,scope)).code,"SOURCE_CYCLE_IN_PROGRESS");
+  assert.equal((await createNextSourceCycle(db,scope,{allocationExecution:scope})).code,"SOURCE_CYCLE_IN_PROGRESS");
   for(const reason of [allocationReasons[1],allocationReasons[2],allocationReasons[0],allocationReasons[1]]){
     const next=await claim(db,scope); assert.equal(await selectedReason(db,next),reason);
     await settleFixture(db,next);
   }
   assert.equal((await finalizeSourceCycle(db,scope)).status,"COMPLETED");
-  assert.equal((await createNextSourceCycle(db,scope)).code,"SOURCE_CONTINUATION_BUDGET_EXHAUSTED");
+  assert.equal((await createNextSourceCycle(db,scope,{allocationExecution:scope})).code,"SOURCE_CONTINUATION_BUDGET_EXHAUSTED");
   const saved=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
   assert.equal(saved.jobSnapshotHash,first.jobSnapshotHash);
   assert.equal(saved.allocationPolicyDigest,first.allocationPolicyDigest);
@@ -1119,7 +1120,7 @@ integrationTest("enrolled quality stop is rechecked inside the claim transaction
   assert.equal((await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}})).status,"PARTIAL");
 });
 integrationTest("enrolled incomplete history, missing/duplicate reservation and membership mutation fail before spend",async db=>{
-  for(const corruption of ["missing-job","missing-reservation","duplicate-reservation","wrong-amount","counter-drift","cycle-membership"]){
+  for(const corruption of ["missing-job","missing-reservation","missing-ledger-row","duplicate-reservation","wrong-amount","wrong-scope","missing-audit","counter-drift","cycle-membership"]){
     const scope=await fixture(db,{enrolled:true,freshCount:6,callCap:corruption==="cycle-membership"?1:6,fullCallCap:6});
     await ownerBudget(db,scope);
     const first=await claim(db,scope); await settleFixture(db,first);
@@ -1128,16 +1129,22 @@ integrationTest("enrolled incomplete history, missing/duplicate reservation and 
       await db.researchPersonSourceJob.delete({where:{id:queued.id}});
     }else if(corruption==="missing-reservation"){
       await db.researchPersonSourceJob.update({where:{id:first.jobId},data:{spendReservationId:null}});
+    }else if(corruption==="missing-ledger-row"){
+      await db.researchSpendReservation.delete({where:{id:first.reservationId}});
     }else if(corruption==="duplicate-reservation"){
       const second=await claim(db,scope); await settleFixture(db,second);
       await db.researchPersonSourceJob.update({where:{id:second.jobId},data:{spendReservationId:first.reservationId}});
     }else if(corruption==="wrong-amount"){
       await db.researchSpendReservation.update({where:{id:first.reservationId},data:{reservedCents:price.worstCaseCents+1}});
+    }else if(corruption==="wrong-scope"){
+      await db.researchSpendReservation.update({where:{id:first.reservationId},data:{workspaceId:"csyntheticwrongscope1"}});
+    }else if(corruption==="missing-audit"){
+      await db.auditEvent.deleteMany({where:{entityId:first.jobId,action:"research.person-source.spend.reserved"}});
     }else if(corruption==="counter-drift"){
       await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{startedCalls:2}});
     }else{
       await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{status:"PARTIAL_BUDGET"}});
-      assert.equal((await createNextSourceCycle(db,scope)).status,"CREATED");
+      assert.equal((await createNextSourceCycle(db,scope,{allocationExecution:scope})).status,"CREATED");
       const j=await db.researchPersonSourceJob.findFirst({where:{campaignId:scope.campaignId,cycleIndex:1}});
       await db.researchPersonSourceJob.update({where:{id:j.id},data:{cycleIndex:0}});
     }
@@ -1171,7 +1178,7 @@ integrationTest("enrolled parent digest, mixed enrollment, unknown version and t
         const v=target[key];return typeof v==="function"?v.bind(target):v;
       }});
       const result=await runOnePersonSourceJob(nested,{...scope,encryptionKey:"synthetic-encryption-key-only"},{
-        tavilyApiKey:"tvly-fixtureonly",tavilyEnabled:true,accountCapVerified:true,
+        tavilyApiKey:"tvly-fixtureonly",tavilyEnabled:true,accountCapVerified:true,allocationExecution:scope,
         search:async()=>{dispatch++;throw Error("UNEXPECTED_PROVIDER");},
         decrypt:()=>{throw Error("UNEXPECTED_DECRYPT");},retrieve:async()=>{throw Error("UNEXPECTED_RETRIEVE");},
       });
@@ -1188,6 +1195,16 @@ integrationTest("server-only enrollment remains absent from ordinary source and 
   const scope=await fixture(db,{enrolled:true,standalone:true,freshCount:1});
   await ownerBudget(db,scope);
   const before=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
+  assert.equal((await claimPersonSourceJob(db,{...scope,...provider})).code,"SOURCE_ALLOCATION_ACTIVATION_DISABLED");
+  let calls=0;
+  const disabled=await runOnePersonSourceJob(db,{...scope,encryptionKey:"synthetic-encryption-key-only"},{
+    tavilyApiKey:"tvly-fixtureonly",tavilyEnabled:true,accountCapVerified:true,
+    search:async()=>{calls++;throw Error("UNEXPECTED_PROVIDER");},
+    decrypt:()=>{throw Error("UNEXPECTED_DECRYPT");},retrieve:async()=>{throw Error("UNEXPECTED_RETRIEVE");},
+  });
+  assert.equal(disabled.code,"SOURCE_ALLOCATION_ACTIVATION_DISABLED");
+  assert.equal(calls,0);
+  assert.deepEqual(await counts(db,scope),empty);
   await assert.rejects(approvePersonSourceResearch(db,{...scope,input:{
     maxCalls:1,maxWorstCaseCents:price.worstCaseCents,confirmPaidSourceResearch:true,
     confirmNoAutomaticRetry:true,confirmPublicInspection:true,allocationPolicyVersion:VERSION,

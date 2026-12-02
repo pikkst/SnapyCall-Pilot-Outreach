@@ -20,7 +20,7 @@ import { classifyPersonSourceInspectionFailure }
 import { repeatedUnavailableSourceDomains } from "./research-source-domain-feedback.js";
 import { resolveCampaignResearchExecution } from "./research-campaign-worker.js";
 import { decryptKey } from "./security.js";
-import { readAllocationHistory, chooseExplorationJob } from "./research-source-allocation-policy.js";
+import { readAllocationHistory, chooseExplorationJob, allocationExecutionAuthorized } from "./research-source-allocation-policy.js";
 import { MAX_SOURCE_CYCLES } from "./research-person-source-cycles.js";
 import { checkEnrolledSourceStopLocked } from "./research-full-run-stages.js";
 
@@ -168,7 +168,7 @@ export function personSourceSearchQuery({ name, category, reason = "ALTERNATE_EM
 // trusting the statuses returned by the browser or cached running task.
 export async function claimPersonSourceJob(db, {
   campaignId, workspaceId, ownerId, provider, model,
-}, { now = new Date() } = {}) {
+}, { now = new Date(), allocationExecution } = {}) {
   validateScope({ campaignId, workspaceId, ownerId }, now);
   const price = requireResearchPriceEnvelope({ provider, model });
   return db.$transaction(async tx => {
@@ -232,6 +232,8 @@ export async function claimPersonSourceJob(db, {
     const history=await readAllocationHistory(tx,scope,{initial,full,cycles,now,price,activeIndex:cycleIndex});
     if(history.code)return {status:"BLOCKED",code:history.code};
     if(history.enrolled){
+      if(!allocationExecutionAuthorized(allocationExecution,scope))
+        return {status:"BLOCKED",code:"SOURCE_ALLOCATION_ACTIVATION_DISABLED"};
       if(history.remainingCalls<1 || history.remainingCents<price.worstCaseCents)
         return {status:"BLOCKED",code:"SOURCE_APPROVED_SPEND_EXHAUSTED"};
       if(full){
@@ -716,7 +718,7 @@ export async function runOnePersonSourceJob(db, {
   tavilyApiKey = process.env.TAVILY_API_KEY,
   tavilyEnabled = process.env.TAVILY_DUAL_PROVIDER_ENABLED === "true",
   accountCapVerified = process.env.TAVILY_ACCOUNT_CAP_VERIFIED === "true",
-  retrieve = retrieveCitedPublicPage,
+  retrieve = retrieveCitedPublicPage, allocationExecution,
 } = {}) {
   if (typeof encryptionKey !== "string" || encryptionKey.length < 16 ||
       typeof search !== "function" || typeof decrypt !== "function" ||
@@ -742,7 +744,7 @@ export async function runOnePersonSourceJob(db, {
   const claim = await claimPersonSourceJob(db, {
     campaignId, workspaceId, ownerId,
     provider: setting.provider, model: setting.model,
-  }, { now: now() });
+  }, { now: now(), allocationExecution });
   if (claim.status !== "CLAIMED") return claim;
   let invoked = false;
   let result = null;

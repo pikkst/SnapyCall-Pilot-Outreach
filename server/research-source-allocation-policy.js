@@ -15,7 +15,8 @@ const HEX = /^[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const ACTIVE = new Set(["APPROVED","RUNNING"]);
 const TERMINAL = new Set(["COMPLETED","PARTIAL_BUDGET"]);
-const JOB_STATES = new Set(["QUEUED","RUNNING","PAUSED","COMPLETED","VERIFIED","SOURCE_UNAVAILABLE","SOURCE_NOT_ATTRIBUTABLE"]);
+const JOB_STATES = new Set(["QUEUED","RUNNING","PAUSED","COMPLETED","VERIFIED",
+  "SOURCE_UNAVAILABLE","SOURCE_NOT_ATTRIBUTABLE","SOURCE_REVIEW_REQUIRED"]);
 const integer = (n,min,max) => Number.isSafeInteger(n) && n>=min && n<=max;
 const date = d => d instanceof Date && Number.isFinite(d.getTime());
 const text = s => typeof s==="string" && s.length>0;
@@ -37,6 +38,12 @@ export function explicitAllocationEnrollment(enrollment,scope) {
     throw new TypeError("Explicit scoped server allocation enrollment required");
   }
   return true;
+}
+// The ordinary workers do not supply this trusted execution option. Until
+// a separate operational activation decision, even an enrolled row must not
+// become executable merely because it exists in the database.
+export function allocationExecutionAuthorized(authorization,scope) {
+  return explicitAllocationEnrollment(authorization,scope);
 }
 export function allocationDigest(kind,row,{initial=null,charter=null}={}) {
   if (!row || !["campaignId","workspaceId","ownerId"].every(k=>isWorkspaceId(row[k])) ||
@@ -112,8 +119,9 @@ function snapshotMatches(rows,approval) {
 // ledger has owner/workspace but no campaign FK. They are integrity checks,
 // not dispatch/outcome ranking inputs.
 export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,price,activeIndex=null}) {
-  if(![initial,full,...cycles].some(hasAllocationPolicy)) return {code:null,enrolled:false};
   const invalid=()=>blocked("SOURCE_ALLOCATION_HISTORY_INVALID");
+  if(cycles.length>MAX_SOURCE_CYCLES)return invalid();
+  if(![initial,full,...cycles].some(hasAllocationPolicy)) return {code:null,enrolled:false};
   if(!sameScope(initial,scope) || !bound(initial,"initial",{charter:full?.allocationPolicyDigest??null}) ||
     !date(now) || initial.worstCasePerCallCents!==price.worstCaseCents ||
     initial.priceVersion!==price.priceVersion || cycles.length>MAX_SOURCE_CYCLES ||
@@ -166,7 +174,10 @@ export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,pr
     approvals.some((a,i)=>!integer(a.startedCalls,0,a.maxCalls) ||
       !integer(a.committedWorstCaseCents,0,a.maxWorstCaseCents) ||
       a.startedCalls!==claimed.filter(j=>j.cycleIndex===i && j.attempts===1).length ||
-      a.committedWorstCaseCents!==a.startedCalls*price.worstCaseCents)) return invalid();
+      a.committedWorstCaseCents!==a.startedCalls*price.worstCaseCents ||
+      (a.status==="COMPLETED" && a.startedCalls!==a.eligibleJobCount) ||
+      (a.status==="PARTIAL_BUDGET" && (a.startedCalls===a.eligibleJobCount ||
+        (a.startedCalls<a.maxCalls && a.committedWorstCaseCents+price.worstCaseCents<=a.maxWorstCaseCents))))) return invalid();
   const committedCalls=claimed.length;
   const committedCents=committedCalls*price.worstCaseCents;
   if(full && (committedCalls>full.maxSourceCalls || committedCents>full.maxSourceWorstCaseCents))return invalid();
@@ -196,6 +207,8 @@ export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,pr
         item.chargedCents!==(settle[0].metadata.providerInvoked?item.reservedCents:0)))return invalid();
   }
   if(jobs.some(j=>j.status==="RUNNING" || j.status==="PAUSED"))return blocked("SOURCE_JOB_UNSETTLED");
+  if(jobs.some(j=>j.status==="COMPLETED" && j.proposedSourceUrl!==null &&
+      TERMINAL.has(approvals[j.cycleIndex].status)))return invalid();
   const counts=Object.fromEntries(REASONS.map(reason=>[reason,0]));
   for(const j of claimed)counts[j.reason]++;
   return {code:null,enrolled:true,counts,jobs,committedCalls,committedCents,
