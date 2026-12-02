@@ -29,7 +29,8 @@ import { startPersonSourceWorker } from "./research-person-source-runner.js";
 import { startFullRunStageWorker } from "./research-full-run-stages.js";
 import { fullRunReadiness } from "./research-full-run-readiness.js";
 import { projectFullRunTiming } from "./research-run-timing.js";
-import { projectFullRunStageProgress } from "./research-run-progress.js";
+import { projectFullRunStageProgress, projectFullRunCost } from "./research-run-progress.js";
+import { MAX_SOURCE_CYCLES } from "./research-person-source-cycles.js";
 import { readQualifiedContactManifest, approveQualifiedContactBatch }
   from "./research-contact-batch.js";
 import { startContactBatchWorker } from "./research-contact-batch-worker.js";
@@ -2108,56 +2109,94 @@ app.get("/api/research-campaigns/:id/approved-run",
     });
     const identity = await partnerIdentity(req);
     if (!identity) return res.status(401).json({ error: "Unauthorized" });
-    const campaign = await prisma.researchCampaign.findFirst({
-      where: { id: req.params.id, workspaceId: req.candidateScope,
-        ownerId: identity.id }, select: { id: true },
-    });
-    if (!campaign) return res.status(404).json({ code: "CAMPAIGN_NOT_FOUND" });
-    const run = await prisma.researchCampaignRun.findUnique({
-      where: { campaignId: campaign.id },
-    });
-    const fullRun = await prisma.researchFullRun.findUnique({
-      where: { campaignId: campaign.id },
-      select: { status: true, targetQualifiedContacts: true,
-        maxDiscoveryCalls: true, maxSourceCalls: true,
-        maxEmailInspectionPages: true, maxTotalWorstCaseCents: true,
-        lastCode: true, expiresAt: true, approvedAt: true, updatedAt: true },
-    });
-    // Fetch only this already owner-authorized campaign's stage transitions.
-    // A bounded audit query preserves stage timing across reloads and workers.
-    const timingTransitions = fullRun ? await prisma.auditEvent.findMany({
-      where: { entityId: campaign.id, actorId: identity.id,
-        action: "research.full-run.stage.changed" },
-      select: { createdAt: true, metadata: true },
-      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      take: 41,
-    }) : [];
-    const timing = fullRun && timingTransitions.length <= 40
-      ? projectFullRunTiming(fullRun, timingTransitions) : null;
-    // Aggregate only this previously owner-authorized campaign's counters.
-    // No raw candidate emails, source URLs or provider keys are returned.
-    // These queries are read-only and must not claim or dispatch worker jobs.
-    const [emailCounts, sourceApproval, sourceCycles] = fullRun
-      ? await Promise.all([
-        prisma.researchCampaignObservation.groupBy({
-          by: ["emailTriageStatus"], where: { campaignId: campaign.id },
-          _count: { id: true },
-        }),
-        prisma.researchPersonSourceApproval.findUnique({
-          where: { campaignId: campaign.id },
-          select: { startedCalls: true },
-        }),
-        prisma.researchPersonSourceCycle.findMany({
-          where: { campaignId: campaign.id },
-          select: { cycleIndex: true, status: true, startedCalls: true },
-          orderBy: { cycleIndex: "asc" },
-          take: 8,
-        }),
-      ]) : [[], null, []];
-    const stageProgress = fullRun ? projectFullRunStageProgress({
-      fullRun, discoveryRun: run, emailCounts, sourceApproval,
-      sourceCycles, timing,
-    }) : null;
+    const scope = { workspaceId: req.candidateScope, ownerId: identity.id };
+    // Read all financial and progress counters from the same authorized
+    // PostgreSQL snapshot; a concurrent claim cannot mix stage versions.
+    const snapshot = await prisma.$transaction(async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      if (!await requireWorkspaceMembership(tx, {
+        userId: identity.id, workspaceId: req.candidateScope,
+      })) return { denied: true };
+      const campaign = await tx.researchCampaign.findFirst({
+        where: { id: req.params.id, workspaceId: req.candidateScope,
+          ownerId: identity.id }, select: { id: true },
+      });
+      if (!campaign) return null;
+      const run = await tx.researchCampaignRun.findUnique({
+        where: { campaignId: campaign.id },
+      });
+      const full = await tx.researchFullRun.findUnique({
+        where: { campaignId: campaign.id },
+      });
+      const scoped = row => !row || (row.campaignId === campaign.id &&
+        row.workspaceId === scope.workspaceId && row.ownerId === scope.ownerId);
+      if (!scoped(run) || !scoped(full)) return { inconsistent: true };
+      const timingTransitions = full ? await tx.auditEvent.findMany({
+        where: { entityId: campaign.id, actorId: identity.id,
+          action: "research.full-run.stage.changed",
+          AND: [{ metadata: { path: ["workspaceId"], equals: scope.workspaceId } }] },
+        select: { createdAt: true, metadata: true },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        take: 41,
+      }) : [];
+      const timing = full && timingTransitions.length <= 40
+        ? projectFullRunTiming(full, timingTransitions) : null;
+      // These reads never claim work or reserve money.
+      const sourceSelect = { campaignId: true, workspaceId: true, ownerId: true,
+        provider: true, model: true, priceVersion: true, status: true,
+        startedCalls: true, maxCalls: true, committedWorstCaseCents: true,
+        maxWorstCaseCents: true };
+      const [emailCounts, sourceApproval, sourceCycles] = full
+        ? await Promise.all([
+          tx.researchCampaignObservation.groupBy({
+            by: ["emailTriageStatus"], where: { campaignId: campaign.id },
+            _count: { id: true },
+          }),
+          tx.researchPersonSourceApproval.findUnique({
+            where: { campaignId: campaign.id }, select: sourceSelect,
+          }),
+          tx.researchPersonSourceCycle.findMany({
+            where: { campaignId: campaign.id },
+            select: { ...sourceSelect, cycleIndex: true },
+            orderBy: { cycleIndex: "asc" }, take: MAX_SOURCE_CYCLES + 1,
+          }),
+        ]) : [[], null, []];
+      if (!scoped(sourceApproval) || sourceCycles.some(row => !scoped(row))) {
+        return { inconsistent: true };
+      }
+      // No initial approval is normal before source work, but not after
+      // any evidence of source execution. Missing history is not zero.
+      const sourceApprovalAbsentIsZero = full && !sourceApproval &&
+        sourceCycles.length === 0 && timingTransitions.length <= 40 &&
+        full.status !== "SOURCE_RUNNING" &&
+        !["SOURCE_APPROVAL_LOST", "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
+          "SOURCE_ZERO_YIELD_EARLY_STOP", "SOURCE_JOB_BILLING_RECONCILIATION_REQUIRED",
+          "SOURCE_RESEARCH_NEEDS_RECONCILIATION"].includes(full.lastCode) &&
+        !timingTransitions.some(row => row.metadata?.stage === "SOURCE_RUNNING" ||
+          row.metadata?.priorStage === "SOURCE_RUNNING") &&
+        (await tx.researchPersonSourceJob.count({
+          where: { campaignId: campaign.id, OR: [
+            { attempts: { gt: 0 } }, { spendReservationId: { not: null } },
+          ] },
+        })) === 0;
+      const stageProgress = full && sourceCycles.length <= MAX_SOURCE_CYCLES
+        ? projectFullRunStageProgress({ fullRun: full, discoveryRun: run,
+          emailCounts, sourceApproval, sourceCycles, timing }) : null;
+      const fullRunCost = projectFullRunCost({ fullRun: full, discoveryRun: run,
+        sourceApproval, sourceCycles, sourceApprovalAbsentIsZero });
+      const fullRun = full ? {
+        status: full.status, targetQualifiedContacts: full.targetQualifiedContacts,
+        maxDiscoveryCalls: full.maxDiscoveryCalls, maxSourceCalls: full.maxSourceCalls,
+        maxEmailInspectionPages: full.maxEmailInspectionPages,
+        maxTotalWorstCaseCents: full.maxTotalWorstCaseCents, lastCode: full.lastCode,
+        expiresAt: full.expiresAt, approvedAt: full.approvedAt, updatedAt: full.updatedAt,
+      } : null;
+      return { run, fullRun, timing, stageProgress, fullRunCost };
+    }, { isolationLevel: "RepeatableRead" });
+    if (snapshot?.denied) return res.status(403).json({ code: "WORKSPACE_ACCESS_REVOKED" });
+    if (!snapshot) return res.status(404).json({ code: "CAMPAIGN_NOT_FOUND" });
+    if (snapshot.inconsistent) return res.status(409).json({ code: "RUN_SCOPE_MISMATCH" });
+    const { run, fullRun, timing, stageProgress, fullRunCost } = snapshot;
     let priceEnvelope = null;
     if (!run && env.AI_AGENT_AUTORUN_ENABLED === "true") {
       const setting = await prisma.aiSetting.findUnique({
@@ -2182,8 +2221,14 @@ app.get("/api/research-campaigns/:id/approved-run",
     const dailyQuota = !run ? await readResearchDailyCapacity(prisma, {
       workspaceId: req.candidateScope, userId: identity.id,
     }) : null;
+    // Revalidate after the snapshot (and any quota reads) so a concurrent
+    // membership revocation cannot disclose the earlier authorized snapshot.
+    if (!await requireWorkspaceMembership(prisma, {
+      userId: identity.id, workspaceId: req.candidateScope,
+    })) return res.status(403).json({ code: "WORKSPACE_ACCESS_REVOKED" });
     res.set("Cache-Control", "no-store");
     return res.json({ run: run ? publicRunStatus(run) : null,
+      ...(fullRun ? { fullRunCost } : {}),
       dailyQuota,
       timing, stageProgress,
       serverNow: new Date().toISOString(),

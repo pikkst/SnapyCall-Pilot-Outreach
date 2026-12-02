@@ -104,7 +104,15 @@ type StageWorkMetric = {
   completed: number; total: number; unit: string;
   currentCycle?: number | null; cyclesCreated?: number;
 };
+type FullRunCostProjection = {
+  discoveryCommittedCents: number | null;
+  sourceCommittedCents: number | null;
+  totalCommittedCents: number | null;
+  approvedMaximumCents: number | null;
+  complete: boolean;
+};
 type CampaignRunApprovalState = {
+  fullRunCost?: FullRunCostProjection | null;
   stageProgress?: Record<string, StageWorkMetric> | null;
   run: ApprovedCampaignRun | null; autonomousRunEnabled: boolean;
   timing?: FullRunTiming | null; serverNow?: string; receivedAt?: number;
@@ -2796,7 +2804,21 @@ function App() {
                             {campaignEmailTriage?.qualification?.countReliable &&
                               <span><strong>{campaignEmailTriage.qualification.qualifiedEvidence} / 100</strong>
                                 {" "}email evidence ready for review</span>}
-                            {campaignRunApproval?.run &&
+                            {campaignRunApproval?.fullRun ? (
+                              <span>
+                                {campaignRunApproval.fullRunCost?.complete &&
+                                  campaignRunApproval.fullRunCost.totalCommittedCents !== null &&
+                                  campaignRunApproval.fullRunCost.discoveryCommittedCents !== null &&
+                                  campaignRunApproval.fullRunCost.sourceCommittedCents !== null ? <>
+                                  <strong>USD {(campaignRunApproval.fullRunCost.totalCommittedCents / 100).toFixed(2)}</strong>
+                                  {" "}committed ceiling
+                                  {" · Discovery $"}{(campaignRunApproval.fullRunCost.discoveryCommittedCents / 100).toFixed(2)}
+                                  {" · Source $"}{(campaignRunApproval.fullRunCost.sourceCommittedCents / 100).toFixed(2)}
+                                </> : <strong>Committed ceiling unavailable</strong>}
+                                {" · Approved maximum $"}{(campaignRunApproval.fullRun.maxTotalWorstCaseCents / 100).toFixed(2)}
+                                {" · Conservative commitments, not provider charges"}
+                              </span>
+                            ) : campaignRunApproval?.run &&
                               <span><strong>USD {(campaignRunApproval.run.committedWorstCaseCents / 100).toFixed(2)}</strong>
                                 {" "}reserved ceiling</span>}
                           </div>
