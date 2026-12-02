@@ -78,7 +78,10 @@ export function projectFullRunCost({
     cents(row[calls]) && positive(row[maxCalls]) &&
     row[calls] <= row[maxCalls] &&
     (row[calls] === 0) === (row.committedWorstCaseCents === 0);
-  const scopeMatches = row => row.campaignId === fullRun.campaignId &&
+  const scopeFields = ["campaignId", "workspaceId", "ownerId", "provider", "model", "priceVersion"];
+  const scopeMatches = row => scopeFields.every(key =>
+    typeof fullRun[key] === "string" && fullRun[key].length > 0) &&
+    row.campaignId === fullRun.campaignId &&
     row.workspaceId === fullRun.workspaceId && row.ownerId === fullRun.ownerId &&
     row.provider === fullRun.provider && row.model === fullRun.model &&
     row.priceVersion === fullRun.priceVersion;
@@ -92,7 +95,8 @@ export function projectFullRunCost({
       discoveryRun.maxWorstCaseCents !== fullRun.maxDiscoveryWorstCaseCents ||
       discoveryRun.maxTasks !== fullRun.maxDiscoveryCalls ||
       !Array.isArray(sourceCycles) || sourceCycles.length > MAX_SOURCE_CYCLES ||
-      (!sourceApproval && (sourceCycles.length || sourceApprovalAbsentIsZero !== true))) {
+      sourceApproval === undefined ||
+      (sourceApproval === null && (sourceCycles.length || sourceApprovalAbsentIsZero !== true))) {
     return incomplete();
   }
   const sources = sourceApproval ? [sourceApproval, ...sourceCycles] : [];

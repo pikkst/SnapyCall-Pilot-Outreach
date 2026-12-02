@@ -1698,8 +1698,25 @@ try {
       const invalid = (await readCost()).fullRunCost;
       assert.equal(invalid.complete, false);
       assert.equal(invalid.totalCommittedCents, null);
+
       await changeCost(30, 60);
-      console.log("RD-05C HTTP projection regression passed: legacy, pre-source, Run 3, concurrent snapshots, invalid counters and auth boundaries");
+      // Exercise the real endpoint at the complete supported cycle boundary.
+      const { MAX_SOURCE_CYCLES } = await import("../server/research-person-source-cycles.js");
+      await partnerDb.researchPersonSourceApproval.update({ where: { id: firstSource.id },
+        data: { startedCalls: 1, committedWorstCaseCents: 3 } });
+      await partnerDb.researchPersonSourceCycle.createMany({ data:
+        Array.from({ length: MAX_SOURCE_CYCLES }, (_, i) => ({
+          ...costScope, cycleIndex: i + 1, worstCasePerCallCents: 3,
+          maxCalls: 1, maxWorstCaseCents: 3, eligibleJobCount: 1,
+          jobSnapshotHash: "b".repeat(64), status: "COMPLETED",
+          startedCalls: 1, committedWorstCaseCents: 3, expiresAt: approvalExpiry,
+        })),
+      });
+      const maxCycles = await readCost();
+      assert.deepEqual(maxCycles.fullRunCost, costExpected(33));
+      assert.equal(maxCycles.stageProgress.SOURCE_RUNNING.cyclesCreated, MAX_SOURCE_CYCLES);
+      assert.equal(maxCycles.stageProgress.SOURCE_RUNNING.completed, MAX_SOURCE_CYCLES + 1);
+      console.log("RD-05C HTTP projection regression passed: legacy, pre-source, Run 3, all ten cycles, concurrent snapshots, invalid counters and auth boundaries");
 
       assert.deepEqual(await ledgerSnapshot(), ledgerBefore, "Planning and progress reads cannot reserve money, quota or leases");
       assert.equal(logs.includes("SMOKE_UNEXPECTED_AI_PROVIDER_DISPATCH"), false);
@@ -1843,7 +1860,8 @@ try {
     });
     assert.ok(revokedCostCampaign);
     assert.equal((await call("/research-campaigns/" + revokedCostCampaign.id +
-      "/approved-run?workspaceId=" + firstWorkspace, { headers: { cookie: partnerCookie } })).status, 403);
+      "/approved-run?workspaceId=" + firstWorkspace, { headers: { cookie: partnerCookie } })).status, 401,
+      "The existing partner session contract rejects a user with no active memberships");
     assert.deepEqual(await firstRevoke.json(), {
       revoked: true, workspaceId: firstWorkspace, changed: true,
     });

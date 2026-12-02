@@ -2168,10 +2168,12 @@ app.get("/api/research-campaigns/:id/approved-run",
       // any evidence of source execution. Missing history is not zero.
       const sourceApprovalAbsentIsZero = full && !sourceApproval &&
         sourceCycles.length === 0 && timingTransitions.length <= 40 &&
+
+        (["DISCOVERY", "EMAIL_TRIAGE", "SOURCE_PREPARE"].includes(full.status) ||
+          ["NO_DISCOVERY_EVIDENCE", "NO_FURTHER_PERSON_SOURCES", "SOURCE_BUDGET_EXHAUSTED"].includes(full.lastCode) ||
+          timingTransitions.some(row => row.metadata?.stage === full.status &&
+            ["DISCOVERY", "EMAIL_TRIAGE", "SOURCE_PREPARE"].includes(row.metadata?.priorStage))) &&
         full.status !== "SOURCE_RUNNING" &&
-        !["SOURCE_APPROVAL_LOST", "SOURCE_CONTINUATION_BUDGET_EXHAUSTED",
-          "SOURCE_ZERO_YIELD_EARLY_STOP", "SOURCE_JOB_BILLING_RECONCILIATION_REQUIRED",
-          "SOURCE_RESEARCH_NEEDS_RECONCILIATION"].includes(full.lastCode) &&
         !timingTransitions.some(row => row.metadata?.stage === "SOURCE_RUNNING" ||
           row.metadata?.priorStage === "SOURCE_RUNNING") &&
         (await tx.researchPersonSourceJob.count({

@@ -2815,7 +2815,11 @@ function App() {
                                   {" · Discovery $"}{(campaignRunApproval.fullRunCost.discoveryCommittedCents / 100).toFixed(2)}
                                   {" · Source $"}{(campaignRunApproval.fullRunCost.sourceCommittedCents / 100).toFixed(2)}
                                 </> : <strong>Committed ceiling unavailable</strong>}
-                                {" · Approved maximum $"}{(campaignRunApproval.fullRun.maxTotalWorstCaseCents / 100).toFixed(2)}
+                                {" · Approved maximum "}
+                                {Number.isSafeInteger(campaignRunApproval.fullRun.maxTotalWorstCaseCents) &&
+                                  campaignRunApproval.fullRun.maxTotalWorstCaseCents > 0
+                                  ? "$" + (campaignRunApproval.fullRun.maxTotalWorstCaseCents / 100).toFixed(2)
+                                  : "unavailable"}
                                 {" · Conservative commitments, not provider charges"}
                               </span>
                             ) : campaignRunApproval?.run &&
