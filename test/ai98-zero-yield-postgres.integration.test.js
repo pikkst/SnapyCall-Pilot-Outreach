@@ -5,6 +5,7 @@ useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { PrismaClient } from "@prisma/client";
 import { randomUUID, createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
 import { stopFullRunSourceOnZeroYield } from "../server/research-full-run-stages.js";
 import { claimPersonSourceJob, finishPersonSourceJob } from "../server/research-person-source-executor.js";
@@ -544,11 +545,11 @@ const VERSION="ai98-source-allocation-v1";
 const policyTuple=[VERSION,4,["ALTERNATE_EMAIL_SOURCE","PERSON_SOURCE_REQUIRED","SHARED_SOURCE"],
   "least-committed-first","observation-id-binary","continuation-created-at-id","legacy-adaptive-scope"];
 const hash = value => createHash("sha256").update(JSON.stringify(value),"utf8").digest("hex");
-function policyDigest(row) {
+function policyDigest(row, parent = null) {
   return hash(["ai98-allocation-approval-binding-v1",policyTuple,
     row.campaignId,row.workspaceId,row.ownerId,row.provider,row.model,row.priceVersion,
     row.worstCasePerCallCents,row.maxCalls,row.maxWorstCaseCents,row.eligibleJobCount,
-    row.jobSnapshotHash,row.expiresAt.toISOString(),row.publicInspectionAuthorized,null]);
+    row.jobSnapshotHash,row.expiresAt.toISOString(),row.publicInspectionAuthorized,parent]);
 }
 function readProposedPolicy(row) {
   if(row.allocationPolicyVersion===null&&row.allocationPolicyDigest===null)return "LEGACY";
@@ -583,4 +584,98 @@ integrationTest("proposed nullable policy persistence, tamper rejection and lega
   const c=await claim(db,scope);
   assert.equal(c.status,"CLAIMED");
   assert.equal(c.observationId,jobs.find(j=>j.reason==="ALTERNATE_EMAIL_SOURCE").observationId);
+});
+
+
+function charterDigest(row) {
+  return hash(["ai98-allocation-charter-binding-v1",policyTuple,
+    row.campaignId,row.workspaceId,row.ownerId,row.provider,row.model,row.priceVersion,
+    row.targetQualifiedContacts,row.maxDiscoveryCalls,row.maxSourceCalls,row.maxEmailInspectionPages,
+    row.maxDiscoveryWorstCaseCents,row.maxSourceWorstCaseCents,row.maxTotalWorstCaseCents,
+    row.publicInspectionAuthorized,row.expiresAt.toISOString()]);
+}
+function cycleDigest(row, initial, charter) {
+  return hash(["ai98-allocation-cycle-binding-v1",policyTuple,
+    row.campaignId,row.workspaceId,row.ownerId,row.provider,row.model,row.priceVersion,
+    row.worstCasePerCallCents,row.maxCalls,row.maxWorstCaseCents,row.eligibleJobCount,
+    row.jobSnapshotHash,row.expiresAt.toISOString(),row.cycleIndex,initial,charter]);
+}
+function bound(row,digest) {
+  return row.allocationPolicyVersion===VERSION && row.allocationPolicyDigest===digest;
+}
+function chainValid(full,first,cycle) {
+  const keys=["campaignId","workspaceId","ownerId","provider","model","priceVersion"];
+  return keys.every(k=>full[k]===first[k]&&first[k]===cycle[k]) &&
+    bound(full,charterDigest(full)) &&
+    bound(first,policyDigest(first,full.allocationPolicyDigest)) &&
+    bound(cycle,cycleDigest(cycle,first.allocationPolicyDigest,full.allocationPolicyDigest));
+}
+integrationTest("proposed three-table DDL, fresh insert, immutable lineage and legacy upgrade are feasible (rollback only)", async db=>{
+  const scope=await fixture(db,{freshCount:4,callCap:1,fullCallCap:3});
+  const legacy=await fixture(db,{freshCount:1});
+  await ownerBudget(db,scope);
+  await db.aiSetting.create({data:{ownerId:scope.ownerId,...provider,
+    encryptedApiKey:"ci-test-only-not-a-key",keyFingerprint:randomUUID().replaceAll("-","")}});
+  const c=await claim(db,scope); assert.equal(c.status,"CLAIMED");
+  await finishPersonSourceJob(db,c,{providerInvoked:true});
+  await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{status:"PARTIAL_BUDGET"}});
+  assert.equal((await createNextSourceCycle(db,scope)).status,"CREATED");
+  const existingFull=await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}});
+  const existingFirst=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
+  const existingCycle=await db.researchPersonSourceCycle.findFirst({where:{campaignId:scope.campaignId}});
+  const baselineReservations=await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}});
+  const candidate=readFileSync(new URL("../docs/proposals/AI98_ALLOCATION_POLICY_ENROLLMENT.sql",import.meta.url),"utf8");
+  await assert.rejects(db.$transaction(async tx=>{
+    for(const stmt of candidate.split("-- statement").slice(1)) await tx.$executeRawUnsafe(stmt.trim());
+    const tables=["ResearchFullRun","ResearchPersonSourceApproval","ResearchPersonSourceCycle"];
+    const row=async(table,id)=>{
+      assert.ok(tables.includes(table));
+      return (await tx.$queryRawUnsafe('SELECT * FROM "'+table+'" WHERE "campaignId"=$1',id))[0];
+    };
+    for(const table of tables){
+      const saved=await row(table,scope.campaignId);
+      assert.equal(saved.allocationPolicyVersion,null);
+      assert.equal(saved.allocationPolicyDigest,null);
+    }
+    const invalid=async(fn)=>{
+      await tx.$executeRawUnsafe("SAVEPOINT policy_rejection");
+      try { await assert.rejects(fn); }
+      finally { await tx.$executeRawUnsafe("ROLLBACK TO SAVEPOINT policy_rejection");
+        await tx.$executeRawUnsafe("RELEASE SAVEPOINT policy_rejection"); }
+    };
+    await invalid(()=>tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyVersion"=${VERSION}, "allocationPolicyDigest"=${"a".repeat(64)} WHERE "campaignId"=${legacy.campaignId}`);
+    // Reinsert only synthetic fixture rows inside the rollback transaction.
+    // These are fresh SQL inserts for schema feasibility, not a lawful runtime
+    // conversion of prior approved work. No enrolled claim or provider runs.
+    const reinsert=async(table,value)=>{
+      assert.ok(tables.includes(table));
+      await tx.$executeRawUnsafe('DELETE FROM "'+table+'" WHERE "campaignId"=$1',scope.campaignId);
+      await tx.$executeRawUnsafe('INSERT INTO "'+table+'" SELECT * FROM jsonb_populate_record(NULL::"'+table+'", $1::jsonb)',JSON.stringify(value));
+    };
+    const full={...existingFull,allocationPolicyVersion:VERSION,allocationPolicyDigest:charterDigest(existingFull)};
+    const first={...existingFirst,allocationPolicyVersion:VERSION,
+      allocationPolicyDigest:policyDigest(existingFirst,full.allocationPolicyDigest)};
+    const cycle={...existingCycle,allocationPolicyVersion:VERSION,
+      allocationPolicyDigest:cycleDigest(existingCycle,first.allocationPolicyDigest,full.allocationPolicyDigest)};
+    await invalid(()=>reinsert("ResearchFullRun",{...full,allocationPolicyVersion:"unsupported"}));
+    await invalid(()=>reinsert("ResearchFullRun",{...full,allocationPolicyDigest:null}));
+    await reinsert("ResearchFullRun",full); await reinsert("ResearchPersonSourceApproval",first);
+    await reinsert("ResearchPersonSourceCycle",cycle);
+    const persistedFull=await row("ResearchFullRun",scope.campaignId);
+    const persistedFirst=await row("ResearchPersonSourceApproval",scope.campaignId);
+    const persistedCycle=await row("ResearchPersonSourceCycle",scope.campaignId);
+    assert.equal(chainValid(persistedFull,persistedFirst,persistedCycle),true);
+    assert.equal(chainValid(persistedFull,{...persistedFirst,allocationPolicyDigest:"a".repeat(64)},persistedCycle),false);
+    assert.equal(chainValid(persistedFull,persistedFirst,{...persistedCycle,allocationPolicyVersion:"unsupported"}),false);
+    assert.equal(chainValid(persistedFull,persistedFirst,{...persistedCycle,jobSnapshotHash:"b".repeat(64)}),false);
+    await invalid(()=>tx.$executeRaw`UPDATE "ResearchPersonSourceCycle" SET "maxCalls"="maxCalls"+1 WHERE "campaignId"=${scope.campaignId}`);
+    await invalid(()=>tx.$executeRaw`UPDATE "ResearchFullRun" SET "allocationPolicyVersion"=NULL, "allocationPolicyDigest"=NULL WHERE "campaignId"=${scope.campaignId}`);
+    // Existing mutable progress updates remain permissible.
+    await tx.researchPersonSourceCycle.update({where:{id:existingCycle.id},data:{status:"RUNNING"}});
+    assert.equal(chainValid(persistedFull,persistedFirst,await row("ResearchPersonSourceCycle",scope.campaignId)),true);
+    assert.equal(await tx.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),baselineReservations);
+    throw new Error("ROLLBACK_FULL_POLICY_DDL");
+  },{timeout:20000}),/ROLLBACK_FULL_POLICY_DDL/);
+  assert.equal((await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}})).jobSnapshotHash,existingFirst.jobSnapshotHash);
+  assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),baselineReservations);
 });
