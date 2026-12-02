@@ -727,6 +727,8 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
         await denied(()=>tx.$executeRawUnsafe('UPDATE "'+table+'" SET "campaignId"=$1 WHERE "campaignId"=$2',legacy.campaignId,scope.campaignId),"23514");
         await denied(()=>tx.$executeRawUnsafe('UPDATE "'+table+'" SET "id"=$1 WHERE "campaignId"=$2',randomUUID(),scope.campaignId),"23514");
       }
+      await denied(()=>tx.$executeRawUnsafe('CREATE TRIGGER "runtime_bypass" BEFORE UPDATE ON "ResearchFullRun" FOR EACH ROW EXECUTE FUNCTION "ai98_guard_allocation_policy_v1"()'),"42501");
+      await denied(()=>tx.$executeRawUnsafe('ALTER FUNCTION "ai98_guard_allocation_history_removal_v1"() OWNER TO ai98_runtime_fixture'),"42501");
       await denied(()=>tx.$executeRawUnsafe('DROP FUNCTION "ai98_guard_allocation_history_removal_v1"() CASCADE'),"42501");
       await denied(()=>tx.$executeRawUnsafe("SET session_replication_role = replica"),"42501");
       // Fresh legacy inserts and legitimate progress remain permitted.
@@ -751,7 +753,10 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
         await denied(()=>tx.$executeRawUnsafe('TRUNCATE TABLE "'+table+'"'),"23514");
       }
       await denied(()=>tx.$executeRawUnsafe('UPDATE "ResearchPersonSourceCycle" SET "cycleIndex"=2 WHERE "campaignId"=$1',scope.campaignId),"23514");
-      await denied(()=>insert("ResearchPersonSourceApproval",{...first,id:randomUUID()}),"23505");
+      // A repeated initial is rejected by lineage once a child exists;
+      // repeating an otherwise valid continuation reaches its unique key.
+      await denied(()=>insert("ResearchPersonSourceApproval",{...first,id:randomUUID()}),"23514");
+      await denied(()=>insert("ResearchPersonSourceCycle",{...cycle,id:randomUUID()}),"23505");
       // An enrolled standalone approval may not later gain a charter.
       // Scope/parent checks use the same campaign lock as canonical admission.
       await denied(()=>insert("ResearchFullRun",{...full,id:randomUUID(),campaignId:legacy.campaignId}),"23514");
