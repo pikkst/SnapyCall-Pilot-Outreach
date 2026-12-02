@@ -212,7 +212,7 @@ CREATE TRIGGER rd05_job_guard BEFORE INSERT OR UPDATE OR DELETE ON "ResearchPers
 
 -- Control is deliberately legacy-null for allocation. The experiment binding
 -- nevertheless freezes its whole approval envelope, just as for treatment.
-CREATE FUNCTION rd05_source_approval_guard() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $
+CREATE FUNCTION rd05_source_approval_guard() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM public."ResearchCampaign" c WHERE c.id=NEW."campaignId" AND c."admissionKind"='FIXED_COHORT_SOURCE_ONLY_V1') THEN RETURN NEW; END IF;
   IF TG_OP='INSERT' THEN
@@ -228,17 +228,17 @@ BEGIN
     RAISE EXCEPTION 'RD05 approval cap/counter invalid' USING ERRCODE='23514';
   END IF;
   RETURN NEW;
-END $;
+END $$;
 CREATE TRIGGER rd05_source_approval_guard BEFORE INSERT OR UPDATE ON "ResearchPersonSourceApproval" FOR EACH ROW EXECUTE FUNCTION rd05_source_approval_guard();
 
-CREATE FUNCTION rd05_authorization_fresh() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $
+CREATE FUNCTION rd05_authorization_fresh() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
 BEGIN
   IF EXISTS (SELECT 1 FROM public."ResearchSourceExperimentStop" s WHERE s."experimentId"=NEW."experimentId")
     OR EXISTS (SELECT 1 FROM public."ResearchPersonSourceJob" j JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=j."campaignId" WHERE a."experimentId"=NEW."experimentId" AND
       (j.attempts<>0 OR j."spendReservationId" IS NOT NULL OR j.status<>'QUEUED'))
   THEN RAISE EXCEPTION 'RD05 authorization must be fresh and not stopped' USING ERRCODE='23514'; END IF;
   RETURN NEW;
-END $;
+END $$;
 CREATE TRIGGER rd05_authorization_fresh BEFORE INSERT ON "ResearchSourceExperimentAuthorization" FOR EACH ROW EXECUTE FUNCTION rd05_authorization_fresh();
 
 CREATE FUNCTION rd05_assert_complete(eid text) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
