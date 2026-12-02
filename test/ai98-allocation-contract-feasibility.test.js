@@ -136,9 +136,9 @@ test("Slice A: balanced exploration, insufficient capacity, absent/undersized gr
     {ALTERNATE_EMAIL_SOURCE:1,PERSON_SOURCE_REQUIRED:1,SHARED_SOURCE:0});
   assert.deepEqual(run(initial(fixture([1,0,9]),6),20).counts,
     {ALTERNATE_EMAIL_SOURCE:1,PERSON_SOURCE_REQUIRED:0,SHARED_SOURCE:5});
-  const short=run(initial(fixture([2,2,2]),20),20);
+  const short=run(initial(fixture([2,2,2]),6),20);
   assert.equal(sum(Object.values(short.counts)),6);
-  assert.equal(decide(short.state).code,"NO_ELIGIBLE");
+  assert.equal(decide(short.state).code,"EXHAUSTED");
   const money=initial(rich,20,7);
   assert.equal(run(money,20).ids.length,2);
   assert.deepEqual(run(initial([...rich].reverse(),12),12).ids,run(initial(rich,12),12).ids);
@@ -155,7 +155,9 @@ test("Slice A: after floor reuse existing adaptive rank and completed outcomes, 
 });
 
 test("Slice A: continuation admission respects live eligibility and frozen membership across cycles",()=>{
-  const jobs=fixture([30,30,30]);
+  // Chronological admission alone would pick only the oldest reason.
+  const jobs=fixture([30,30,30]).map(j=>({...j,
+    createdAt:j.createdAt+1000*reasons.indexOf(j.reason)}));
   let s=run(initial(jobs,6),6).state;
   const first={...s.approvals[0],active:false};
   s={...s,approvals:[first],maxCalls:40,maxCents:120};
@@ -165,6 +167,12 @@ test("Slice A: continuation admission respects live eligibility and frozen membe
   const d=decide({...s,mode:"membership"});
   assert.equal(d.code,"MEMBERSHIP"); assert.equal(d.selected.length,25);
   assert.ok(d.selected.every(j=>j.id!==stale.id && j.cycleIndex===0 && fresh(j)));
+  const naive=s.jobs.filter(j=>eligibleUnattemptedContinuationSource(j,j.row))
+    .sort(natural).slice(0,25);
+  assert.ok(naive.every(j=>j.reason==="ALTERNATE_EMAIL_SOURCE"));
+  assert.ok(reasons.every(r=>d.selected.filter(j=>j.reason===r).length>=2));
+  const two=decide({...s,maxCalls:8,maxCents:24,mode:"membership"});
+  assert.deepEqual(two.selected.map(j=>j.reason),reasons.slice(0,2));
   assert.deepEqual(decide({...s,jobs:[...s.jobs].reverse(),mode:"membership"}).selected.map(j=>j.id),d.selected.map(j=>j.id));
   const ids=new Set(d.selected.map(j=>j.id));
   const assigned=s.jobs.map(j=>ids.has(j.id)?{...j,cycleIndex:1}:j);
