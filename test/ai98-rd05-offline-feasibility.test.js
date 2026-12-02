@@ -168,7 +168,8 @@ test("RD-05A 120 mocked adapter units use the same verifier with isolated per-ar
     const preview = await runBoundedTavilyGemini3Stages({
       query, limit: 5, maxResults: 20, observedAt: clock.toISOString(),
       tavilyApiKey: "tvly-synthetic-test-only", geminiApiKey: "synthetic-test-only",
-      model: "gemini-3-flash-preview", maxInputTokens: 16_384, sourceSubject: person,
+      model: "gemini-3-flash-preview", maxInputTokens: 16_384,
+      sourceSubject: { name: person.name, category: person.category },
     }, {
       tavilyPost: async (_url, _headers, request) => {
         calls.tavily++;
