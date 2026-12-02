@@ -158,13 +158,21 @@ BEGIN
     THEN RAISE EXCEPTION 'RD05 observation immutable' USING ERRCODE='23514'; END IF;
   END IF;
   IF kind='FIXED_COHORT_SOURCE_ONLY_V1' THEN
+    -- Discovery/grounding is never part of source-only admission. A later
+    -- independently verified person source remains a distinct output field.
+    IF NEW."groundingStatus"<>'UNCHECKED' OR NEW."groundingResolvedUrl" IS NOT NULL
+       OR NEW."groundingProvenance" IS NOT NULL OR NEW."groundingCode" IS NOT NULL
+       OR NEW."groundingResolvedAt" IS NOT NULL OR NEW."groundingLeaseToken" IS NOT NULL
+       OR NEW."groundingLeaseUntil" IS NOT NULL OR NEW."emailTriageLeaseToken" IS NOT NULL
+       OR NEW."emailTriageLeaseUntil" IS NOT NULL
+    THEN RAISE EXCEPTION 'RD05 discovery/grounding fields forbidden' USING ERRCODE='23514'; END IF;
     SELECT * INTO item FROM public."ResearchSourceExperimentCohortItem" i WHERE i."experimentId"=NEW."sourceExperimentId" AND i."identityKey"=NEW."sourceIdentityKey";
     IF NOT FOUND OR ROW(NEW.name,NEW.category,NEW."observedAt") IS DISTINCT FROM ROW(item.name,item.category,item."observedAt")
        OR NEW."evidenceKey" IS DISTINCT FROM item."itemDigest"::text
     THEN RAISE EXCEPTION 'RD05 observation item mismatch' USING ERRCODE='23514'; END IF;
     IF TG_OP='INSERT' AND (NEW."candidateId" IS NOT NULL OR NEW."personSourceUrl" IS NOT NULL OR NEW."groundingResolvedUrl" IS NOT NULL
        OR NEW."groundingProvenance" IS NOT NULL OR NEW."groundingStatus"<>'UNCHECKED' OR NEW."emailTriageStatus"<>'UNCHECKED'
-       OR NEW."emailTriageEmail" IS NOT NULL OR NEW."emailTriageDigest" IS NOT NULL OR NEW.status<>'UNVERIFIED')
+       OR NEW."emailTriageEmail" IS NOT NULL OR NEW."emailTriageDigest" IS NOT NULL OR NEW."emailTriageCode" IS NOT NULL OR NEW."emailTriageAt" IS NOT NULL OR NEW."personSourceProvenance" IS NOT NULL OR NEW."personSourceVerifiedAt" IS NOT NULL OR NEW.status<>'UNVERIFIED')
     THEN RAISE EXCEPTION 'RD05 observation must be fresh' USING ERRCODE='23514'; END IF;
   END IF;
   RETURN NEW;
@@ -202,6 +210,27 @@ BEGIN
 END $$;
 CREATE TRIGGER rd05_job_guard BEFORE INSERT OR UPDATE OR DELETE ON "ResearchPersonSourceJob" FOR EACH ROW EXECUTE FUNCTION rd05_job_guard();
 
+-- Control is deliberately legacy-null for allocation. The experiment binding
+-- nevertheless freezes its whole approval envelope, just as for treatment.
+CREATE FUNCTION rd05_source_approval_guard() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public."ResearchCampaign" c WHERE c.id=NEW."campaignId" AND c."admissionKind"='FIXED_COHORT_SOURCE_ONLY_V1') THEN RETURN NEW; END IF;
+  IF TG_OP='INSERT' THEN
+    IF NEW.status<>'APPROVED' OR NEW."startedCalls"<>0 OR NEW."committedWorstCaseCents"<>0 THEN
+      RAISE EXCEPTION 'RD05 approval must be fresh' USING ERRCODE='23514';
+    END IF;
+  ELSIF (to_jsonb(NEW)-ARRAY['status','startedCalls','committedWorstCaseCents','updatedAt']) IS DISTINCT FROM
+        (to_jsonb(OLD)-ARRAY['status','startedCalls','committedWorstCaseCents','updatedAt'])
+    OR NEW."startedCalls"<OLD."startedCalls" OR NEW."committedWorstCaseCents"<OLD."committedWorstCaseCents" THEN
+    RAISE EXCEPTION 'RD05 approval envelope/counters immutable' USING ERRCODE='23514';
+  END IF;
+  IF NEW."startedCalls" NOT BETWEEN 0 AND 20 OR NEW."committedWorstCaseCents"<>3*NEW."startedCalls" THEN
+    RAISE EXCEPTION 'RD05 approval cap/counter invalid' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END $;
+CREATE TRIGGER rd05_source_approval_guard BEFORE INSERT OR UPDATE ON "ResearchPersonSourceApproval" FOR EACH ROW EXECUTE FUNCTION rd05_source_approval_guard();
+
 CREATE FUNCTION rd05_authorization_fresh() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $
 BEGIN
   IF EXISTS (SELECT 1 FROM public."ResearchSourceExperimentStop" s WHERE s."experimentId"=NEW."experimentId")
@@ -238,7 +267,7 @@ BEGIN
     IF EXISTS (SELECT 1 FROM public."ResearchPersonSourceJob" j JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=j."campaignId" WHERE a."experimentId"=eid AND (j.attempts<>0 OR j."spendReservationId" IS NOT NULL OR j.status<>'QUEUED'))
     THEN RAISE EXCEPTION 'RD05 unauthorized job progress' USING ERRCODE='23514'; END IF;
     IF EXISTS (SELECT 1 FROM public."ResearchCampaignObservation" o WHERE o."sourceExperimentId"=eid AND
-      (o."candidateId" IS NOT NULL OR o."personSourceUrl" IS NOT NULL OR o."groundingResolvedUrl" IS NOT NULL OR o."groundingProvenance" IS NOT NULL OR o."groundingStatus"<>'UNCHECKED' OR o."emailTriageStatus"<>'UNCHECKED' OR o."emailTriageEmail" IS NOT NULL OR o."emailTriageDigest" IS NOT NULL OR o.status<>'UNVERIFIED'))
+      (o."candidateId" IS NOT NULL OR o."personSourceUrl" IS NOT NULL OR o."groundingResolvedUrl" IS NOT NULL OR o."groundingProvenance" IS NOT NULL OR o."groundingStatus"<>'UNCHECKED' OR o."emailTriageStatus"<>'UNCHECKED' OR o."emailTriageEmail" IS NOT NULL OR o."emailTriageDigest" IS NOT NULL OR o."emailTriageCode" IS NOT NULL OR o."emailTriageAt" IS NOT NULL OR o."personSourceProvenance" IS NOT NULL OR o."personSourceVerifiedAt" IS NOT NULL OR o.status<>'UNVERIFIED'))
     THEN RAISE EXCEPTION 'RD05 unauthorized observation progress' USING ERRCODE='23514'; END IF;
     RETURN;
   END IF;
@@ -247,7 +276,7 @@ BEGIN
     WHERE a."experimentId"=eid AND (
       p."workspaceId"<>e."workspaceId" OR p."ownerId"<>e."ownerId" OR p.provider<>e.provider OR p.model<>e.model OR p."priceVersion"<>e."priceVersion"
       OR p."maxCalls"<>20 OR p."maxWorstCaseCents"<>60 OR p."worstCasePerCallCents"<>3 OR p."eligibleJobCount"<>30
-      OR p."jobSnapshotHash"<>a."jobSnapshotHash" OR NOT p."publicInspectionAuthorized" OR p."expiresAt"<>auth."expiresAt"
+      OR p."jobSnapshotHash"<>a."jobSnapshotHash" OR NOT p."publicInspectionAuthorized" OR p."expiresAt"<>auth."expiresAt" OR p."approvedAt"<>auth."approvedAt"
       OR (a.arm='LEGACY_ADAPTIVE' AND (p.id<>auth."controlApprovalId" OR p."allocationPolicyVersion" IS NOT NULL OR p."allocationPolicyDigest" IS NOT NULL))
       OR (a.arm='ALLOCATION_V1' AND (p.id<>auth."treatmentApprovalId" OR p."allocationPolicyVersion" IS DISTINCT FROM 'ai98-source-allocation-v1' OR p."allocationPolicyDigest" IS NULL))
     )
@@ -276,4 +305,4 @@ END $$;
 -- Existing owner-only DDL and trigger protections from Slice A remain.
 -- Candidate is not the final runtime ACL: no app privileges are granted.
 REVOKE ALL ON "ResearchSourceExperiment","ResearchSourceExperimentCohortItem","ResearchSourceExperimentArm","ResearchSourceExperimentAuthorization","ResearchSourceExperimentStop" FROM PUBLIC;
-REVOKE ALL ON FUNCTION rd05_immutable_binding(),rd05_campaign_guard(),rd05_no_discovery_child(),rd05_observation_guard(),rd05_job_guard(),rd05_authorization_fresh(),rd05_assert_complete(text),rd05_deferred_manifest() FROM PUBLIC;
+REVOKE ALL ON FUNCTION rd05_immutable_binding(),rd05_campaign_guard(),rd05_no_discovery_child(),rd05_observation_guard(),rd05_job_guard(),rd05_source_approval_guard(),rd05_authorization_fresh(),rd05_assert_complete(text),rd05_deferred_manifest() FROM PUBLIC;
