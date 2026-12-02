@@ -95,7 +95,8 @@ export function projectFullRunCost({
       discoveryRun.maxWorstCaseCents !== fullRun.maxDiscoveryWorstCaseCents ||
       discoveryRun.maxTasks !== fullRun.maxDiscoveryCalls ||
       !Array.isArray(sourceCycles) || sourceCycles.length > MAX_SOURCE_CYCLES ||
-      sourceApproval === undefined ||
+      (sourceApproval !== null && (!sourceApproval ||
+        typeof sourceApproval !== "object" || Array.isArray(sourceApproval))) ||
       (sourceApproval === null && (sourceCycles.length || sourceApprovalAbsentIsZero !== true))) {
     return incomplete();
   }

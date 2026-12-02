@@ -46,6 +46,8 @@ test("full-run cost: inconsistent, missing, foreign, malformed and overflowing c
     { ...inputs, discoveryRun: null },
     { ...inputs, sourceApproval: null },
     { ...inputs, sourceApproval: undefined, sourceApprovalAbsentIsZero: true },
+    { ...inputs, sourceApproval: false, sourceApprovalAbsentIsZero: true },
+    { ...inputs, sourceApproval: [], sourceApprovalAbsentIsZero: true },
     { ...inputs, fullRun: { ...fullRun, ownerId: undefined } },
     { ...inputs, sourceApproval: null, sourceApprovalAbsentIsZero: true,
       sourceCycles: [{ ...source(1, 3), cycleIndex: 1 }] },
