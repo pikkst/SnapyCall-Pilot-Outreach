@@ -647,35 +647,118 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
         await tx.$executeRawUnsafe("RELEASE SAVEPOINT policy_rejection"); }
     };
     await invalid(()=>tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyVersion"=${VERSION}, "allocationPolicyDigest"=${"a".repeat(64)} WHERE "campaignId"=${legacy.campaignId}`);
-    // Reinsert only synthetic fixture rows inside the rollback transaction.
-    // These are fresh SQL inserts for schema feasibility, not a lawful runtime
-    // conversion of prior approved work. No enrolled claim or provider runs.
-    const reinsert=async(table,value)=>{
+    const freshCampaign=await tx.researchCampaign.create({data:{
+      workspaceId:scope.workspaceId,ownerId:scope.ownerId,idempotencyKey:"fresh-policy-"+randomUUID(),
+      query:"synthetic fresh policy rehearsal",targetCount:100,planVersion:"ai98-db-test",status:"QUEUED",
+    }});
+    const fresh=base=>({...base,id:randomUUID(),campaignId:freshCampaign.id,status:"APPROVED",
+      ...(Object.hasOwn(base,"startedCalls")?{startedCalls:0,committedWorstCaseCents:0}:{})});
+    const newFull=fresh(existingFull),newFirst=fresh(existingFirst),newCycle=fresh(existingCycle);
+    const insert=async(table,value)=>{
       assert.ok(tables.includes(table));
-      await tx.$executeRawUnsafe('DELETE FROM "'+table+'" WHERE "campaignId"=$1',scope.campaignId);
       await tx.$executeRawUnsafe('INSERT INTO "'+table+'" SELECT * FROM jsonb_populate_record(NULL::"'+table+'", $1::jsonb)',JSON.stringify(value));
     };
-    const full={...existingFull,allocationPolicyVersion:VERSION,allocationPolicyDigest:charterDigest(existingFull)};
-    const first={...existingFirst,allocationPolicyVersion:VERSION,
-      allocationPolicyDigest:policyDigest(existingFirst,full.allocationPolicyDigest)};
-    const cycle={...existingCycle,allocationPolicyVersion:VERSION,
-      allocationPolicyDigest:cycleDigest(existingCycle,first.allocationPolicyDigest,full.allocationPolicyDigest)};
-    await invalid(()=>reinsert("ResearchFullRun",{...full,allocationPolicyVersion:"unsupported"}));
-    await invalid(()=>reinsert("ResearchFullRun",{...full,allocationPolicyDigest:null}));
-    await reinsert("ResearchFullRun",full); await reinsert("ResearchPersonSourceApproval",first);
-    await reinsert("ResearchPersonSourceCycle",cycle);
-    const persistedFull=await row("ResearchFullRun",scope.campaignId);
-    const persistedFirst=await row("ResearchPersonSourceApproval",scope.campaignId);
-    const persistedCycle=await row("ResearchPersonSourceCycle",scope.campaignId);
+    const full={...newFull,allocationPolicyVersion:VERSION,allocationPolicyDigest:charterDigest(newFull)};
+    const first={...newFirst,allocationPolicyVersion:VERSION,
+      allocationPolicyDigest:policyDigest(newFirst,full.allocationPolicyDigest)};
+    const cycle={...newCycle,allocationPolicyVersion:VERSION,
+      allocationPolicyDigest:cycleDigest(newCycle,first.allocationPolicyDigest,full.allocationPolicyDigest)};
+    await invalid(()=>insert("ResearchFullRun",{...full,allocationPolicyVersion:"unsupported"}));
+    await invalid(()=>insert("ResearchFullRun",{...full,allocationPolicyDigest:null}));
+    await invalid(()=>insert("ResearchPersonSourceCycle",cycle));
+    await insert("ResearchFullRun",full);
+    await invalid(()=>insert("ResearchPersonSourceApproval",{...first,allocationPolicyVersion:null,allocationPolicyDigest:null}));
+    await invalid(()=>insert("ResearchPersonSourceApproval",{...first,ownerId:legacy.ownerId}));
+    await insert("ResearchPersonSourceApproval",first);
+    await invalid(()=>insert("ResearchPersonSourceCycle",{...cycle,allocationPolicyVersion:null,allocationPolicyDigest:null}));
+    await invalid(()=>insert("ResearchPersonSourceCycle",{...cycle,provider:"openai"}));
+    await insert("ResearchPersonSourceCycle",cycle);
+    const persistedFull=await row("ResearchFullRun",freshCampaign.id);
+    const persistedFirst=await row("ResearchPersonSourceApproval",freshCampaign.id);
+    const persistedCycle=await row("ResearchPersonSourceCycle",freshCampaign.id);
     assert.equal(chainValid(persistedFull,persistedFirst,persistedCycle),true);
     assert.equal(chainValid(persistedFull,{...persistedFirst,allocationPolicyDigest:"a".repeat(64)},persistedCycle),false);
     assert.equal(chainValid(persistedFull,persistedFirst,{...persistedCycle,allocationPolicyVersion:"unsupported"}),false);
     assert.equal(chainValid(persistedFull,persistedFirst,{...persistedCycle,jobSnapshotHash:"b".repeat(64)}),false);
-    await invalid(()=>tx.$executeRaw`UPDATE "ResearchPersonSourceCycle" SET "maxCalls"="maxCalls"+1 WHERE "campaignId"=${scope.campaignId}`);
-    await invalid(()=>tx.$executeRaw`UPDATE "ResearchFullRun" SET "allocationPolicyVersion"=NULL, "allocationPolicyDigest"=NULL WHERE "campaignId"=${scope.campaignId}`);
+    await invalid(()=>tx.$executeRaw`UPDATE "ResearchPersonSourceCycle" SET "maxCalls"="maxCalls"+1 WHERE "campaignId"=${freshCampaign.id}`);
+    await invalid(()=>tx.$executeRaw`UPDATE "ResearchFullRun" SET "allocationPolicyVersion"=NULL, "allocationPolicyDigest"=NULL WHERE "campaignId"=${freshCampaign.id}`);
     // Existing mutable progress updates remain permissible.
-    await tx.researchPersonSourceCycle.update({where:{id:existingCycle.id},data:{status:"RUNNING"}});
-    assert.equal(chainValid(persistedFull,persistedFirst,await row("ResearchPersonSourceCycle",scope.campaignId)),true);
+    await tx.researchPersonSourceCycle.update({where:{id:cycle.id},data:{status:"RUNNING"}});
+    assert.equal(chainValid(persistedFull,persistedFirst,await row("ResearchPersonSourceCycle",freshCampaign.id)),true);
+    // Restricted runtime simulation. The actual CI session is the migration
+    // owner; SET LOCAL ROLE exercises PostgreSQL effective privileges but is
+    // not proof of the identity or role membership of the production login.
+    await tx.$executeRawUnsafe('CREATE ROLE ai98_runtime_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS');
+    await tx.$executeRawUnsafe('GRANT USAGE ON SCHEMA public TO ai98_runtime_fixture');
+    await tx.$executeRawUnsafe('GRANT SELECT, INSERT, UPDATE ON "ResearchFullRun","ResearchPersonSourceApproval","ResearchPersonSourceCycle" TO ai98_runtime_fixture');
+    await tx.$executeRawUnsafe('GRANT SELECT, UPDATE ON "ResearchCampaign" TO ai98_runtime_fixture');
+    const [priv]=await tx.$queryRaw`SELECT
+      has_schema_privilege('ai98_runtime_fixture','public','CREATE') AS "schemaCreate",
+      pg_has_role('ai98_runtime_fixture',current_user,'MEMBER') AS "ownerMember",
+      (SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname='ai98_runtime_fixture') AS elevated`;
+    assert.deepEqual(priv,{schemaCreate:false,ownerMember:false,elevated:false});
+    const asRuntime=async(fn)=>{
+      await tx.$executeRawUnsafe('SET LOCAL ROLE ai98_runtime_fixture');
+      try { await fn(); } finally { await tx.$executeRawUnsafe('RESET ROLE'); }
+    };
+    // Assert the PostgreSQL SQLSTATE, not merely "some error".
+    const denied=async(fn,code)=>{
+      await tx.$executeRawUnsafe("SAVEPOINT lifecycle_rejection");
+      try { await assert.rejects(fn,e=>e?.meta?.code===code); }
+      finally { await tx.$executeRawUnsafe("ROLLBACK TO SAVEPOINT lifecycle_rejection");
+        await tx.$executeRawUnsafe("RELEASE SAVEPOINT lifecycle_rejection"); }
+    };
+    const runtimeFresh=await tx.researchCampaign.create({data:{
+      workspaceId:scope.workspaceId,ownerId:scope.ownerId,idempotencyKey:"runtime-fresh-"+randomUUID(),
+      query:"synthetic runtime fresh",targetCount:100,planVersion:"ai98-db-test",status:"QUEUED",
+    }});
+    await asRuntime(async()=>{
+      const [identity]=await tx.$queryRaw`SELECT current_user::text AS role`;
+      assert.equal(identity.role,"ai98_runtime_fixture");
+      for(const table of tables){
+        const [acl]=await tx.$queryRawUnsafe(
+          "SELECT has_table_privilege(current_user,$1,'DELETE') AS d, has_table_privilege(current_user,$1,'TRUNCATE') AS t, has_table_privilege(current_user,$1,'TRIGGER') AS g",
+          '"'+table+'"');
+        assert.deepEqual(acl,{d:false,t:false,g:false});
+        await denied(()=>tx.$executeRawUnsafe('DELETE FROM "'+table+'" WHERE "campaignId"=$1',freshCampaign.id),"42501");
+        await denied(()=>tx.$executeRawUnsafe('TRUNCATE TABLE "'+table+'"'),"42501");
+        await denied(()=>tx.$executeRawUnsafe('ALTER TABLE "'+table+'" DISABLE TRIGGER USER'),"42501");
+        await denied(()=>tx.$executeRawUnsafe('ALTER TABLE "'+table+'" OWNER TO ai98_runtime_fixture'),"42501");
+        await denied(()=>tx.$executeRawUnsafe('UPDATE "'+table+'" SET "campaignId"=$1 WHERE "campaignId"=$2',legacy.campaignId,scope.campaignId),"23514");
+        await denied(()=>tx.$executeRawUnsafe('UPDATE "'+table+'" SET "id"=$1 WHERE "campaignId"=$2',randomUUID(),scope.campaignId),"23514");
+      }
+      await denied(()=>tx.$executeRawUnsafe('DROP FUNCTION "ai98_guard_allocation_history_removal_v1"() CASCADE'),"42501");
+      await denied(()=>tx.$executeRawUnsafe("SET session_replication_role = replica"),"42501");
+      // Fresh legacy inserts and legitimate progress remain permitted.
+      await insert("ResearchFullRun",{...newFull,id:randomUUID(),campaignId:runtimeFresh.id,allocationPolicyVersion:null,allocationPolicyDigest:null});
+      await insert("ResearchPersonSourceApproval",{...newFirst,id:randomUUID(),campaignId:runtimeFresh.id,allocationPolicyVersion:null,allocationPolicyDigest:null});
+      await insert("ResearchPersonSourceCycle",{...newCycle,id:randomUUID(),campaignId:runtimeFresh.id,allocationPolicyVersion:null,allocationPolicyDigest:null});
+      assert.equal((await row("ResearchPersonSourceApproval",runtimeFresh.id)).allocationPolicyVersion,null);
+      const legacyCampaign=await tx.researchCampaign.findUnique({where:{id:legacy.campaignId}});
+      assert.ok(legacyCampaign);
+      await tx.$executeRaw`UPDATE "ResearchFullRun" SET "status"='SOURCE_RUNNING' WHERE "campaignId"=${freshCampaign.id}`;
+      assert.equal(chainValid(await row("ResearchFullRun",freshCampaign.id),persistedFirst,await row("ResearchPersonSourceCycle",freshCampaign.id)),true);
+    });
+    await tx.$executeRaw`UPDATE "ResearchFullRun" SET "status"='PARTIAL' WHERE "campaignId"=${scope.campaignId}`;
+    // Defence in depth: an accidental DML grant does not permit replacement
+    // or truncate, even for terminal or legacy rows; no application bypass.
+    await tx.$executeRawUnsafe('GRANT DELETE, TRUNCATE ON "ResearchFullRun","ResearchPersonSourceApproval","ResearchPersonSourceCycle" TO ai98_runtime_fixture');
+    await asRuntime(async()=>{
+      for(const table of tables){
+        for(const campaignId of [scope.campaignId,freshCampaign.id]){
+          await denied(()=>tx.$executeRawUnsafe('DELETE FROM "'+table+'" WHERE "campaignId"=$1',campaignId),"23514");
+        }
+        await denied(()=>tx.$executeRawUnsafe('TRUNCATE TABLE "'+table+'"'),"23514");
+      }
+      await denied(()=>tx.$executeRawUnsafe('UPDATE "ResearchPersonSourceCycle" SET "cycleIndex"=2 WHERE "campaignId"=$1',scope.campaignId),"23514");
+      await denied(()=>insert("ResearchPersonSourceApproval",{...first,id:randomUUID()}),"23505");
+      // An enrolled standalone approval may not later gain a charter.
+      // Scope/parent checks use the same campaign lock as canonical admission.
+      await denied(()=>insert("ResearchFullRun",{...full,id:randomUUID(),campaignId:legacy.campaignId}),"23514");
+      assert.equal(chainValid(await row("ResearchFullRun",freshCampaign.id),
+        await row("ResearchPersonSourceApproval",freshCampaign.id),
+        await row("ResearchPersonSourceCycle",freshCampaign.id)),true);
+    });
     assert.equal(await tx.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),baselineReservations);
     throw new Error("ROLLBACK_FULL_POLICY_DDL");
   },{timeout:20000}),/ROLLBACK_FULL_POLICY_DDL/);
