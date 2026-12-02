@@ -120,6 +120,7 @@ export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,pr
     (full && (!sameScope(full,scope) || !bound(full,"charter") || !samePrice(full,initial) ||
       full.status!=="SOURCE_RUNNING" || full.expiresAt<=now ||
       initial.expiresAt.getTime()!==full.expiresAt.getTime() ||
+      initial.maxCalls>full.maxSourceCalls || initial.maxWorstCaseCents>full.maxSourceWorstCaseCents ||
       full.maxSourceWorstCaseCents!==full.maxSourceCalls*price.worstCaseCents ||
       full.maxDiscoveryWorstCaseCents>full.maxDiscoveryCalls*price.worstCaseCents)) ||
     (!full && cycles.length)) return invalid();
@@ -132,7 +133,8 @@ export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,pr
       !date(discovery.expiresAt) || discovery.expiresAt.getTime()!==full.expiresAt.getTime() ||
       !integer(discovery.startedTasks,0,discovery.maxTasks) ||
       !integer(discovery.committedWorstCaseCents,0,discovery.maxWorstCaseCents) ||
-      discovery.committedWorstCaseCents!==discovery.startedTasks*price.worstCaseCents) return invalid();
+      discovery.committedWorstCaseCents!==discovery.startedTasks*price.worstCaseCents ||
+      !["COMPLETED","PARTIAL_BUDGET"].includes(discovery.status)) return invalid();
   }
   if(cycles.some((c,i)=>!sameScope(c,scope) || c.cycleIndex!==i+1 ||
     !samePrice(c,initial) || c.worstCasePerCallCents!==price.worstCaseCents ||

@@ -12,12 +12,14 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
 import { stopFullRunSourceOnZeroYield } from "../server/research-full-run-stages.js";
-import { claimPersonSourceJob, finishPersonSourceJob } from "../server/research-person-source-executor.js";
+import { claimPersonSourceJob, finishPersonSourceJob, runOnePersonSourceJob } from "../server/research-person-source-executor.js";
+import { approveCampaignRun, stopApprovedCampaignRun } from "../server/research-campaign-run-approval.js";
+import { allocationDigest, allocationState, ALLOCATION_POLICY_VERSION } from "../server/research-source-allocation-policy.js";
 import { reserveOwnerSpend, settleOwnerSpend, utcBudgetMonth } from "../server/research-budget.js";
 import { reserveResearchAttempt } from "../server/research-quota.js";
-import { createNextSourceCycle } from "../server/research-person-source-cycles.js";
+import { createNextSourceCycle, finalizeSourceCycle } from "../server/research-person-source-cycles.js";
 import { personSourceFingerprint } from "../server/research-person-source-queue.js";
-import { personSourceJobSnapshot } from "../server/research-person-source-approval.js";
+import { personSourceJobSnapshot, approvePersonSourceResearch } from "../server/research-person-source-approval.js";
 import { requireResearchPriceEnvelope } from "../server/research-price-policy.js";
 
 // CI supplies an isolated, migrated PostgreSQL instance. Never point this
@@ -29,9 +31,11 @@ const price = requireResearchPriceEnvelope({
 });
 const future = () => new Date(Date.now() + 60 * 60_000);
 async function fixture(db, { futureCycle = false, invalidQueued = false,
-  freshCount = null, callCap = freshCount, owner = null, fullCallCap = null } = {}) {
+  freshCount = null, callCap = freshCount, owner = null, fullCallCap = null,
+  enrolled = false, standalone = false, reasonSequence = null } = {}) {
   const historical = freshCount === null;
   const count = historical ? 13 : freshCount;
+  if(enrolled)assert.equal(historical,false);
   const auditDb = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
   try { await verifyAuditFixtureConnections(db, auditDb); }
   finally { await auditDb.$disconnect(); }
@@ -48,8 +52,31 @@ async function fixture(db, { futureCycle = false, invalidQueued = false,
   const campaign = await db.researchCampaign.create({ data: {
     workspaceId: partner.id, ownerId: user.id,
     idempotencyKey: "db-fixture-" + nonce, query: "verified AI professional",
-    targetCount: 100, planVersion: "ai98-db-test", status: "PARTIAL",
+    targetCount: 100, planVersion: "ai98-db-test", status: enrolled&&!standalone?"QUEUED":"PARTIAL",
   } });
+  const scope = {campaignId:campaign.id,workspaceId:partner.id,ownerId:user.id};
+  if(enrolled){
+    await db.aiSetting.upsert({where:{ownerId:user.id},create:{ownerId:user.id,
+      provider:"gemini",model:"gemini-3-flash-preview",encryptedApiKey:"ci-test-only-not-a-key",
+      keyFingerprint:randomUUID().replaceAll("-","")},update:{}});
+    await db.researchUserLimits.upsert({where:{ownerId:user.id},create:{ownerId:user.id,dailyLimit:100,
+      maxCandidates:10,maxConcurrent:1},update:{}});
+    if(!standalone){
+      const fullCap=fullCallCap??callCap;
+      const approved=await approveCampaignRun(db,{...scope,input:{
+        maxTasks:1,maxWorstCaseCents:price.worstCaseCents,
+        confirmConservativeBudget:true,confirmNoAutomaticRetry:true,
+        fullRun:{maxSourceCalls:fullCap,maxEmailInspectionPages:100,
+          maxTotalWorstCaseCents:(1+fullCap)*price.worstCaseCents,
+          confirmPublicInspection:true,confirmNoAutomaticRetry:true,confirmNoAutomaticSending:true},
+      }},{allocationEnrollment:scope});
+      assert.equal(approved.code,"FULL_RUN_APPROVED");
+      // Synthetic completed discovery fixture; no discovery or provider call.
+      await db.researchCampaign.update({where:{id:campaign.id},data:{status:"PARTIAL"}});
+      await db.researchCampaignRun.update({where:{campaignId:campaign.id},data:{status:"COMPLETED"}});
+      await db.researchFullRun.update({where:{campaignId:campaign.id},data:{status:"SOURCE_PREPARE"}});
+    }
+  }
   const task = await db.researchCampaignTask.create({ data: {
     campaignId: campaign.id, taskIndex: 0, taskKey: "test",
     query: "experts", region: "US", facet: "test", resultLimit: 20,
@@ -70,7 +97,7 @@ async function fixture(db, { futureCycle = false, invalidQueued = false,
     evidenceFingerprint: invalidQueued && i === 12
       ? "f".repeat(64) : personSourceFingerprint(row),
     reason: historical ? "PERSON_SOURCE_REQUIRED" :
-      ["ALTERNATE_EMAIL_SOURCE", "PERSON_SOURCE_REQUIRED", "SHARED_SOURCE"][i % 3],
+      (reasonSequence?.[i] ?? ["ALTERNATE_EMAIL_SOURCE", "PERSON_SOURCE_REQUIRED", "SHARED_SOURCE"][i % 3]),
     status: !historical || i === 12 ? "QUEUED" : "COMPLETED",
     attempts: !historical || i === 12 ? 0 : 1,
     lastErrorCode: !historical || i === 12 ? null : "SOURCE_ALL_PAGES_UNAVAILABLE",
@@ -80,8 +107,22 @@ async function fixture(db, { futureCycle = false, invalidQueued = false,
   const snapshot = personSourceJobSnapshot(jobs.map(job => ({
     ...job, status: "QUEUED",
   })));
-  const scope = { campaignId: campaign.id, workspaceId: partner.id,
-    ownerId: user.id };
+  if(enrolled){
+    const approved=await approvePersonSourceResearch(db,{...scope,input:{
+      maxCalls:callCap,maxWorstCaseCents:callCap*price.worstCaseCents,
+      confirmPaidSourceResearch:true,confirmNoAutomaticRetry:true,confirmPublicInspection:true,
+    }},standalone?{allocationEnrollment:scope}:{});
+    assert.equal(approved.code,"SOURCE_RUN_APPROVED");
+    const initial=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
+    const charter=await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}});
+    assert.equal(initial.allocationPolicyVersion,ALLOCATION_POLICY_VERSION);
+    assert.equal(initial.allocationPolicyDigest,policyDigest(initial,charter?.allocationPolicyDigest??null));
+    if(charter){
+      assert.equal(charter.allocationPolicyDigest,charterDigest(charter));
+      await db.researchFullRun.update({where:{campaignId:scope.campaignId},data:{status:"SOURCE_RUNNING"}});
+    }
+    return scope;
+  }
   await db.researchPersonSourceApproval.create({ data: {
     ...scope, provider: "gemini", model: "gemini-3-flash-preview",
     priceVersion: price.priceVersion,
@@ -404,15 +445,18 @@ async function withDb(fn) {
   const db=new PrismaClient();
   try { await fn(db); } finally { await db.$disconnect(); }
 }
-const integrationTest = (name, fn) => test("Revision 3 PostgreSQL: "+name, {skip:!integration}, () => withDb(fn));
+const integrationTest = (name, fn) => test("AI98 PostgreSQL: "+name, {skip:!integration}, () => withDb(fn));
+const policyTransactionTest=(name,fn)=>{
+  for(const enrolled of [false,true])integrationTest(name+(enrolled?" [enrolled]":" [legacy]"),db=>fn(db,enrolled));
+};
 async function concurrentClaims(db, scope) {
   const other=new PrismaClient();
   try { return await Promise.all([claim(db,scope),claim(other,scope)]); }
   finally { await other.$disconnect(); }
 }
-integrationTest("same eligible job and final approved slot are consumed exactly once", async db=>{
+policyTransactionTest("same eligible job and final approved slot are consumed exactly once", async (db,enrolled)=>{
   for (const freshCount of [1,3]) {
-    const scope=await fixture(db,{freshCount,callCap:1});
+    const scope=await fixture(db,{enrolled,freshCount,callCap:1});
     await ownerBudget(db,scope);
     const results=await concurrentClaims(db,scope);
     assert.deepEqual(results.map(x=>x.status).sort(),["BLOCKED","CLAIMED"]);
@@ -426,8 +470,8 @@ integrationTest("same eligible job and final approved slot are consumed exactly 
     assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),1);
   }
 });
-integrationTest("fault after real reservation but before claim CAS rolls back every ledger write", async db=>{
-  const scope=await fixture(db,{freshCount:2});
+policyTransactionTest("fault after real reservation but before claim CAS rolls back every ledger write", async (db,enrolled)=>{
+  const scope=await fixture(db,{enrolled,freshCount:2});
   await ownerBudget(db,scope);
   const wrapped={ $transaction: fn=>db.$transaction(async tx=>{
     const delegated=new Proxy(tx,{get(target,key){
@@ -450,8 +494,8 @@ integrationTest("fault after real reservation but before claim CAS rolls back ev
   assert.equal((await claim(db,scope)).status,"CLAIMED");
   assert.deepEqual(await counts(db,scope),one);
 });
-integrationTest("expired or interrupted claim is not replayed; stale-worker settlement is rejected", async db=>{
-  const scope=await fixture(db,{freshCount:3});
+policyTransactionTest("expired or interrupted claim is not replayed; stale-worker settlement is rejected", async (db,enrolled)=>{
+  const scope=await fixture(db,{enrolled,freshCount:3});
   await ownerBudget(db,scope);
   const c=await claim(db,scope);
   assert.equal(c.status,"CLAIMED");
@@ -467,22 +511,22 @@ integrationTest("expired or interrupted claim is not replayed; stale-worker sett
     assert.equal((await db.researchSpendReservation.findUnique({where:{id:c.reservationId}})).status,"RESERVED");
   } finally { await restarted.$disconnect(); }
 });
-integrationTest("revoked membership and stale evidence fingerprint fail before reservation", async db=>{
-  const revoked=await fixture(db,{freshCount:2});
+policyTransactionTest("revoked membership and stale evidence fingerprint fail before reservation", async (db,enrolled)=>{
+  const revoked=await fixture(db,{enrolled,freshCount:2});
   await ownerBudget(db,revoked);
   await db.partnerMembership.updateMany({where:{partnerId:revoked.workspaceId,userId:revoked.ownerId},
     data:{revokedAt:new Date()}});
   assert.equal((await claim(db,revoked)).code,"WORKSPACE_ACCESS_REVOKED");
   assert.deepEqual(await counts(db,revoked),empty);
-  const stale=await fixture(db,{freshCount:1});
+  const stale=await fixture(db,{enrolled,freshCount:1});
   await ownerBudget(db,stale);
   await db.researchCampaignObservation.updateMany({where:{campaignId:stale.campaignId},data:{name:"Changed Synthetic Person"}});
   assert.equal((await claim(db,stale)).code,"SOURCE_JOB_EVIDENCE_CHANGED");
   assert.deepEqual(await counts(db,stale),empty);
 });
-integrationTest("owner-wide final budget slot is serialized across workspaces", async db=>{
-  const a=await fixture(db,{freshCount:1});
-  const b=await fixture(db,{freshCount:1,owner:a.ownerId});
+policyTransactionTest("owner-wide final budget slot is serialized across workspaces", async (db,enrolled)=>{
+  const a=await fixture(db,{enrolled,freshCount:1});
+  const b=await fixture(db,{enrolled,freshCount:1,owner:a.ownerId});
   await ownerBudget(db,a,100);
   await db.$transaction(async tx=>{
     const id=randomUUID();
@@ -501,10 +545,10 @@ integrationTest("owner-wide final budget slot is serialized across workspaces", 
     assert.equal(month.reservedCents+month.settledCents,100);
   } finally { await other.$disconnect(); }
 });
-integrationTest("real quota contention and claim rollback at exhausted daily quota", async db=>{
-  const scope=await fixture(db,{freshCount:2});
+policyTransactionTest("real quota contention and claim rollback at exhausted daily quota", async (db,enrolled)=>{
+  const scope=await fixture(db,{enrolled,freshCount:2});
   await ownerBudget(db,scope);
-  await db.researchUserLimits.create({data:{ownerId:scope.ownerId,dailyLimit:1,maxCandidates:10,maxConcurrent:1}});
+  await db.researchUserLimits.upsert({where:{ownerId:scope.ownerId},create:{ownerId:scope.ownerId,dailyLimit:1,maxCandidates:10,maxConcurrent:1},update:{dailyLimit:1}});
   const other=new PrismaClient();
   try {
     const take=client=>client.$transaction(tx=>reserveResearchAttempt(tx,{
@@ -542,8 +586,7 @@ integrationTest("incomplete frozen manifest and continuation membership tamperin
   assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),1);
 });
 
-// Test-only encoding: canonical schema is installed, policy validation and
-// selection are not wired into the production runtime.
+// Independent digest oracle retained from the accepted migration rehearsal.
 const VERSION="ai98-source-allocation-v1";
 const policyTuple=[VERSION,4,["ALTERNATE_EMAIL_SOURCE","PERSON_SOURCE_REQUIRED","SHARED_SOURCE"],
   "least-committed-first","observation-id-binary","continuation-created-at-id","legacy-adaptive-scope"];
@@ -779,8 +822,8 @@ integrationTest("canonical three-table policy guards and restricted-role lifecyc
 });
 
 
-integrationTest("committed claim survives actual worker process exit and restart without replay", async db=>{
-  const scope=await fixture(db,{freshCount:2});
+policyTransactionTest("committed claim survives actual worker process exit and restart without replay", async (db,enrolled)=>{
+  const scope=await fixture(db,{enrolled,freshCount:2});
   await ownerBudget(db,scope);
   const childSource = `
     import { PrismaClient } from "@prisma/client";
@@ -967,3 +1010,197 @@ if(integration && upgradePhase==="verify"){
     assert.equal((await claim(db,terminal)).code,"PERSON_SOURCE_APPROVAL_REQUIRED");
   });
 }
+
+
+// Synthetic settlement only. Model elapsed time by aging the already released
+// lease in disposable CI; do not modify the runtime pacing or lease contract.
+async function settleFixture(db,c,{verified=false}={}){
+  assert.equal(c.status,"CLAIMED");
+  const result=await finishPersonSourceJob(db,c,{providerInvoked:true});
+  assert.equal(result.status,"COMPLETED");
+  if(verified)await db.researchPersonSourceJob.update({where:{id:c.jobId},data:{status:"VERIFIED"}});
+  const aged=await db.$executeRaw`UPDATE "ResearchRunLease" SET "createdAt"=NOW()-INTERVAL '36 seconds'
+    WHERE "id"=${c.leaseId} AND "releasedAt" IS NOT NULL`;
+  assert.equal(aged,1);
+}
+const allocationReasons=["ALTERNATE_EMAIL_SOURCE","PERSON_SOURCE_REQUIRED","SHARED_SOURCE"];
+async function selectedReason(db,c){
+  assert.equal(c.status,"CLAIMED");
+  return (await db.researchPersonSourceJob.findUnique({where:{id:c.jobId}})).reason;
+}
+integrationTest("enrolled balanced deterministic exploration then existing adaptive fallback",async db=>{
+  const scope=await fixture(db,{enrolled:true,standalone:true,freshCount:15,callCap:15});
+  await ownerBudget(db,scope);
+  for(let i=0;i<12;i++){
+    const expected=allocationReasons[i%3];
+    const expectedJob=await db.researchPersonSourceJob.findFirst({where:{campaignId:scope.campaignId,
+      reason:expected,status:"QUEUED"},orderBy:{observationId:"asc"}});
+    const c=await claim(db,scope);
+    assert.equal(c.jobId,expectedJob.id);
+    // Two positive statuses in the shared group are synthetic selector
+    // feedback inputs, not evidence or actual successful provider calls.
+    await settleFixture(db,c,{verified:expected==="SHARED_SOURCE"&&i<6});
+  }
+  const c=await claim(db,scope);
+  assert.equal(await selectedReason(db,c),"SHARED_SOURCE");
+  await settleFixture(db,c);
+  assert.equal((await counts(db,scope)).calls,13);
+});
+integrationTest("enrolled small budget, absent and undersized reason groups redistribute capacity",async db=>{
+  for(const [reasons,cap,expected] of [
+    [[...Array(5).fill(allocationReasons[0]),...Array(5).fill(allocationReasons[1]),...Array(5).fill(allocationReasons[2])],2,allocationReasons.slice(0,2)],
+    [[...Array(4).fill(allocationReasons[0]),...Array(4).fill(allocationReasons[2])],3,[allocationReasons[0],allocationReasons[2],allocationReasons[0]]],
+    [[allocationReasons[0],...Array(4).fill(allocationReasons[1]),...Array(4).fill(allocationReasons[2])],5,[allocationReasons[0],allocationReasons[1],allocationReasons[2],allocationReasons[1],allocationReasons[2]]],
+  ]){
+    const scope=await fixture(db,{enrolled:true,standalone:true,freshCount:reasons.length,callCap:cap,reasonSequence:reasons});
+    await ownerBudget(db,scope);
+    for(const reason of expected){
+      const c=await claim(db,scope);
+      assert.equal(await selectedReason(db,c),reason);
+      await settleFixture(db,c);
+    }
+    assert.equal((await claim(db,scope)).code,"SOURCE_APPROVED_SPEND_EXHAUSTED");
+    assert.equal((await counts(db,scope)).calls,cap);
+  }
+});
+integrationTest("enrolled campaign-wide accounting and exploration-aware immutable continuation",async db=>{
+  const scope=await fixture(db,{enrolled:true,freshCount:12,callCap:1,fullCallCap:5,
+    reasonSequence:[...Array(6).fill(allocationReasons[0]),...Array(3).fill(allocationReasons[1]),...Array(3).fill(allocationReasons[2])]});
+  await ownerBudget(db,scope);
+  const c=await claim(db,scope); assert.equal(await selectedReason(db,c),allocationReasons[0]);
+  await settleFixture(db,c);
+  await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{status:"PARTIAL_BUDGET"}});
+  const first=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
+  assert.equal((await createNextSourceCycle(db,scope)).count,4);
+  const cycle=await db.researchPersonSourceCycle.findFirst({where:{campaignId:scope.campaignId}});
+  const full=await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}});
+  assert.equal(cycle.allocationPolicyDigest,cycleDigest(cycle,first.allocationPolicyDigest,full.allocationPolicyDigest));
+  const membership=await db.researchPersonSourceJob.findMany({where:{campaignId:scope.campaignId,cycleIndex:1}});
+  assert.deepEqual(allocationReasons.map(reason=>membership.filter(j=>j.reason===reason).length),[1,2,1]);
+  assert.equal(cycle.jobSnapshotHash,personSourceJobSnapshot(membership));
+  assert.equal((await createNextSourceCycle(db,scope)).code,"SOURCE_CYCLE_IN_PROGRESS");
+  for(const reason of [allocationReasons[1],allocationReasons[2],allocationReasons[0],allocationReasons[1]]){
+    const next=await claim(db,scope); assert.equal(await selectedReason(db,next),reason);
+    await settleFixture(db,next);
+  }
+  assert.equal((await finalizeSourceCycle(db,scope)).status,"COMPLETED");
+  assert.equal((await createNextSourceCycle(db,scope)).code,"SOURCE_CONTINUATION_BUDGET_EXHAUSTED");
+  const saved=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
+  assert.equal(saved.jobSnapshotHash,first.jobSnapshotHash);
+  assert.equal(saved.allocationPolicyDigest,first.allocationPolicyDigest);
+  assert.equal(saved.startedCalls,1);
+  assert.equal((await db.researchPersonSourceCycle.findUnique({where:{id:cycle.id}})).startedCalls,4);
+  assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),5);
+});
+integrationTest("enrolled actual stop-before-claim and claim-before-stop preserve the ledger",async db=>{
+  for(const claimFirst of [false,true]){
+    const scope=await fixture(db,{enrolled:true,freshCount:3});
+    await ownerBudget(db,scope);
+    const c=claimFirst?await claim(db,scope):null;
+    if(c)assert.equal(c.status,"CLAIMED");
+    assert.equal((await stopApprovedCampaignRun(db,scope)).code,"RUN_STOPPED");
+    assert.equal((await claim(db,scope)).code,"PERSON_SOURCE_APPROVAL_REQUIRED");
+    assert.deepEqual(await counts(db,scope),claimFirst?one:empty);
+    if(c){
+      assert.equal((await finishPersonSourceJob(db,c,{providerInvoked:true})).status,"COMPLETED");
+      assert.equal((await claim(db,scope)).code,"PERSON_SOURCE_APPROVAL_REQUIRED");
+      assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),1);
+    }
+  }
+});
+integrationTest("enrolled quality stop is rechecked inside the claim transaction before any next reservation",async db=>{
+  const scope=await fixture(db,{enrolled:true,freshCount:15,callCap:15});
+  await ownerBudget(db,scope);
+  for(let i=0;i<12;i++)await settleFixture(db,await claim(db,scope));
+  const before=await counts(db,scope);
+  assert.equal(before.calls,12);
+  assert.equal((await claim(db,scope)).code,"SOURCE_ZERO_YIELD_EARLY_STOP");
+  assert.deepEqual(await counts(db,scope),before);
+  assert.equal((await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}})).status,"PARTIAL");
+});
+integrationTest("enrolled incomplete history, missing/duplicate reservation and membership mutation fail before spend",async db=>{
+  for(const corruption of ["missing-job","missing-reservation","duplicate-reservation","wrong-amount","counter-drift","cycle-membership"]){
+    const scope=await fixture(db,{enrolled:true,freshCount:6,callCap:corruption==="cycle-membership"?1:6,fullCallCap:6});
+    await ownerBudget(db,scope);
+    const first=await claim(db,scope); await settleFixture(db,first);
+    if(corruption==="missing-job"){
+      const queued=await db.researchPersonSourceJob.findFirst({where:{campaignId:scope.campaignId,status:"QUEUED"}});
+      await db.researchPersonSourceJob.delete({where:{id:queued.id}});
+    }else if(corruption==="missing-reservation"){
+      await db.researchPersonSourceJob.update({where:{id:first.jobId},data:{spendReservationId:null}});
+    }else if(corruption==="duplicate-reservation"){
+      const second=await claim(db,scope); await settleFixture(db,second);
+      await db.researchPersonSourceJob.update({where:{id:second.jobId},data:{spendReservationId:first.reservationId}});
+    }else if(corruption==="wrong-amount"){
+      await db.researchSpendReservation.update({where:{id:first.reservationId},data:{reservedCents:price.worstCaseCents+1}});
+    }else if(corruption==="counter-drift"){
+      await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{startedCalls:2}});
+    }else{
+      await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{status:"PARTIAL_BUDGET"}});
+      assert.equal((await createNextSourceCycle(db,scope)).status,"CREATED");
+      const j=await db.researchPersonSourceJob.findFirst({where:{campaignId:scope.campaignId,cycleIndex:1}});
+      await db.researchPersonSourceJob.update({where:{id:j.id},data:{cycleIndex:0}});
+    }
+    const before=await counts(db,scope);
+    assert.equal((await claim(db,scope)).code,"SOURCE_ALLOCATION_HISTORY_INVALID");
+    assert.deepEqual(await counts(db,scope),before);
+  }
+});
+integrationTest("enrolled parent digest, mixed enrollment, unknown version and tampering reject with zero dispatch",async db=>{
+  const scope=await fixture(db,{enrolled:true,freshCount:3});
+  await ownerBudget(db,scope);
+  // Real persisted invalid data in a rollback-only disposable transaction
+  // as the migration owner. Runtime cannot disable these guards.
+  for(const mode of ["parent","mixed","unsupported","incomplete","digest"]){
+    await assert.rejects(db.$transaction(async tx=>{
+      await tx.$executeRawUnsafe('ALTER TABLE "ResearchPersonSourceApproval" DISABLE TRIGGER USER');
+      await tx.$executeRawUnsafe('ALTER TABLE "ResearchFullRun" DISABLE TRIGGER USER');
+      if(mode==="parent")await tx.$executeRaw`UPDATE "ResearchFullRun" SET "allocationPolicyDigest"=${"f".repeat(64)} WHERE "campaignId"=${scope.campaignId}`;
+      else if(mode==="mixed")await tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyVersion"=NULL,"allocationPolicyDigest"=NULL WHERE "campaignId"=${scope.campaignId}`;
+      else if(mode==="digest")await tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyDigest"=${"f".repeat(64)} WHERE "campaignId"=${scope.campaignId}`;
+      else{
+        await tx.$executeRawUnsafe('ALTER TABLE "ResearchPersonSourceApproval" DROP CONSTRAINT "ResearchPersonSourceApproval_allocation_policy_pair"');
+        if(mode==="unsupported")await tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyVersion"='unsupported' WHERE "campaignId"=${scope.campaignId}`;
+        else await tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyDigest"=NULL WHERE "campaignId"=${scope.campaignId}`;
+      }
+      let dispatch=0;
+      // Canonical worker uses real transaction operations within this outer
+      // rollback-only transaction; no mock of locks, ledger or selector.
+      const nested=new Proxy(tx,{get(target,key){
+        if(key==="$transaction")return fn=>fn(tx);
+        const v=target[key];return typeof v==="function"?v.bind(target):v;
+      }});
+      const result=await runOnePersonSourceJob(nested,{...scope,encryptionKey:"synthetic-encryption-key-only"},{
+        tavilyApiKey:"tvly-fixtureonly",tavilyEnabled:true,accountCapVerified:true,
+        search:async()=>{dispatch++;throw Error("UNEXPECTED_PROVIDER");},
+        decrypt:()=>{throw Error("UNEXPECTED_DECRYPT");},retrieve:async()=>{throw Error("UNEXPECTED_RETRIEVE");},
+      });
+      assert.equal(result.code,"SOURCE_ALLOCATION_HISTORY_INVALID");
+      assert.equal(dispatch,0);
+      assert.deepEqual(await counts(tx,scope),empty);
+      throw new Error("ROLLBACK_CORRUPTION_FIXTURE");
+    },{timeout:15000}),/ROLLBACK_CORRUPTION_FIXTURE/);
+  }
+  assert.deepEqual(await counts(db,scope),empty);
+  assert.equal((await claim(db,scope)).status,"CLAIMED");
+});
+integrationTest("server-only enrollment remains absent from ordinary source and full-run HTTP input contracts",async db=>{
+  const scope=await fixture(db,{enrolled:true,standalone:true,freshCount:1});
+  await ownerBudget(db,scope);
+  const before=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
+  await assert.rejects(approvePersonSourceResearch(db,{...scope,input:{
+    maxCalls:1,maxWorstCaseCents:price.worstCaseCents,confirmPaidSourceResearch:true,
+    confirmNoAutomaticRetry:true,confirmPublicInspection:true,allocationPolicyVersion:VERSION,
+  }}),TypeError);
+  const repeated=await approvePersonSourceResearch(db,{...scope,input:{
+    maxCalls:1,maxWorstCaseCents:price.worstCaseCents,confirmPaidSourceResearch:true,
+    confirmNoAutomaticRetry:true,confirmPublicInspection:true,
+  }},{allocationEnrollment:scope});
+  assert.equal(repeated.code,"SOURCE_RUN_APPROVAL_IMMUTABLE");
+  assert.deepEqual(await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}}),before);
+  assert.equal(allocationDigest("initial",before),policyDigest(before));
+  assert.equal(allocationState(before,"initial"),"ENROLLED");
+  const legacy=await fixture(db,{freshCount:1});
+  const legacyApproval=await db.researchPersonSourceApproval.findUnique({where:{campaignId:legacy.campaignId}});
+  assert.equal(allocationState(legacyApproval,"initial"),"LEGACY");
+});
