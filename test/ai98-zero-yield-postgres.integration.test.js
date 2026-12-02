@@ -1094,22 +1094,53 @@ integrationTest("enrolled campaign-wide accounting and exploration-aware immutab
   assert.equal((await db.researchPersonSourceCycle.findUnique({where:{id:cycle.id}})).startedCalls,4);
   assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),5);
 });
-integrationTest("enrolled actual stop-before-claim and claim-before-stop preserve the ledger",async db=>{
+integrationTest("enrolled concurrent stop-before-claim and claim-before-stop preserve the ledger",async db=>{
   for(const claimFirst of [false,true]){
     const scope=await fixture(db,{enrolled:true,freshCount:3});
     await ownerBudget(db,scope);
-    const c=claimFirst?await claim(db,scope):null;
-    if(c)assert.equal(c.status,"CLAIMED");
-    assert.equal((await stopApprovedCampaignRun(db,scope)).code,"RUN_STOPPED");
-    assert.equal((await claim(db,scope)).code,"PERSON_SOURCE_APPROVAL_REQUIRED");
-    assert.deepEqual(await counts(db,scope),claimFirst?one:empty);
-    if(c){
-      assert.equal((await finishPersonSourceJob(db,c,{providerInvoked:true})).status,"COMPLETED");
+    const competitor=new PrismaClient();
+    let release, signalFirst, signalSecond;
+    const committedGate=new Promise(resolve=>{release=resolve;});
+    const firstHasLocks=new Promise(resolve=>{signalFirst=resolve;});
+    const secondEntered=new Promise(resolve=>{signalSecond=resolve;});
+    const held={$transaction:fn=>db.$transaction(async tx=>{
+      const result=await fn(tx);
+      signalFirst(result);
+      await committedGate;
+      return result;
+    },{timeout:15000})};
+    const overlapping={$transaction:fn=>competitor.$transaction(async tx=>{
+      signalSecond();
+      return fn(tx);
+    },{timeout:15000})};
+    let first,second;
+    try{
+      first=claimFirst?claim(held,scope):stopApprovedCampaignRun(held,scope);
+      const lockedResult=await Promise.race([firstHasLocks,first.then(()=>{throw Error("FIRST_LOCK_BARRIER_NOT_REACHED");})]);
+      assert.equal(claimFirst?lockedResult.status:lockedResult.code,claimFirst?"CLAIMED":"RUN_STOPPED");
+      second=claimFirst?stopApprovedCampaignRun(overlapping,scope):claim(overlapping,scope);
+      await Promise.race([secondEntered,second.then(()=>{throw Error("SECOND_LOCK_BARRIER_NOT_REACHED");})]);
+      release();
+      const [a,b]=await Promise.all([first,second]);
+      const c=claimFirst?a:b;
+      const stopped=claimFirst?b:a;
+      assert.equal(stopped.code,"RUN_STOPPED");
+      assert.equal(claimFirst?c.status:c.code,claimFirst?"CLAIMED":"PERSON_SOURCE_APPROVAL_REQUIRED");
       assert.equal((await claim(db,scope)).code,"PERSON_SOURCE_APPROVAL_REQUIRED");
-      assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),1);
+      assert.deepEqual(await counts(db,scope),claimFirst?one:empty);
+      if(claimFirst){
+        assert.equal((await finishPersonSourceJob(db,c,{providerInvoked:true})).status,"COMPLETED");
+        assert.equal((await claim(db,scope)).code,"PERSON_SOURCE_APPROVAL_REQUIRED");
+        assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),1);
+      }
+    }finally{
+      release();
+      await Promise.allSettled([first,second]);
+      await competitor.$disconnect();
     }
   }
 });
+
 integrationTest("enrolled quality stop is rechecked inside the claim transaction before any next reservation",async db=>{
   const scope=await fixture(db,{enrolled:true,freshCount:15,callCap:15});
   await ownerBudget(db,scope);
