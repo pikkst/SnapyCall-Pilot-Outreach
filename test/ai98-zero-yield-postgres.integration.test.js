@@ -1120,7 +1120,7 @@ integrationTest("enrolled quality stop is rechecked inside the claim transaction
   assert.equal((await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}})).status,"PARTIAL");
 });
 integrationTest("enrolled incomplete history, missing/duplicate reservation and membership mutation fail before spend",async db=>{
-  for(const corruption of ["missing-job","missing-reservation","missing-ledger-row","duplicate-reservation","wrong-amount","wrong-scope","missing-audit","counter-drift","cycle-membership"]){
+  for(const corruption of ["missing-job","missing-reservation","missing-ledger-row","duplicate-reservation","cross-campaign-duplicate","wrong-amount","wrong-scope","missing-audit","counter-drift","cycle-membership"]){
     const scope=await fixture(db,{enrolled:true,freshCount:6,callCap:corruption==="cycle-membership"?1:6,fullCallCap:6});
     await ownerBudget(db,scope);
     const first=await claim(db,scope); await settleFixture(db,first);
@@ -1134,6 +1134,9 @@ integrationTest("enrolled incomplete history, missing/duplicate reservation and 
     }else if(corruption==="duplicate-reservation"){
       const second=await claim(db,scope); await settleFixture(db,second);
       await db.researchPersonSourceJob.update({where:{id:second.jobId},data:{spendReservationId:first.reservationId}});
+    }else if(corruption==="cross-campaign-duplicate"){
+      const foreign=await fixture(db,{freshCount:1});
+      await db.researchPersonSourceJob.updateMany({where:{campaignId:foreign.campaignId},data:{spendReservationId:first.reservationId}});
     }else if(corruption==="wrong-amount"){
       await db.researchSpendReservation.update({where:{id:first.reservationId},data:{reservedCents:price.worstCaseCents+1}});
     }else if(corruption==="wrong-scope"){

@@ -181,7 +181,8 @@ export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,pr
   const committedCalls=claimed.length;
   const committedCents=committedCalls*price.worstCaseCents;
   if(full && (committedCalls>full.maxSourceCalls || committedCents>full.maxSourceWorstCaseCents))return invalid();
-  const reservations=ids.length?await tx.researchSpendReservation.findMany({where:{id:{in:ids}},take:251}):[];
+  const reservations=ids.length?await tx.researchSpendReservation.findMany({where:{id:{in:ids},
+    ownerId:scope.ownerId,workspaceId:scope.workspaceId},take:251}):[];
   // Each ID already has one unique reference in the locked campaign.
   // Count globally to detect a duplicate without reading another tenant's
   // job or observation identifiers.
