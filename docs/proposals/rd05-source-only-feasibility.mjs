@@ -193,7 +193,7 @@ test("accepted legacy runtime denies SOURCE_ADMITTED without reading approval or
     if(sql.includes('FROM "PartnerMembership"'))return [{revokedAt:null}];
     if(sql.includes('FROM "ResearchCampaign"'))return [{id:m.campaignId,status:"SOURCE_ADMITTED"}];
     throw Error("Unexpected legacy query after admission denial");
-  }};
+  },researchPersonSourceApproval:{findUnique:async()=>null}};
   const db={$transaction:async fn=>fn(tx),aiSetting:{findUnique:async()=>({provider:price[0],model:price[1]})}};
   assert.equal((await claimPersonSourceJob(db,{...sc,provider:price[0],model:price[1]},{now:new Date(clock)})).code,"DISCOVERY_NOT_TERMINAL");
   assert.equal((await enqueuePersonSourceJobs(db,{...sc,confirmQueuePreparation:true})).code,"DISCOVERY_NOT_TERMINAL");
