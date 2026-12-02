@@ -152,7 +152,7 @@ BEGIN
     'UPDATE "ResearchPersonSourceJob" SET "leaseUntil"=CURRENT_TIMESTAMP WHERE id=''csyntheticjob101''',
     'UPDATE "ResearchPersonSourceJob" SET "lastErrorCode"=''SYNTHETIC_ERROR'' WHERE id=''csyntheticjob101''',
     'UPDATE "ResearchCampaignObservation" SET "personSourceUrl"=''https://fixture.example.invalid/proof'' WHERE id=''csyntheticobservation101''',
-    'UPDATE "ResearchCampaignObservation" SET "emailTriageEmail"=''fixture@example.invalid'' WHERE id=''csyntheticobservation101''',
+    'UPDATE "ResearchCampaignObservation" SET "emailTriageStatus"=''REVIEW_REQUIRED'', "emailTriageEmail"=''fixture@example.invalid'', "emailTriageDigest"=repeat(''a'',64) WHERE id=''csyntheticobservation101''',
     'UPDATE "ResearchCampaignObservation" SET "emailTriageCode"=''SYNTHETIC_ERROR'' WHERE id=''csyntheticobservation101'''
   ] LOOP
     BEGIN
