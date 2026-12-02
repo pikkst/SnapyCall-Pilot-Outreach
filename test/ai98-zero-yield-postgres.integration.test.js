@@ -33,7 +33,7 @@ const price = requireResearchPriceEnvelope({
 const future = () => new Date(Date.now() + 60 * 60_000);
 async function fixture(db, { futureCycle = false, invalidQueued = false,
   freshCount = null, callCap = freshCount, owner = null, fullCallCap = null,
-  enrolled = false, standalone = false, reasonSequence = null } = {}) {
+  enrolled = false, standalone = false, reasonSequence = null, runtime = db } = {}) {
   const historical = freshCount === null;
   const count = historical ? 13 : freshCount;
   if(enrolled)assert.equal(historical,false);
@@ -64,7 +64,7 @@ async function fixture(db, { futureCycle = false, invalidQueued = false,
       maxCandidates:10,maxConcurrent:1},update:{}});
     if(!standalone){
       const fullCap=fullCallCap??callCap;
-      const approved=await approveCampaignRun(db,{...scope,input:{
+      const approved=await approveCampaignRun(runtime,{...scope,input:{
         maxTasks:1,maxWorstCaseCents:price.worstCaseCents,
         confirmConservativeBudget:true,confirmNoAutomaticRetry:true,
         fullRun:{maxSourceCalls:fullCap,maxEmailInspectionPages:100,
@@ -109,7 +109,7 @@ async function fixture(db, { futureCycle = false, invalidQueued = false,
     ...job, status: "QUEUED",
   })));
   if(enrolled){
-    const approved=await approvePersonSourceResearch(db,{...scope,input:{
+    const approved=await approvePersonSourceResearch(runtime,{...scope,input:{
       maxCalls:callCap,maxWorstCaseCents:callCap*price.worstCaseCents,
       confirmPaidSourceResearch:true,confirmNoAutomaticRetry:true,confirmPublicInspection:true,
     }},standalone?{allocationEnrollment:scope}:{});
@@ -1015,9 +1015,9 @@ if(integration && upgradePhase==="verify"){
 
 // Synthetic settlement only. Model elapsed time by aging the already released
 // lease in disposable CI; do not modify the runtime pacing or lease contract.
-async function settleFixture(db,c,{verified=false}={}){
+async function settleFixture(db,c,{verified=false,runtime=db}={}){
   assert.equal(c.status,"CLAIMED");
-  const result=await finishPersonSourceJob(db,c,{providerInvoked:true});
+  const result=await finishPersonSourceJob(runtime,c,{providerInvoked:true});
   assert.equal(result.status,"COMPLETED");
   if(verified)await db.researchPersonSourceJob.update({where:{id:c.jobId},data:{status:"VERIFIED"}});
   const aged=await db.$executeRaw`UPDATE "ResearchRunLease" SET "createdAt"=NOW()-INTERVAL '36 seconds'
@@ -1362,10 +1362,10 @@ integrationTest("enrolled changed or removed current provider and expired author
   assert.deepEqual(await counts(db,scope),empty);
 });
 
-integrationTest("enrolled reserve-event and settlement-event writes rollback atomically with real claim and ledger",async db=>{
-  const scope=await fixture(db,{enrolled:true,freshCount:3});
+async function assertCanonicalAuditRollback(db, runtime = db) {
+  const scope=await fixture(db,{enrolled:true,freshCount:3,runtime});
   await ownerBudget(db,scope);
-  const wrap=(action,verify)=>({$transaction:fn=>db.$transaction(async tx=>{
+  const wrap=(action,verify)=>({$transaction:fn=>runtime.$transaction(async tx=>{
     const wrapped=new Proxy(tx,{get(target,key){
       if(key==="auditEvent")return new Proxy(target[key],{get(model,method){
         if(method==="create")return async args=>{
@@ -1390,7 +1390,7 @@ integrationTest("enrolled reserve-event and settlement-event writes rollback ato
   }),scope),/SYNTHETIC_AUDIT_WRITE_INTERRUPTION/);
   assert.deepEqual(await counts(db,scope),empty);
   assert.equal(await db.researchSpendMonth.count({where:{ownerId:scope.ownerId}}),0);
-  const c=await claim(db,scope); assert.equal(c.status,"CLAIMED");
+  const c=await claim(runtime,scope); assert.equal(c.status,"CLAIMED");
   await assert.rejects(finishPersonSourceJob(wrap(settleAction,async(tx,event)=>{
     const job=await tx.researchPersonSourceJob.findUnique({where:{id:c.jobId}});
     const reservation=await tx.researchSpendReservation.findUnique({where:{id:c.reservationId}});
@@ -1402,9 +1402,97 @@ integrationTest("enrolled reserve-event and settlement-event writes rollback ato
   assert.deepEqual(await counts(db,scope),one);
   assert.equal((await db.researchSpendReservation.findUnique({where:{id:c.reservationId}})).status,"RESERVED");
   assert.equal(await db.auditEvent.count({where:{entityId:c.jobId,action:settleAction}}),0);
-  await settleFixture(db,c);
+  await settleFixture(db,c,{runtime});
   const events=await db.auditEvent.findMany({where:{entityId:c.jobId,action:{in:[reserveAction,settleAction]}}});
   assert.equal(events.length,2);
   assert.ok(events.every(e=>e.metadata.reservationId===c.reservationId && e.metadata.cycleIndex===0));
-  assert.equal((await claim(db,scope)).status,"CLAIMED");
+  assert.equal((await claim(runtime,scope)).status,"CLAIMED");
+}
+
+integrationTest("enrolled reserve-event and settlement-event writes rollback atomically with real claim and ledger",
+  db => assertCanonicalAuditRollback(db));
+
+// Independent LOGIN verification, not SET ROLE. This lane reuses the actual
+// canonical fixture and transaction assertions; its owner client performs
+// fixture setup/aging/corruption only. No external provider is called.
+const restrictedTransaction = integration && process.env.AI98_RESTRICTED_TRANSACTION_TEST === "isolated-ci";
+async function withRestrictedRuntime(fn) {
+  assertAuditFixtureUrls();
+  const writerUrl = new URL(process.env.DATABASE_URL);
+  const url = new URL(process.env.AI98_RUNTIME_DATABASE_URL);
+  assert.equal(process.env.GITHUB_ACTIONS, "true");
+  assert.equal(url.protocol, "postgresql:");
+  assert.equal(url.username, "ai98_runtime_login");
+  assert.equal(url.host, writerUrl.host);
+  assert.equal(url.pathname, writerUrl.pathname);
+  assert.equal(url.search, "?schema=public");
+  assert.equal(url.hash, "");
+  const owner = new PrismaClient();
+  const runtime = new PrismaClient({ datasourceUrl: url.href });
+  const competitor = new PrismaClient({ datasourceUrl: url.href });
+  const identity = client => client.$queryRaw`SELECT current_database() AS database,
+    current_user AS role, session_user AS login, inet_server_addr()::text AS host,
+    inet_server_port() AS port`;
+  try {
+    const [[o], [u], [c]] = await Promise.all([identity(owner), identity(runtime), identity(competitor)]);
+    assert.equal(o.database, "snapycall_ci");
+    assert.equal(o.role, "ai98_migration_owner");
+    assert.equal(o.login, o.role);
+    for (const observed of [u,c]) {
+      assert.equal(observed.database,o.database);
+      assert.equal(observed.role,"ai98_runtime_login");
+      assert.equal(observed.login,observed.role);
+      assert.equal(observed.host,o.host);
+      assert.equal(observed.port,o.port);
+    }
+    await fn(owner,runtime,competitor);
+  } finally { await Promise.all([owner.$disconnect(), runtime.$disconnect(), competitor.$disconnect()]); }
+}
+const restrictedTest = (name,fn) => test("AI98 #210 restricted runtime: "+name,
+  { skip: !restrictedTransaction }, () => withRestrictedRuntime(fn));
+
+restrictedTest("canonical atomic reserve and settlement rollback", (owner,runtime) =>
+  assertCanonicalAuditRollback(owner,runtime));
+
+restrictedTest("same job and final call are committed exactly once; real ledger and audit linkage", async (owner,runtime,competitor) => {
+  for (const enrolled of [false,true]) for (const freshCount of [1,3]) {
+    const scope = await fixture(owner,{enrolled,freshCount,callCap:1,runtime});
+    await ownerBudget(owner,scope);
+    const results = await Promise.all([claim(runtime,scope),claim(competitor,scope)]);
+    assert.deepEqual(results.map(x=>x.status).sort(),["BLOCKED","CLAIMED"]);
+    assert.equal(results.find(x=>x.status==="BLOCKED").code,"SOURCE_JOB_UNSETTLED");
+    assert.deepEqual(await counts(runtime,scope),one);
+    const c=results.find(x=>x.status==="CLAIMED");
+    assert.equal((await finishPersonSourceJob(runtime,c,{providerInvoked:true})).status,"COMPLETED");
+    assert.equal((await claim(competitor,scope)).code,"SOURCE_APPROVED_SPEND_EXHAUSTED");
+    const reservation=await runtime.researchSpendReservation.findUnique({where:{id:c.reservationId}});
+    assert.equal(reservation.status,"SETTLED");
+    assert.equal(reservation.chargedCents,price.worstCaseCents);
+    const events=await runtime.auditEvent.findMany({where:{entityId:c.jobId,action:{in:[
+      "research.person-source.spend.reserved","research.person-source.attempt.settled"]}}});
+    assert.equal(events.length,2);
+    assert.ok(events.every(e=>e.metadata.reservationId===reservation.id && e.metadata.cycleIndex===0));
+  }
+});
+
+restrictedTest("revoked membership and corrupt audit history block before provider and spend", async (owner,runtime) => {
+  const revoked=await fixture(owner,{enrolled:true,freshCount:3,runtime});
+  await ownerBudget(owner,revoked);
+  await owner.partnerMembership.updateMany({where:{partnerId:revoked.workspaceId,userId:revoked.ownerId},data:{revokedAt:new Date()}});
+  assert.equal((await claim(runtime,revoked)).code,"WORKSPACE_ACCESS_REVOKED");
+  assert.deepEqual(await counts(runtime,revoked),empty);
+  for (const mode of ["missing-reserve","missing-settlement","duplicate-settlement","foreign-settlement","wrong-cycle"]) {
+    const scope=await fixture(owner,{enrolled:true,freshCount:3,runtime});
+    await ownerBudget(owner,scope);
+    const c=await claim(runtime,scope);
+    await settleFixture(owner,c,{runtime});
+    const action=mode==="missing-reserve"?"research.person-source.spend.reserved":"research.person-source.attempt.settled";
+    const event=await owner.auditEvent.findFirst({where:{entityId:c.jobId,action}});
+    assert.ok(event);
+    if(mode.startsWith("missing"))await owner.auditEvent.delete({where:{id:event.id}});
+    else if(mode==="wrong-cycle")await owner.auditEvent.update({where:{id:event.id},data:{metadata:{...event.metadata,cycleIndex:1}}});
+    else await owner.auditEvent.create({data:{actorId:event.actorId,entityId:event.entityId,action,metadata:mode==="foreign-settlement"?
+      {...event.metadata,campaignId:"csyntheticforeigncampaign1",workspaceId:"csyntheticforeignworkspace1"}:event.metadata}});
+    await assertBlockedWorker(runtime,scope,"SOURCE_ALLOCATION_HISTORY_INVALID");
+  }
 });
