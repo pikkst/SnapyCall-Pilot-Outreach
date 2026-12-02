@@ -129,13 +129,73 @@ BEGIN
  EXCEPTION WHEN check_violation THEN NULL; END;
  RAISE NOTICE 'PASS standalone partial approval denied';
 END $test$;
-SET CONSTRAINTS ALL DEFERRED;
+-- Reuse the exact paired fixture authorization in positive and negative cases.
+CREATE FUNCTION pg_temp.rd05_fixture_authorize() RETURNS void LANGUAGE plpgsql AS $fixture$
+BEGIN
 INSERT INTO "ResearchPersonSourceApproval"(id,"campaignId","workspaceId","ownerId",provider,model,"priceVersion","worstCasePerCallCents","maxCalls","maxWorstCaseCents","eligibleJobCount","jobSnapshotHash","publicInspectionAuthorized","approvedAt","expiresAt","updatedAt","allocationPolicyVersion","allocationPolicyDigest")
  VALUES
  ('csyntheticapproval001','csyntheticarm000001','csyntheticworkspace01','csyntheticowner0001','gemini','gemini-3-flash-preview','synthetic-price',3,20,60,30,repeat('3',64),true,TIMESTAMP '2026-12-02 12:00:00',TIMESTAMP '2026-12-03 00:00:00',CURRENT_TIMESTAMP,NULL,NULL),
  ('csyntheticapproval002','csyntheticarm000002','csyntheticworkspace01','csyntheticowner0001','gemini','gemini-3-flash-preview','synthetic-price',3,20,60,30,repeat('4',64),true,TIMESTAMP '2026-12-02 12:00:00',TIMESTAMP '2026-12-03 00:00:00',CURRENT_TIMESTAMP,'ai98-source-allocation-v1',repeat('5',64));
 INSERT INTO "ResearchSourceExperimentAuthorization"("experimentId","workspaceId","ownerId","controlCampaignId","treatmentCampaignId","controlApprovalId","treatmentApprovalId","approvedBy","approvedAt","expiresAt","publicInspectionAuthorized","aggregateConsent","authorizationDigest")
  VALUES ('csyntheticexperiment01','csyntheticworkspace01','csyntheticowner0001','csyntheticarm000001','csyntheticarm000002','csyntheticapproval001','csyntheticapproval002','csyntheticowner0001',TIMESTAMP '2026-12-02 12:00:00',TIMESTAMP '2026-12-03 00:00:00',true,true,repeat('6',64));
+
+END $fixture$;
+-- Check each omitted fresh field at both the inert commit boundary and the
+-- same-transaction authorization boundary. Require the exact guard diagnostic.
+DO $test$
+DECLARE stmt text; msg text;
+BEGIN
+  FOREACH stmt IN ARRAY ARRAY[
+    'UPDATE "ResearchPersonSourceJob" SET "proposedSourceUrl"=''https://fixture.example.invalid/proposal'' WHERE id=''csyntheticjob101''',
+    'UPDATE "ResearchPersonSourceJob" SET "researchLeaseId"=''00000000-0000-4000-8000-000000000001'' WHERE id=''csyntheticjob101''',
+    'UPDATE "ResearchPersonSourceJob" SET "leaseToken"=''fixture-lease'' WHERE id=''csyntheticjob101''',
+    'UPDATE "ResearchPersonSourceJob" SET "leaseUntil"=CURRENT_TIMESTAMP WHERE id=''csyntheticjob101''',
+    'UPDATE "ResearchPersonSourceJob" SET "lastErrorCode"=''SYNTHETIC_ERROR'' WHERE id=''csyntheticjob101''',
+    'UPDATE "ResearchCampaignObservation" SET "personSourceUrl"=''https://fixture.example.invalid/proof'' WHERE id=''csyntheticobservation101''',
+    'UPDATE "ResearchCampaignObservation" SET "emailTriageEmail"=''fixture@example.invalid'' WHERE id=''csyntheticobservation101''',
+    'UPDATE "ResearchCampaignObservation" SET "emailTriageCode"=''SYNTHETIC_ERROR'' WHERE id=''csyntheticobservation101'''
+  ] LOOP
+    BEGIN
+      SET CONSTRAINTS ALL DEFERRED;
+      EXECUTE stmt;
+      SET CONSTRAINTS ALL IMMEDIATE;
+      RAISE EXCEPTION 'Inert fresh-state mutation accepted';
+    EXCEPTION WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS msg=MESSAGE_TEXT;
+      IF msg<>'RD05 unauthorized job or observation progress' THEN RAISE; END IF;
+    END;
+    BEGIN
+      SET CONSTRAINTS ALL DEFERRED;
+      EXECUTE stmt;
+      PERFORM pg_temp.rd05_fixture_authorize();
+      RAISE EXCEPTION 'Nonfresh same-transaction authorization accepted';
+    EXCEPTION WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS msg=MESSAGE_TEXT;
+      IF msg<>'RD05 authorization must be fresh and not stopped' THEN RAISE; END IF;
+    END;
+    IF EXISTS(SELECT 1 FROM "ResearchSourceExperimentAuthorization")
+       OR EXISTS(SELECT 1 FROM "ResearchPersonSourceApproval" WHERE "campaignId" LIKE 'csyntheticarm%')
+       OR public.rd05_experiment_fresh('csyntheticexperiment01') IS NOT TRUE
+    THEN RAISE EXCEPTION 'Failed authorization or mutation leaked'; END IF;
+  END LOOP;
+  -- Tampering after the authorization INSERT, before deferred validation.
+  BEGIN
+    SET CONSTRAINTS ALL DEFERRED;
+    PERFORM pg_temp.rd05_fixture_authorize();
+    UPDATE "ResearchPersonSourceJob" SET "proposedSourceUrl"='https://fixture.example.invalid/late' WHERE id='csyntheticjob101';
+    SET CONSTRAINTS ALL IMMEDIATE;
+    RAISE EXCEPTION 'Authorization transaction lost freshness';
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS msg=MESSAGE_TEXT;
+    IF msg<>'RD05 authorization transaction must remain fresh' THEN RAISE; END IF;
+  END;
+  IF EXISTS(SELECT 1 FROM "ResearchSourceExperimentAuthorization")
+     OR public.rd05_experiment_fresh('csyntheticexperiment01') IS NOT TRUE
+  THEN RAISE EXCEPTION 'Late mutation leaked'; END IF;
+  RAISE NOTICE 'PASS shared fresh predicates at inert, authorization and deferred authorization boundaries';
+END $test$;
+SET CONSTRAINTS ALL DEFERRED;
+SELECT pg_temp.rd05_fixture_authorize();
 SET CONSTRAINTS ALL IMMEDIATE;
 DO $test$
 BEGIN
@@ -155,16 +215,98 @@ BEGIN
   UPDATE "ResearchSourceExperimentAuthorization" SET "aggregateConsent"=false;
   RAISE EXCEPTION 'Mutable authorization accepted';
  EXCEPTION WHEN check_violation THEN NULL; END;
+ RAISE NOTICE 'PASS atomic paired authorization structure, immutable control approval and counter cap';
+END $test$;
+-- A partial stop must roll back both latch and approval changes. The accepted
+-- runtime's active statuses are APPROVED/RUNNING; STOPPED is canonical.
+DO $test$
+DECLARE msg text;
+BEGIN
+  BEGIN
+    SET CONSTRAINTS ALL DEFERRED;
  INSERT INTO "ResearchSourceExperimentStop"("experimentId","workspaceId","ownerId","stoppedBy","stoppedAt",reason)
  VALUES ('csyntheticexperiment01','csyntheticworkspace01','csyntheticowner0001','csyntheticowner0001',CURRENT_TIMESTAMP,'USER_STOPPED');
- BEGIN
-  DELETE FROM "ResearchSourceExperimentStop";
-  RAISE EXCEPTION 'Stop latch reset accepted';
- EXCEPTION WHEN check_violation THEN NULL; END;
- RAISE NOTICE 'PASS atomic paired authorization structure, immutable control approval, counter cap and stop latch';
+
+    UPDATE "ResearchPersonSourceApproval" SET status='STOPPED' WHERE id='csyntheticapproval001';
+    SET CONSTRAINTS ALL IMMEDIATE;
+    RAISE EXCEPTION 'Partial paired stop accepted';
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS msg=MESSAGE_TEXT;
+    IF msg<>'RD05 stop requires both approvals terminal' THEN RAISE; END IF;
+  END;
+  IF EXISTS(SELECT 1 FROM "ResearchSourceExperimentStop")
+     OR (SELECT count(*) FROM "ResearchPersonSourceApproval" WHERE "campaignId" LIKE 'csyntheticarm%' AND status='APPROVED')<>2
+  THEN RAISE EXCEPTION 'Partial stop leaked'; END IF;
+END $test$;
+-- Synthetic already-claimed row to test the DDL settlement shape, not a
+-- canonical reservation or actual ledger settlement. No provider/ledger work.
+UPDATE "ResearchPersonSourceJob" SET status='RUNNING',attempts=1,
+  "leaseToken"='fixture-in-flight',"leaseUntil"=CURRENT_TIMESTAMP+INTERVAL '1 hour',
+  "spendReservationId"='00000000-0000-4000-8000-000000000011',
+  "researchLeaseId"='00000000-0000-4000-8000-000000000012'
+  WHERE id='csyntheticjob101';
+UPDATE "ResearchPersonSourceApproval" SET status='RUNNING',"startedCalls"=1,"committedWorstCaseCents"=3
+  WHERE id='csyntheticapproval001';
+SET CONSTRAINTS ALL DEFERRED;
+ INSERT INTO "ResearchSourceExperimentStop"("experimentId","workspaceId","ownerId","stoppedBy","stoppedAt",reason)
+ VALUES ('csyntheticexperiment01','csyntheticworkspace01','csyntheticowner0001','csyntheticowner0001',CURRENT_TIMESTAMP,'USER_STOPPED');
+
+UPDATE "ResearchPersonSourceApproval" SET status='STOPPED'
+  WHERE "campaignId" LIKE 'csyntheticarm%' AND status IN ('APPROVED','RUNNING');
+SET CONSTRAINTS ALL IMMEDIATE;
+DO $test$
+DECLARE msg text;
+BEGIN
+  IF (SELECT count(*) FROM "ResearchPersonSourceApproval" WHERE "campaignId" LIKE 'csyntheticarm%' AND status='STOPPED')<>2
+  THEN RAISE EXCEPTION 'Paired stop missing'; END IF;
+  BEGIN
+    UPDATE "ResearchPersonSourceApproval" SET status='RUNNING' WHERE id='csyntheticapproval002';
+    RAISE EXCEPTION 'Stopped approval reactivated';
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS msg=MESSAGE_TEXT;
+    IF msg<>'RD05 stopped experiment cannot renew approval or commitment' THEN RAISE; END IF;
+  END;
+  BEGIN
+    UPDATE "ResearchPersonSourceApproval" SET "startedCalls"=1,"committedWorstCaseCents"=3 WHERE id='csyntheticapproval002';
+    RAISE EXCEPTION 'Post-stop commitment accepted';
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS msg=MESSAGE_TEXT;
+    IF msg<>'RD05 stopped experiment cannot renew approval or commitment' THEN RAISE; END IF;
+  END;
+  BEGIN
+    UPDATE "ResearchPersonSourceJob" SET status='RUNNING',attempts=1 WHERE id='csyntheticjob201';
+    RAISE EXCEPTION 'Post-stop new attempt accepted';
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS msg=MESSAGE_TEXT;
+    IF msg<>'RD05 stopped experiment cannot start new job work' THEN RAISE; END IF;
+  END;
+  BEGIN
+    UPDATE "ResearchPersonSourceJob" SET "leaseToken"='replacement' WHERE id='csyntheticjob101';
+    RAISE EXCEPTION 'Post-stop replacement lease accepted';
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS msg=MESSAGE_TEXT;
+    IF msg<>'RD05 stopped experiment cannot start new job work' THEN RAISE; END IF;
+  END;
+  -- Existing in-flight job may finish and clear its original lease, retaining
+  -- reservation and research lease identity. This is row-shape proof only.
+  UPDATE "ResearchPersonSourceJob" SET status='COMPLETED',"leaseToken"=NULL,"leaseUntil"=NULL
+    WHERE id='csyntheticjob101';
+  IF NOT EXISTS(SELECT 1 FROM "ResearchPersonSourceJob" WHERE id='csyntheticjob101'
+    AND status='COMPLETED' AND attempts=1 AND "leaseToken" IS NULL
+    AND "spendReservationId"='00000000-0000-4000-8000-000000000011'
+    AND "researchLeaseId"='00000000-0000-4000-8000-000000000012')
+    OR (SELECT sum("committedWorstCaseCents") FROM "ResearchPersonSourceApproval" WHERE "campaignId" LIKE 'csyntheticarm%')<>3
+    OR EXISTS(SELECT 1 FROM "ResearchSpendReservation")
+  THEN RAISE EXCEPTION 'Stopped settlement shape or commitment changed'; END IF;
+  BEGIN
+    DELETE FROM "ResearchSourceExperimentStop";
+    RAISE EXCEPTION 'Stop latch reset accepted';
+  EXCEPTION WHEN check_violation THEN NULL; END;
+  RAISE NOTICE 'PASS paired stop rollback, terminalization, post-stop claim denial and existing settlement row shape';
 END $test$;
 -- These fixtures use dummy SHA-256-shaped strings to exercise DDL shape only.
--- Cryptographic encoding is tested separately; no actual claim is executed.
+-- Cryptographic encoding is tested separately; synthetic in-flight UUIDs
+-- are not ledger reservations. No actual claim or settlement is executed.
 ROLLBACK;
 DO $test$
 BEGIN

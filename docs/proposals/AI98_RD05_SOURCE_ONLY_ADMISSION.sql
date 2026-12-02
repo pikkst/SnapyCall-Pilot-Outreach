@@ -142,6 +142,40 @@ BEGIN
   END LOOP;
 END $$;
 
+-- One complete fresh-state predicate per row type, shared by admission and authorization.
+CREATE FUNCTION rd05_observation_fresh(o public."ResearchCampaignObservation") RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,public AS $$
+  SELECT ($1).status='UNVERIFIED' AND ($1)."candidateId" IS NULL
+    AND ($1)."personSourceUrl" IS NULL AND ($1)."personSourceProvenance" IS NULL
+    AND ($1)."personSourceVerifiedAt" IS NULL
+    AND ($1)."groundingStatus"='UNCHECKED' AND ($1)."groundingResolvedUrl" IS NULL
+    AND ($1)."groundingProvenance" IS NULL AND ($1)."groundingCode" IS NULL
+    AND ($1)."groundingResolvedAt" IS NULL AND ($1)."groundingLeaseToken" IS NULL
+    AND ($1)."groundingLeaseUntil" IS NULL
+    AND ($1)."emailTriageStatus"='UNCHECKED' AND ($1)."emailTriageCode" IS NULL
+    AND ($1)."emailTriageLeaseToken" IS NULL AND ($1)."emailTriageLeaseUntil" IS NULL
+    AND ($1)."emailTriageEmail" IS NULL AND ($1)."emailTriageDigest" IS NULL
+    AND ($1)."emailTriageAt" IS NULL
+$$;
+CREATE FUNCTION rd05_job_fresh(j public."ResearchPersonSourceJob") RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,public AS $$
+  SELECT ($1).status='QUEUED' AND ($1).attempts=0 AND ($1)."cycleIndex"=0
+    AND ($1)."spendReservationId" IS NULL AND ($1)."researchLeaseId" IS NULL
+    AND ($1)."leaseToken" IS NULL AND ($1)."leaseUntil" IS NULL
+    AND ($1)."proposedSourceUrl" IS NULL AND ($1)."lastErrorCode" IS NULL
+$$;
+CREATE FUNCTION rd05_experiment_fresh(eid text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT NOT EXISTS (
+    SELECT 1 FROM public."ResearchPersonSourceJob" j
+    JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=j."campaignId"
+    WHERE a."experimentId"=$1 AND public.rd05_job_fresh(j) IS NOT TRUE
+  ) AND NOT EXISTS (
+    SELECT 1 FROM public."ResearchCampaignObservation" o
+    WHERE o."sourceExperimentId"=$1 AND public.rd05_observation_fresh(o) IS NOT TRUE
+  )
+$$;
+
 CREATE FUNCTION rd05_observation_guard() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
 DECLARE kind text; item public."ResearchSourceExperimentCohortItem"%ROWTYPE;
 BEGIN
@@ -170,9 +204,7 @@ BEGIN
     IF NOT FOUND OR ROW(NEW.name,NEW.category,NEW."observedAt") IS DISTINCT FROM ROW(item.name,item.category,item."observedAt")
        OR NEW."evidenceKey" IS DISTINCT FROM item."itemDigest"::text
     THEN RAISE EXCEPTION 'RD05 observation item mismatch' USING ERRCODE='23514'; END IF;
-    IF TG_OP='INSERT' AND (NEW."candidateId" IS NOT NULL OR NEW."personSourceUrl" IS NOT NULL OR NEW."groundingResolvedUrl" IS NOT NULL
-       OR NEW."groundingProvenance" IS NOT NULL OR NEW."groundingStatus"<>'UNCHECKED' OR NEW."emailTriageStatus"<>'UNCHECKED'
-       OR NEW."emailTriageEmail" IS NOT NULL OR NEW."emailTriageDigest" IS NOT NULL OR NEW."emailTriageCode" IS NOT NULL OR NEW."emailTriageAt" IS NOT NULL OR NEW."personSourceProvenance" IS NOT NULL OR NEW."personSourceVerifiedAt" IS NOT NULL OR NEW.status<>'UNVERIFIED')
+    IF TG_OP='INSERT' AND public.rd05_observation_fresh(NEW) IS NOT TRUE
     THEN RAISE EXCEPTION 'RD05 observation must be fresh' USING ERRCODE='23514'; END IF;
   END IF;
   RETURN NEW;
@@ -200,11 +232,26 @@ BEGIN
       ON i."experimentId"=o."sourceExperimentId" AND i."identityKey"=o."sourceIdentityKey" WHERE o.id=NEW."observationId" AND o."campaignId"=NEW."campaignId";
     IF NOT FOUND OR NEW.reason IS DISTINCT FROM admitted_reason OR NEW."cycleIndex"<>0
       OR NEW."evidenceFingerprint" !~ '^[0-9a-f]{64}$' THEN RAISE EXCEPTION 'RD05 job admission mismatch' USING ERRCODE='23514'; END IF;
-    IF TG_OP='INSERT' AND (NEW.status<>'QUEUED' OR NEW.attempts<>0 OR NEW."spendReservationId" IS NOT NULL OR NEW."researchLeaseId" IS NOT NULL OR NEW."leaseToken" IS NOT NULL OR NEW."leaseUntil" IS NOT NULL OR NEW."proposedSourceUrl" IS NOT NULL)
+    IF TG_OP='INSERT' AND public.rd05_job_fresh(NEW) IS NOT TRUE
     THEN RAISE EXCEPTION 'RD05 job must be fresh' USING ERRCODE='23514'; END IF;
     IF TG_OP='UPDATE' AND (NEW.attempts<OLD.attempts OR NEW.attempts>1 OR (OLD.attempts>0 AND NEW.status='QUEUED') OR
         (OLD."spendReservationId" IS NOT NULL AND NEW."spendReservationId" IS DISTINCT FROM OLD."spendReservationId"))
     THEN RAISE EXCEPTION 'RD05 job replay forbidden' USING ERRCODE='23514'; END IF;
+    -- The canonical application must acquire the experiment lock before any
+    -- claim/stop/settlement. This row guard is additional serial-state defense,
+    -- not a replacement for the canonical ledger or lock ordering.
+    IF TG_OP='UPDATE' AND EXISTS (
+      SELECT 1 FROM public."ResearchSourceExperimentArm" a
+      JOIN public."ResearchSourceExperimentStop" s ON s."experimentId"=a."experimentId"
+      WHERE a."campaignId"=NEW."campaignId"
+    ) AND (NEW.attempts IS DISTINCT FROM OLD.attempts
+      OR NEW."spendReservationId" IS DISTINCT FROM OLD."spendReservationId"
+      OR NEW."researchLeaseId" IS DISTINCT FROM OLD."researchLeaseId"
+      OR (NEW."leaseToken" IS NOT NULL AND NEW."leaseToken" IS DISTINCT FROM OLD."leaseToken")
+      OR (NEW."leaseUntil" IS NOT NULL AND NEW."leaseUntil" IS DISTINCT FROM OLD."leaseUntil")
+      OR (NEW.status='RUNNING' AND OLD.status<>'RUNNING')
+      OR (OLD.attempts=0 AND public.rd05_job_fresh(NEW) IS NOT TRUE))
+    THEN RAISE EXCEPTION 'RD05 stopped experiment cannot start new job work' USING ERRCODE='23514'; END IF;
   END IF;
   RETURN NEW;
 END $$;
@@ -224,6 +271,16 @@ BEGIN
     OR NEW."startedCalls"<OLD."startedCalls" OR NEW."committedWorstCaseCents"<OLD."committedWorstCaseCents" THEN
     RAISE EXCEPTION 'RD05 approval envelope/counters immutable' USING ERRCODE='23514';
   END IF;
+  IF TG_OP='UPDATE' AND EXISTS (
+    SELECT 1 FROM public."ResearchSourceExperimentArm" a
+    JOIN public."ResearchSourceExperimentStop" s ON s."experimentId"=a."experimentId"
+    WHERE a."campaignId"=NEW."campaignId"
+  ) AND (NEW."startedCalls" IS DISTINCT FROM OLD."startedCalls"
+    OR NEW."committedWorstCaseCents" IS DISTINCT FROM OLD."committedWorstCaseCents"
+    OR NEW.status IN ('APPROVED','RUNNING')
+    OR (NEW.status IS DISTINCT FROM OLD.status
+      AND NOT (OLD.status IN ('APPROVED','RUNNING') AND NEW.status='STOPPED')))
+  THEN RAISE EXCEPTION 'RD05 stopped experiment cannot renew approval or commitment' USING ERRCODE='23514'; END IF;
   IF NEW."startedCalls" NOT BETWEEN 0 AND 20 OR NEW."committedWorstCaseCents"<>3*NEW."startedCalls" THEN
     RAISE EXCEPTION 'RD05 approval cap/counter invalid' USING ERRCODE='23514';
   END IF;
@@ -234,8 +291,13 @@ CREATE TRIGGER rd05_source_approval_guard BEFORE INSERT OR UPDATE ON "ResearchPe
 CREATE FUNCTION rd05_authorization_fresh() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
 BEGIN
   IF EXISTS (SELECT 1 FROM public."ResearchSourceExperimentStop" s WHERE s."experimentId"=NEW."experimentId")
-    OR EXISTS (SELECT 1 FROM public."ResearchPersonSourceJob" j JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=j."campaignId" WHERE a."experimentId"=NEW."experimentId" AND
-      (j.attempts<>0 OR j."spendReservationId" IS NOT NULL OR j.status<>'QUEUED'))
+    OR public.rd05_experiment_fresh(NEW."experimentId") IS NOT TRUE
+    OR EXISTS (
+      SELECT 1 FROM public."ResearchPersonSourceApproval" p
+      JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=p."campaignId"
+      WHERE a."experimentId"=NEW."experimentId"
+        AND (p.status<>'APPROVED' OR p."startedCalls"<>0 OR p."committedWorstCaseCents"<>0)
+    )
   THEN RAISE EXCEPTION 'RD05 authorization must be fresh and not stopped' USING ERRCODE='23514'; END IF;
   RETURN NEW;
 END $$;
@@ -264,11 +326,8 @@ BEGIN
   SELECT * INTO auth FROM public."ResearchSourceExperimentAuthorization" WHERE "experimentId"=eid;
   IF NOT FOUND THEN
     IF n<>0 THEN RAISE EXCEPTION 'RD05 approval without aggregate authorization' USING ERRCODE='23514'; END IF;
-    IF EXISTS (SELECT 1 FROM public."ResearchPersonSourceJob" j JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=j."campaignId" WHERE a."experimentId"=eid AND (j.attempts<>0 OR j."spendReservationId" IS NOT NULL OR j.status<>'QUEUED'))
-    THEN RAISE EXCEPTION 'RD05 unauthorized job progress' USING ERRCODE='23514'; END IF;
-    IF EXISTS (SELECT 1 FROM public."ResearchCampaignObservation" o WHERE o."sourceExperimentId"=eid AND
-      (o."candidateId" IS NOT NULL OR o."personSourceUrl" IS NOT NULL OR o."groundingResolvedUrl" IS NOT NULL OR o."groundingProvenance" IS NOT NULL OR o."groundingStatus"<>'UNCHECKED' OR o."emailTriageStatus"<>'UNCHECKED' OR o."emailTriageEmail" IS NOT NULL OR o."emailTriageDigest" IS NOT NULL OR o."emailTriageCode" IS NOT NULL OR o."emailTriageAt" IS NOT NULL OR o."personSourceProvenance" IS NOT NULL OR o."personSourceVerifiedAt" IS NOT NULL OR o.status<>'UNVERIFIED'))
-    THEN RAISE EXCEPTION 'RD05 unauthorized observation progress' USING ERRCODE='23514'; END IF;
+    IF public.rd05_experiment_fresh(eid) IS NOT TRUE
+    THEN RAISE EXCEPTION 'RD05 unauthorized job or observation progress' USING ERRCODE='23514'; END IF;
     RETURN;
   END IF;
   IF n<>2 OR EXISTS (
@@ -281,6 +340,15 @@ BEGIN
       OR (a.arm='ALLOCATION_V1' AND (p.id<>auth."treatmentApprovalId" OR p."allocationPolicyVersion" IS DISTINCT FROM 'ai98-source-allocation-v1' OR p."allocationPolicyDigest" IS NULL))
     )
   ) THEN RAISE EXCEPTION 'RD05 authorization/arm approval mismatch' USING ERRCODE='23514'; END IF;
+  -- A stop row alone is insufficient: both approvals must be non-active
+  -- at the deferred boundary. Already-terminal arms keep their status.
+  IF EXISTS (SELECT 1 FROM public."ResearchSourceExperimentStop" s WHERE s."experimentId"=eid)
+    AND EXISTS (
+      SELECT 1 FROM public."ResearchPersonSourceApproval" p
+      JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=p."campaignId"
+      WHERE a."experimentId"=eid AND p.status IN ('APPROVED','RUNNING')
+    )
+  THEN RAISE EXCEPTION 'RD05 stop requires both approvals terminal' USING ERRCODE='23514'; END IF;
 END $$;
 CREATE FUNCTION rd05_deferred_manifest() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
 DECLARE eid text;
@@ -292,12 +360,21 @@ BEGIN
     SELECT "sourceExperimentId" INTO eid FROM public."ResearchCampaign" WHERE id=NEW."campaignId";
   ELSE eid:=NEW."experimentId";
   END IF;
-  PERFORM public.rd05_assert_complete(eid); RETURN NULL;
+  PERFORM public.rd05_assert_complete(eid);
+  IF TG_TABLE_NAME='ResearchSourceExperimentAuthorization' AND (
+    public.rd05_experiment_fresh(eid) IS NOT TRUE OR EXISTS (
+      SELECT 1 FROM public."ResearchPersonSourceApproval" p
+      JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=p."campaignId"
+      WHERE a."experimentId"=eid AND
+        (p.status<>'APPROVED' OR p."startedCalls"<>0 OR p."committedWorstCaseCents"<>0)
+    )
+  ) THEN RAISE EXCEPTION 'RD05 authorization transaction must remain fresh' USING ERRCODE='23514'; END IF;
+  RETURN NULL;
 END $$;
 DO $$
 DECLARE t text;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['ResearchSourceExperiment','ResearchSourceExperimentCohortItem','ResearchSourceExperimentArm','ResearchSourceExperimentAuthorization','ResearchCampaign','ResearchCampaignObservation','ResearchPersonSourceJob','ResearchPersonSourceApproval'] LOOP
+  FOREACH t IN ARRAY ARRAY['ResearchSourceExperiment','ResearchSourceExperimentCohortItem','ResearchSourceExperimentArm','ResearchSourceExperimentAuthorization','ResearchSourceExperimentStop','ResearchCampaign','ResearchCampaignObservation','ResearchPersonSourceJob','ResearchPersonSourceApproval'] LOOP
     EXECUTE format('CREATE CONSTRAINT TRIGGER rd05_manifest_complete AFTER INSERT OR UPDATE ON public.%I DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.rd05_deferred_manifest()',t);
   END LOOP;
 END $$;
@@ -305,4 +382,4 @@ END $$;
 -- Existing owner-only DDL and trigger protections from Slice A remain.
 -- Candidate is not the final runtime ACL: no app privileges are granted.
 REVOKE ALL ON "ResearchSourceExperiment","ResearchSourceExperimentCohortItem","ResearchSourceExperimentArm","ResearchSourceExperimentAuthorization","ResearchSourceExperimentStop" FROM PUBLIC;
-REVOKE ALL ON FUNCTION rd05_immutable_binding(),rd05_campaign_guard(),rd05_no_discovery_child(),rd05_observation_guard(),rd05_job_guard(),rd05_source_approval_guard(),rd05_authorization_fresh(),rd05_assert_complete(text),rd05_deferred_manifest() FROM PUBLIC;
+REVOKE ALL ON FUNCTION rd05_observation_fresh(public."ResearchCampaignObservation"),rd05_job_fresh(public."ResearchPersonSourceJob"),rd05_experiment_fresh(text),rd05_immutable_binding(),rd05_campaign_guard(),rd05_no_discovery_child(),rd05_observation_guard(),rd05_job_guard(),rd05_source_approval_guard(),rd05_authorization_fresh(),rd05_assert_complete(text),rd05_deferred_manifest() FROM PUBLIC;
