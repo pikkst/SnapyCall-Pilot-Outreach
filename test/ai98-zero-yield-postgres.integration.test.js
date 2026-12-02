@@ -1151,9 +1151,9 @@ integrationTest("enrolled quality stop is rechecked inside the claim transaction
   assert.deepEqual(await counts(db,scope),before);
   assert.equal((await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}})).status,"PARTIAL");
 });
-integrationTest("enrolled incomplete history, missing/duplicate reservation and membership mutation fail before spend",async db=>{
-  for(const corruption of ["missing-job","missing-reservation","missing-ledger-row","duplicate-reservation","cross-campaign-duplicate","wrong-amount","wrong-scope","missing-audit","missing-settlement","duplicate-reserve-event","duplicate-settlement-event",
+for(const corruption of ["missing-job","missing-reservation","missing-ledger-row","duplicate-reservation","cross-campaign-duplicate","wrong-amount","wrong-scope","missing-audit","missing-settlement","duplicate-reserve-event","duplicate-settlement-event",
     "foreign-scope-duplicate-event","wrong-settlement-reservation","wrong-settlement-cycle","counter-drift","cycle-membership"]){
+  integrationTest("enrolled corrupted history: "+corruption,async db=>{
     const scope=await fixture(db,{enrolled:true,freshCount:6,callCap:corruption==="cycle-membership"?1:6,fullCallCap:6});
     await ownerBudget(db,scope);
     const first=await claim(db,scope); await settleFixture(db,first);
@@ -1164,12 +1164,44 @@ integrationTest("enrolled incomplete history, missing/duplicate reservation and 
       await db.researchPersonSourceJob.update({where:{id:first.jobId},data:{spendReservationId:null}});
     }else if(corruption==="missing-ledger-row"){
       await db.researchSpendReservation.delete({where:{id:first.reservationId}});
-    }else if(corruption==="duplicate-reservation"){
-      const second=await claim(db,scope); await settleFixture(db,second);
-      await db.researchPersonSourceJob.update({where:{id:second.jobId},data:{spendReservationId:first.reservationId}});
-    }else if(corruption==="cross-campaign-duplicate"){
-      const foreign=await fixture(db,{freshCount:1});
-      await db.researchPersonSourceJob.updateMany({where:{campaignId:foreign.campaignId},data:{spendReservationId:first.reservationId}});
+    }else if(corruption==="duplicate-reservation" || corruption==="cross-campaign-duplicate"){
+      let target;
+      if(corruption==="duplicate-reservation"){
+        const second=await claim(db,scope); await settleFixture(db,second);
+        target=await db.researchPersonSourceJob.findUnique({where:{id:second.jobId}});
+      }else{
+        const foreign=await fixture(db,{freshCount:1});
+        target=await db.researchPersonSourceJob.findFirst({where:{campaignId:foreign.campaignId}});
+      }
+      assert.ok(target);
+      const before=await counts(db,scope);
+      const duplicate=client=>client.researchPersonSourceJob.update({
+        where:{id:target.id},data:{spendReservationId:first.reservationId},
+      });
+      const uniqueViolation=e=>e?.code==="P2002" &&
+        Array.isArray(e.meta?.target) && e.meta.target.includes("spendReservationId");
+      // The historical reservation migration already enforces global uniqueness.
+      await assert.rejects(duplicate(db),uniqueViolation);
+      assert.equal((await db.researchPersonSourceJob.findUnique({where:{id:target.id}})).spendReservationId,target.spendReservationId);
+      assert.deepEqual(await counts(db,scope),before);
+      // Exercise defence in depth only in a rollback-only disposable owner
+      // transaction, modelling corruption if the historical index is absent.
+      // Keep canonical locks, history reads and blocked worker transports real.
+      await assert.rejects(db.$transaction(async tx=>{
+        await tx.$executeRawUnsafe('DROP INDEX "ResearchPersonSourceJob_spendReservationId_key"');
+        await duplicate(tx);
+        const nested=new Proxy(tx,{get(object,key){
+          if(key==="$transaction")return fn=>fn(tx);
+          const value=object[key];return typeof value==="function"?value.bind(object):value;
+        }});
+        await assertBlockedWorker(nested,scope,"SOURCE_ALLOCATION_HISTORY_INVALID");
+        throw Error("ROLLBACK_DUPLICATE_RESERVATION_FIXTURE");
+      },{timeout:15000}),/ROLLBACK_DUPLICATE_RESERVATION_FIXTURE/);
+      // The DDL and corrupt row must both have rolled back.
+      await assert.rejects(duplicate(db),uniqueViolation);
+      assert.equal((await db.researchPersonSourceJob.findUnique({where:{id:target.id}})).spendReservationId,target.spendReservationId);
+      assert.deepEqual(await counts(db,scope),before);
+      return;
     }else if(corruption==="wrong-amount"){
       await db.researchSpendReservation.update({where:{id:first.reservationId},data:{reservedCents:price.worstCaseCents+1}});
     }else if(corruption==="wrong-scope"){
@@ -1201,8 +1233,8 @@ integrationTest("enrolled incomplete history, missing/duplicate reservation and 
       await db.researchPersonSourceJob.update({where:{id:j.id},data:{cycleIndex:0}});
     }
     await assertBlockedWorker(db,scope,"SOURCE_ALLOCATION_HISTORY_INVALID");
-  }
-});
+  });
+}
 integrationTest("enrolled parent digest, mixed enrollment, unknown version and tampering reject with zero dispatch",async db=>{
   const scope=await fixture(db,{enrolled:true,freshCount:3});
   await ownerBudget(db,scope);
