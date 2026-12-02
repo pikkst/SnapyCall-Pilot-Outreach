@@ -172,14 +172,18 @@ END $$;
 CREATE TRIGGER rd05_observation_guard BEFORE INSERT OR UPDATE OR DELETE ON "ResearchCampaignObservation" FOR EACH ROW EXECUTE FUNCTION rd05_observation_guard();
 
 CREATE FUNCTION rd05_job_guard() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
-DECLARE kind text; admitted_reason text;
+DECLARE kind text; old_kind text; admitted_reason text;
 BEGIN
   IF TG_OP='DELETE' THEN
     IF EXISTS (SELECT 1 FROM public."ResearchCampaign" c WHERE c.id=OLD."campaignId" AND c."admissionKind"='FIXED_COHORT_SOURCE_ONLY_V1')
     THEN RAISE EXCEPTION 'RD05 job immutable' USING ERRCODE='23514'; END IF; RETURN OLD;
   END IF;
   SELECT c."admissionKind" INTO kind FROM public."ResearchCampaign" c WHERE c.id=NEW."campaignId";
-  IF TG_OP='UPDATE' AND EXISTS (SELECT 1 FROM public."ResearchCampaign" c WHERE c.id=OLD."campaignId" AND c."admissionKind"='FIXED_COHORT_SOURCE_ONLY_V1')
+  IF TG_OP='UPDATE' THEN
+    SELECT c."admissionKind" INTO old_kind FROM public."ResearchCampaign" c WHERE c.id=OLD."campaignId";
+    IF kind IS DISTINCT FROM old_kind THEN RAISE EXCEPTION 'RD05 job origin immutable' USING ERRCODE='23514'; END IF;
+  END IF;
+  IF TG_OP='UPDATE' AND old_kind='FIXED_COHORT_SOURCE_ONLY_V1'
      AND ROW(OLD.id,OLD."campaignId",OLD."observationId",OLD."evidenceFingerprint",OLD.reason,OLD."cycleIndex")
          IS DISTINCT FROM ROW(NEW.id,NEW."campaignId",NEW."observationId",NEW."evidenceFingerprint",NEW.reason,NEW."cycleIndex")
   THEN RAISE EXCEPTION 'RD05 job binding immutable' USING ERRCODE='23514'; END IF;
@@ -198,8 +202,18 @@ BEGIN
 END $$;
 CREATE TRIGGER rd05_job_guard BEFORE INSERT OR UPDATE OR DELETE ON "ResearchPersonSourceJob" FOR EACH ROW EXECUTE FUNCTION rd05_job_guard();
 
+CREATE FUNCTION rd05_authorization_fresh() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $
+BEGIN
+  IF EXISTS (SELECT 1 FROM public."ResearchSourceExperimentStop" s WHERE s."experimentId"=NEW."experimentId")
+    OR EXISTS (SELECT 1 FROM public."ResearchPersonSourceJob" j JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=j."campaignId" WHERE a."experimentId"=NEW."experimentId" AND
+      (j.attempts<>0 OR j."spendReservationId" IS NOT NULL OR j.status<>'QUEUED'))
+  THEN RAISE EXCEPTION 'RD05 authorization must be fresh and not stopped' USING ERRCODE='23514'; END IF;
+  RETURN NEW;
+END $;
+CREATE TRIGGER rd05_authorization_fresh BEFORE INSERT ON "ResearchSourceExperimentAuthorization" FOR EACH ROW EXECUTE FUNCTION rd05_authorization_fresh();
+
 CREATE FUNCTION rd05_assert_complete(eid text) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
-DECLARE a record; e record; auth record; n int;
+DECLARE arm_row record; e record; auth record; n int;
 BEGIN
   IF eid IS NULL THEN RETURN; END IF;
   SELECT * INTO e FROM public."ResearchSourceExperiment" WHERE id=eid;
@@ -208,13 +222,13 @@ BEGIN
     OR (SELECT count(*) FROM public."ResearchSourceExperimentArm" WHERE "experimentId"=eid)<>2
     OR (SELECT count(*) FROM public."ResearchCampaign" WHERE "sourceExperimentId"=eid)<>2
   THEN RAISE EXCEPTION 'RD05 incomplete cohort/arm manifest' USING ERRCODE='23514'; END IF;
-  FOR a IN SELECT * FROM public."ResearchSourceExperimentArm" WHERE "experimentId"=eid LOOP
-    IF (SELECT count(*) FROM public."ResearchCampaignObservation" WHERE "campaignId"=a."campaignId" AND "sourceExperimentId"=eid)<>30
-       OR (SELECT count(*) FROM public."ResearchPersonSourceJob" WHERE "campaignId"=a."campaignId")<>30
-       OR EXISTS (SELECT 1 FROM public."ResearchCampaignTask" WHERE "campaignId"=a."campaignId")
-       OR EXISTS (SELECT 1 FROM public."ResearchCampaignRun" WHERE "campaignId"=a."campaignId")
-       OR EXISTS (SELECT 1 FROM public."ResearchFullRun" WHERE "campaignId"=a."campaignId")
-       OR EXISTS (SELECT 1 FROM public."ResearchPersonSourceCycle" WHERE "campaignId"=a."campaignId")
+  FOR arm_row IN SELECT * FROM public."ResearchSourceExperimentArm" WHERE "experimentId"=eid LOOP
+    IF (SELECT count(*) FROM public."ResearchCampaignObservation" WHERE "campaignId"=arm_row."campaignId" AND "sourceExperimentId"=eid)<>30
+       OR (SELECT count(*) FROM public."ResearchPersonSourceJob" WHERE "campaignId"=arm_row."campaignId")<>30
+       OR EXISTS (SELECT 1 FROM public."ResearchCampaignTask" WHERE "campaignId"=arm_row."campaignId")
+       OR EXISTS (SELECT 1 FROM public."ResearchCampaignRun" WHERE "campaignId"=arm_row."campaignId")
+       OR EXISTS (SELECT 1 FROM public."ResearchFullRun" WHERE "campaignId"=arm_row."campaignId")
+       OR EXISTS (SELECT 1 FROM public."ResearchPersonSourceCycle" WHERE "campaignId"=arm_row."campaignId")
     THEN RAISE EXCEPTION 'RD05 incomplete arm or forbidden discovery history' USING ERRCODE='23514'; END IF;
   END LOOP;
   SELECT count(*) INTO n FROM public."ResearchPersonSourceApproval" p JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=p."campaignId" WHERE a."experimentId"=eid;
@@ -223,6 +237,9 @@ BEGIN
     IF n<>0 THEN RAISE EXCEPTION 'RD05 approval without aggregate authorization' USING ERRCODE='23514'; END IF;
     IF EXISTS (SELECT 1 FROM public."ResearchPersonSourceJob" j JOIN public."ResearchSourceExperimentArm" a ON a."campaignId"=j."campaignId" WHERE a."experimentId"=eid AND (j.attempts<>0 OR j."spendReservationId" IS NOT NULL OR j.status<>'QUEUED'))
     THEN RAISE EXCEPTION 'RD05 unauthorized job progress' USING ERRCODE='23514'; END IF;
+    IF EXISTS (SELECT 1 FROM public."ResearchCampaignObservation" o WHERE o."sourceExperimentId"=eid AND
+      (o."candidateId" IS NOT NULL OR o."personSourceUrl" IS NOT NULL OR o."groundingResolvedUrl" IS NOT NULL OR o."groundingProvenance" IS NOT NULL OR o."groundingStatus"<>'UNCHECKED' OR o."emailTriageStatus"<>'UNCHECKED' OR o."emailTriageEmail" IS NOT NULL OR o."emailTriageDigest" IS NOT NULL OR o.status<>'UNVERIFIED'))
+    THEN RAISE EXCEPTION 'RD05 unauthorized observation progress' USING ERRCODE='23514'; END IF;
     RETURN;
   END IF;
   IF n<>2 OR EXISTS (
@@ -259,4 +276,4 @@ END $$;
 -- Existing owner-only DDL and trigger protections from Slice A remain.
 -- Candidate is not the final runtime ACL: no app privileges are granted.
 REVOKE ALL ON "ResearchSourceExperiment","ResearchSourceExperimentCohortItem","ResearchSourceExperimentArm","ResearchSourceExperimentAuthorization","ResearchSourceExperimentStop" FROM PUBLIC;
-REVOKE ALL ON FUNCTION rd05_immutable_binding(),rd05_campaign_guard(),rd05_no_discovery_child(),rd05_observation_guard(),rd05_job_guard(),rd05_assert_complete(text),rd05_deferred_manifest() FROM PUBLIC;
+REVOKE ALL ON FUNCTION rd05_immutable_binding(),rd05_campaign_guard(),rd05_no_discovery_child(),rd05_observation_guard(),rd05_job_guard(),rd05_authorization_fresh(),rd05_assert_complete(text),rd05_deferred_manifest() FROM PUBLIC;
