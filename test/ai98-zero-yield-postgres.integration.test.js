@@ -712,6 +712,12 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
       workspaceId:scope.workspaceId,ownerId:scope.ownerId,idempotencyKey:"runtime-fresh-"+randomUUID(),
       query:"synthetic runtime fresh",targetCount:100,planVersion:"ai98-db-test",status:"QUEUED",
     }});
+    const standaloneCampaign=await tx.researchCampaign.create({data:{
+      workspaceId:scope.workspaceId,ownerId:scope.ownerId,idempotencyKey:"standalone-policy-"+randomUUID(),
+      query:"synthetic standalone policy",targetCount:100,planVersion:"ai98-db-test",status:"PARTIAL",
+    }});
+    const standalone={...newFirst,id:randomUUID(),campaignId:standaloneCampaign.id,allocationPolicyVersion:VERSION};
+    standalone.allocationPolicyDigest=policyDigest(standalone,null);
     await asRuntime(async()=>{
       const [identity]=await tx.$queryRaw`SELECT current_user::text AS role`;
       assert.equal(identity.role,"ai98_runtime_fixture");
@@ -736,6 +742,15 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
       await insert("ResearchPersonSourceApproval",{...newFirst,id:randomUUID(),campaignId:runtimeFresh.id,allocationPolicyVersion:null,allocationPolicyDigest:null});
       await insert("ResearchPersonSourceCycle",{...newCycle,id:randomUUID(),campaignId:runtimeFresh.id,allocationPolicyVersion:null,allocationPolicyDigest:null});
       assert.equal((await row("ResearchPersonSourceApproval",runtimeFresh.id)).allocationPolicyVersion,null);
+      await insert("ResearchPersonSourceApproval",standalone);
+      assert.equal(readProposedPolicy(await row("ResearchPersonSourceApproval",standaloneCampaign.id)),"ENROLLED");
+      const lateCharter={...newFull,id:randomUUID(),campaignId:standaloneCampaign.id,allocationPolicyVersion:VERSION};
+      lateCharter.allocationPolicyDigest=charterDigest(lateCharter);
+      await denied(()=>insert("ResearchFullRun",lateCharter),"23514");
+      await denied(()=>insert("ResearchFullRun",{...lateCharter,allocationPolicyVersion:null,allocationPolicyDigest:null}),"23514");
+      const orphanCycle={...newCycle,id:randomUUID(),campaignId:standaloneCampaign.id,allocationPolicyVersion:VERSION};
+      orphanCycle.allocationPolicyDigest=cycleDigest(orphanCycle,standalone.allocationPolicyDigest,null);
+      await denied(()=>insert("ResearchPersonSourceCycle",orphanCycle),"23514");
       const legacyCampaign=await tx.researchCampaign.findUnique({where:{id:legacy.campaignId}});
       assert.ok(legacyCampaign);
       await tx.$executeRaw`UPDATE "ResearchFullRun" SET "status"='SOURCE_RUNNING' WHERE "campaignId"=${freshCampaign.id}`;
@@ -757,9 +772,9 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
       // repeating an otherwise valid continuation reaches its unique key.
       await denied(()=>insert("ResearchPersonSourceApproval",{...first,id:randomUUID()}),"23514");
       await denied(()=>insert("ResearchPersonSourceCycle",{...cycle,id:randomUUID()}),"23505");
-      // An enrolled standalone approval may not later gain a charter.
-      // Scope/parent checks use the same campaign lock as canonical admission.
+      // Foreign scope cannot be used to bind a new policy to legacy history.
       await denied(()=>insert("ResearchFullRun",{...full,id:randomUUID(),campaignId:legacy.campaignId}),"23514");
+      await denied(()=>tx.$executeRawUnsafe('DELETE FROM "ResearchPersonSourceApproval" WHERE "campaignId"=$1',standaloneCampaign.id),"23514");
       assert.equal(chainValid(await row("ResearchFullRun",freshCampaign.id),
         await row("ResearchPersonSourceApproval",freshCampaign.id),
         await row("ResearchPersonSourceCycle",freshCampaign.id)),true);
