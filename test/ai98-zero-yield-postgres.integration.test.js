@@ -6,6 +6,9 @@ import assert from "node:assert/strict";
 import { PrismaClient } from "@prisma/client";
 import { randomUUID, createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./helpers/audit-postgres-target.js";
 import { stopFullRunSourceOnZeroYield } from "../server/research-full-run-stages.js";
 import { claimPersonSourceJob, finishPersonSourceJob } from "../server/research-person-source-executor.js";
@@ -678,4 +681,44 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
   },{timeout:20000}),/ROLLBACK_FULL_POLICY_DDL/);
   assert.equal((await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}})).jobSnapshotHash,existingFirst.jobSnapshotHash);
   assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),baselineReservations);
+});
+
+
+integrationTest("committed claim survives actual worker process exit and restart without replay", async db=>{
+  const scope=await fixture(db,{freshCount:2});
+  await ownerBudget(db,scope);
+  const childSource = `
+    import { PrismaClient } from "@prisma/client";
+    import { writeSync } from "node:fs";
+    import { mock } from "node:test";
+    import { REVIEWED_RESEARCH_TIME } from "./test/helpers/reviewed-research-clock.js";
+    import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./test/helpers/audit-postgres-target.js";
+    import { claimPersonSourceJob } from "./server/research-person-source-executor.js";
+    assertAuditFixtureUrls();
+    mock.timers.enable({ apis:["Date"], now: REVIEWED_RESEARCH_TIME });
+    const db = new PrismaClient();
+    const reader = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
+    try { await verifyAuditFixtureConnections(db, reader); }
+    finally { await reader.$disconnect(); }
+    const scope = JSON.parse(process.argv[1]);
+    const result = await claimPersonSourceJob(db, {
+      ...scope, provider:"gemini", model:"gemini-3-flash-preview"
+    });
+    writeSync(1, JSON.stringify({ status:result.status, code:result.code ?? null }));
+    // Exit after the real transaction committed, before settlement or any
+    // provider dispatch. Intentionally omit the graceful client disconnect.
+    process.exit(0);
+  `;
+  const startWorker=async()=>{
+    const result=await promisify(execFile)(process.execPath,[
+      "--input-type=module","-e",childSource,JSON.stringify(scope)
+    ],{cwd:fileURLToPath(new URL("../",import.meta.url)),timeout:15000});
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(await startWorker(),{status:"CLAIMED",code:null});
+  assert.deepEqual(await counts(db,scope),one);
+  assert.deepEqual(await startWorker(),{status:"BLOCKED",code:"SOURCE_JOB_UNSETTLED"});
+  assert.deepEqual(await counts(db,scope),one);
+  const reservation=await db.researchSpendReservation.findFirst({where:{ownerId:scope.ownerId}});
+  assert.equal(reservation.status,"RESERVED");
 });
