@@ -1615,21 +1615,32 @@ test("named-source compaction skips earlier compound-name collisions and retains
   const retained = wide.manifest.records.find(record => record.sourceId === target.sourceId);
   assert.ok(retained.excerpt.includes("Synthetic Avery — professional contact."));
   assert.ok(!retained.excerpt.includes("Synthetic Avery-Smith"));
-  const one = makeManifest([{ ...target, excerpt: target.excerpt.slice(-60) }]);
-  const onePayload = buildGemini3TextOnlyPayload({
-    ...common, manifest: one, maxInputTokens: 16_384,
-  });
-  const cap = Buffer.byteLength(JSON.stringify(onePayload), "utf8") + 256;
-  const compact = fitGemini3RetrievalEvidence({ ...common, maxInputTokens: cap });
-  assert.equal(compact.manifest.records.length, 1);
-  const selected = compact.manifest.records[0];
-  assert.equal(selected.sourceId, target.sourceId);
-  assert.equal(selected.url, target.url);
-  assert.ok(selected.excerpt.includes("Synthetic Avery — professional contact."));
-  assert.ok(target.excerpt.includes(selected.excerpt));
-  assert.equal(normalizeBoundedRetrievalEvidence({
-    text: '{"candidates":[]}', manifest: compact.manifest, limit: 3,
-  }).manifestDigest, compact.manifest.digest);
-  assert.deepEqual(fitGemini3RetrievalEvidence({ ...common, maxInputTokens: cap }), compact);
+  // Both caps force a subset. At 60 characters the established centered
+  // window guarantees the complete name, not the entire trailing phrase.
+  // At 120 characters the full fixture contact phrase also fits.
+  for (const excerptChars of [60, 120]) {
+    const one = makeManifest([{ ...target, excerpt: target.excerpt.slice(-excerptChars) }]);
+    const onePayload = buildGemini3TextOnlyPayload({
+      ...common, manifest: one, maxInputTokens: 16_384,
+    });
+    const cap = Buffer.byteLength(JSON.stringify(onePayload), "utf8") + 256;
+    const compact = fitGemini3RetrievalEvidence({ ...common, maxInputTokens: cap });
+    assert.equal(compact.manifest.records.length, 1);
+    const selected = compact.manifest.records[0];
+    assert.equal(selected.sourceId, target.sourceId);
+    assert.equal(selected.url, target.url);
+    assert.ok(selected.excerpt.includes("Synthetic Avery — professional"));
+    if (excerptChars === 120) {
+      assert.ok(selected.excerpt.includes("Synthetic Avery — professional contact."));
+    }
+    assert.ok(!selected.excerpt.includes("Synthetic Avery-Smith"));
+    assert.ok(selected.excerpt.length <= excerptChars);
+    assert.ok(target.excerpt.includes(selected.excerpt));
+    assert.ok(Buffer.byteLength(JSON.stringify(compact.payload), "utf8") + 256 <= cap);
+    assert.equal(normalizeBoundedRetrievalEvidence({
+      text: '{"candidates":[]}', manifest: compact.manifest, limit: 3,
+    }).manifestDigest, compact.manifest.digest);
+    assert.deepEqual(fitGemini3RetrievalEvidence({ ...common, maxInputTokens: cap }), compact);
+  }
   assert.equal(JSON.stringify(manifest), original, "Original manifest stays immutable");
 });
