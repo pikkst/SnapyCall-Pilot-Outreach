@@ -45,7 +45,11 @@ permissions:
 jobs:
   postgres-integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        migration: [clean-start, upgrade]
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17
@@ -65,19 +69,77 @@ jobs:
       DIRECT_URL: postgresql://test:test@localhost:5432/snapycall_ci?schema=public
       AUDIT_DATABASE_URL: postgresql://audit_reader:audit_reader@localhost:5432/snapycall_ci?schema=public
       AI98_TEST_POSTGRES: isolated-ci
+      AI98_RUNTIME_DATABASE_URL: postgresql://ai98_runtime_login:fixture_only@localhost:5432/snapycall_ci?schema=public
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
       - run: npm ci
-      - run: npx prisma generate
-      - run: npx prisma migrate deploy
+      - name: Apply exact baseline for upgrade
+        if: matrix.migration == 'upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ai98-baseline"
+          git archive 9b38c32a7918410f1e8f48ea659decce3750ceee prisma | tar -x -C "$RUNNER_TEMP/ai98-baseline"
+          npx prisma migrate deploy --schema "$RUNNER_TEMP/ai98-baseline/prisma/schema.prisma"
+          cp "$RUNNER_TEMP/ai98-baseline/prisma/schema.prisma" prisma/ai98-baseline.prisma
+          npx prisma generate --schema prisma/ai98-baseline.prisma
+          rm prisma/ai98-baseline.prisma
+      - name: Canonical clean-start
+        if: matrix.migration == 'clean-start'
+        run: npx prisma migrate deploy
       - name: Create restricted audit role
         run: |
           PGPASSWORD=test psql -h localhost -U test -d snapycall_ci -v ON_ERROR_STOP=1 -c "CREATE ROLE audit_reader LOGIN PASSWORD 'audit_reader' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
           PGPASSWORD=test psql -h localhost -U test -d snapycall_ci -v ON_ERROR_STOP=1 -c "GRANT CONNECT ON DATABASE snapycall_ci TO audit_reader; GRANT USAGE ON SCHEMA public TO audit_reader; GRANT SELECT ON TABLE \"public\".\"PartnerMembership\", \"public\".\"PartnerUser\", \"public\".\"ResearchCampaign\", \"public\".\"ResearchCampaignObservation\", \"public\".\"ResearchPersonSourceJob\", \"public\".\"ResearchSpendReservation\", \"public\".\"AuditEvent\", \"public\".\"ResearchCampaignTask\", \"public\".\"ResearchCampaignRun\", \"public\".\"ResearchFullRun\", \"public\".\"ResearchContactBatch\", \"public\".\"ResearchContactBatchItem\" TO audit_reader; ALTER ROLE audit_reader SET statement_timeout = '30s'; ALTER ROLE audit_reader SET lock_timeout = '5s'; ALTER ROLE audit_reader SET idle_in_transaction_session_timeout = '60s'"
+      - name: Seed active and terminal fixtures using baseline Prisma client
+        if: matrix.migration == 'upgrade'
+        env:
+          AI98_UPGRADE_PHASE: seed
+        run: node --test --test-name-pattern="seed exact baseline" test/ai98-zero-yield-postgres.integration.test.js
+      - name: Prove canonical migration atomicity before upgrade
+        if: matrix.migration == 'upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PGPASSWORD=test
+          db=(psql -X -h localhost -U test -d snapycall_ci -v ON_ERROR_STOP=1)
+          migration="prisma/migrations/20261202163000_ai98_allocation_policy_enrollment/migration.sql"
+          sed '/^COMMIT;$/i SELECT 1/0;' "$migration" > "$RUNNER_TEMP/ai98-rollback.sql"
+          if "${db[@]}" -f "$RUNNER_TEMP/ai98-rollback.sql" > "$RUNNER_TEMP/ai98-rollback.log" 2>&1; then
+            echo "Expected injected transaction failure"; exit 1
+          fi
+          grep -F 'division by zero' "$RUNNER_TEMP/ai98-rollback.log"
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND column_name IN ('allocationPolicyVersion','allocationPolicyDigest')")" = 0
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM pg_proc WHERE proname LIKE 'ai98_guard_allocation_%'")" = 0
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'ai98_%_allocation_%'")" = 0
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM \"_prisma_migrations\" WHERE migration_name='20261202163000_ai98_allocation_policy_enrollment'")" = 0
+          echo "Injected post-DDL failure rolled back canonical migration"
+      - name: Canonical upgrade
+        if: matrix.migration == 'upgrade'
+        run: npx prisma migrate deploy
+      - run: npx prisma validate
+      - run: npx prisma generate
+      - run: npx prisma migrate status
+      - name: Create independent restricted runtime login
+        run: |
+          PGPASSWORD=test psql -h localhost -U test -d snapycall_ci -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE ai98_runtime_login LOGIN PASSWORD 'fixture_only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+          GRANT CONNECT ON DATABASE snapycall_ci TO ai98_runtime_login;
+          GRANT USAGE ON SCHEMA public TO ai98_runtime_login;
+          GRANT SELECT, INSERT, UPDATE ON "ResearchFullRun", "ResearchPersonSourceApproval", "ResearchPersonSourceCycle" TO ai98_runtime_login;
+          GRANT SELECT, UPDATE ON "ResearchCampaign" TO ai98_runtime_login;
+          SQL
+      - name: Verify upgraded baseline fixtures
+        if: matrix.migration == 'upgrade'
+        env:
+          AI98_UPGRADE_PHASE: verify
+        run: node --test --test-name-pattern="upgrade preserves exact legacy" test/ai98-zero-yield-postgres.integration.test.js
       # Privilege regression tests temporarily modify the same audit role.
       # Serialize files so a legitimate reader cannot race with those grants.
       - run: node --test --test-concurrency=1 test/ai98-zero-yield-postgres.integration.test.js test/research-funnel-snapshot-loader.postgres.integration.test.js test/research-funnel-audit.e2e.integration.test.js test/research-funnel-audit-synthetic-rehearsal.postgres.integration.test.js

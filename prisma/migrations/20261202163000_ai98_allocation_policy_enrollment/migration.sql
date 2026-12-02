@@ -1,5 +1,9 @@
--- PROPOSAL ONLY: outside prisma/migrations. Do not execute against shared DB.
--- The feasibility test applies these statements inside a rolled-back CI transaction.
+-- AI98 / PR #209: accepted candidate at 6db4f0bcf8ff74db9931bd9a1236fcdadc8be126
+-- Original Git blob: 8934d40bf7b4612269d71295b0a957ea24f74e54
+-- Transaction wrapper only; accepted SQL statements below are unchanged.
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 -- statement
 ALTER TABLE "ResearchFullRun"
   ADD COLUMN "allocationPolicyVersion" TEXT,
@@ -166,3 +170,4 @@ BEFORE INSERT ON "ResearchPersonSourceCycle" FOR EACH ROW EXECUTE FUNCTION "ai98
 REVOKE DELETE, TRUNCATE, TRIGGER ON TABLE "ResearchFullRun", "ResearchPersonSourceApproval", "ResearchPersonSourceCycle" FROM PUBLIC;
 -- statement
 REVOKE ALL ON FUNCTION "ai98_guard_allocation_policy_v1"(), "ai98_guard_allocation_history_removal_v1"(), "ai98_guard_allocation_lineage_insert_v1"() FROM PUBLIC;
+COMMIT;

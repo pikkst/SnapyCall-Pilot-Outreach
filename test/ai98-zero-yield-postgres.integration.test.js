@@ -5,7 +5,8 @@ useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { PrismaClient } from "@prisma/client";
 import { randomUUID, createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -541,9 +542,8 @@ integrationTest("incomplete frozen manifest and continuation membership tamperin
   assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),1);
 });
 
-// Proposal-only policy encoding. This deliberately does not enter a runtime
-// import or dispatch path. A rolled-back DDL rehearsal verifies nullable
-// columns and persisted digest validation before any production integration.
+// Test-only encoding: canonical schema is installed, policy validation and
+// selection are not wired into the production runtime.
 const VERSION="ai98-source-allocation-v1";
 const policyTuple=[VERSION,4,["ALTERNATE_EMAIL_SOURCE","PERSON_SOURCE_REQUIRED","SHARED_SOURCE"],
   "least-committed-first","observation-id-binary","continuation-created-at-id","legacy-adaptive-scope"];
@@ -559,7 +559,7 @@ function readProposedPolicy(row) {
   if(row.allocationPolicyVersion!==VERSION||row.allocationPolicyDigest!==policyDigest(row))return "BLOCK";
   return "ENROLLED";
 }
-integrationTest("proposed nullable policy persistence, tamper rejection and legacy digest parity (DDL rolled back)", async db=>{
+integrationTest("canonical nullable policy persistence and legacy digest parity", async db=>{
   const scope=await fixture(db,{freshCount:3});
   await ownerBudget(db,scope);
   const initial=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
@@ -567,21 +567,13 @@ integrationTest("proposed nullable policy persistence, tamper rejection and lega
   const sorted=[...jobs].sort((a,b)=>a.observationId.localeCompare(b.observationId));
   const historicalBytes=JSON.stringify(["ai98-person-source-approval-v1",...sorted.map(j=>[j.observationId,j.evidenceFingerprint,j.reason])]);
   assert.equal(initial.jobSnapshotHash,createHash("sha256").update(historicalBytes).digest("hex"));
-  await assert.rejects(db.$transaction(async tx=>{
-    // Only the isolated CI service can reach this DDL, and rollback is mandatory.
-    await tx.$executeRaw`ALTER TABLE "ResearchPersonSourceApproval" ADD COLUMN "allocationPolicyVersion" TEXT, ADD COLUMN "allocationPolicyDigest" CHAR(64)`;
-    const get=async()=> (await tx.$queryRaw`SELECT * FROM "ResearchPersonSourceApproval" WHERE "campaignId"=${scope.campaignId}`)[0];
-    assert.equal(readProposedPolicy(await get()),"LEGACY");
-    const digest=policyDigest(initial);
-    await tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyVersion"=${VERSION}, "allocationPolicyDigest"=${digest} WHERE "campaignId"=${scope.campaignId}`;
-    assert.equal(readProposedPolicy(await get()),"ENROLLED");
-    await tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyVersion"='unsupported' WHERE "campaignId"=${scope.campaignId}`;
-    assert.equal(readProposedPolicy(await get()),"BLOCK");
-    await tx.$executeRaw`UPDATE "ResearchPersonSourceApproval" SET "allocationPolicyVersion"=${VERSION}, "maxCalls"="maxCalls"-1 WHERE "campaignId"=${scope.campaignId}`;
-    assert.equal(readProposedPolicy(await get()),"BLOCK");
-    assert.equal(await tx.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),0);
-    throw new Error("ROLLBACK_POLICY_DDL");
-  },{timeout:15000}),/ROLLBACK_POLICY_DDL/);
+  assert.equal(readProposedPolicy(initial),"LEGACY");
+  assert.equal(readProposedPolicy({...initial,allocationPolicyVersion:VERSION,
+    allocationPolicyDigest:"a".repeat(64)}),"BLOCK");
+  await assert.rejects(db.$executeRaw`UPDATE "ResearchPersonSourceApproval"
+    SET "allocationPolicyVersion"=${VERSION}, "allocationPolicyDigest"=${policyDigest(initial)}
+    WHERE "campaignId"=${scope.campaignId}`,e=>e?.meta?.code==="23514");
+  assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),0);
   assert.equal((await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}})).jobSnapshotHash,initial.jobSnapshotHash);
   // Real canonical legacy selection and claim remains unchanged.
   const c=await claim(db,scope);
@@ -613,7 +605,7 @@ function chainValid(full,first,cycle) {
     bound(first,policyDigest(first,full.allocationPolicyDigest)) &&
     bound(cycle,cycleDigest(cycle,first.allocationPolicyDigest,full.allocationPolicyDigest));
 }
-integrationTest("proposed three-table DDL, fresh insert, immutable lineage and legacy upgrade are feasible (rollback only)", async db=>{
+integrationTest("canonical three-table policy guards and restricted-role lifecycle (fixture rollback only)", async db=>{
   const scope=await fixture(db,{freshCount:4,callCap:1,fullCallCap:3});
   const legacy=await fixture(db,{freshCount:1});
   await ownerBudget(db,scope);
@@ -627,9 +619,9 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
   const existingFirst=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
   const existingCycle=await db.researchPersonSourceCycle.findFirst({where:{campaignId:scope.campaignId}});
   const baselineReservations=await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}});
-  const candidate=readFileSync(new URL("../docs/proposals/AI98_ALLOCATION_POLICY_ENROLLMENT.sql",import.meta.url),"utf8");
   await assert.rejects(db.$transaction(async tx=>{
-    for(const stmt of candidate.split("-- statement").slice(1)) await tx.$executeRawUnsafe(stmt.trim());
+    // Canonical migrations were already applied by Prisma. Only fixture writes
+    // and representative role/grant changes are rolled back here.
     const tables=["ResearchFullRun","ResearchPersonSourceApproval","ResearchPersonSourceCycle"];
     const row=async(table,id)=>{
       assert.ok(tables.includes(table));
@@ -780,8 +772,8 @@ integrationTest("proposed three-table DDL, fresh insert, immutable lineage and l
         await row("ResearchPersonSourceCycle",freshCampaign.id)),true);
     });
     assert.equal(await tx.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),baselineReservations);
-    throw new Error("ROLLBACK_FULL_POLICY_DDL");
-  },{timeout:20000}),/ROLLBACK_FULL_POLICY_DDL/);
+    throw new Error("ROLLBACK_FULL_POLICY_FIXTURE");
+  },{timeout:20000}),/ROLLBACK_FULL_POLICY_FIXTURE/);
   assert.equal((await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}})).jobSnapshotHash,existingFirst.jobSnapshotHash);
   assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),baselineReservations);
 });
@@ -825,3 +817,153 @@ integrationTest("committed claim survives actual worker process exit and restart
   const reservation=await db.researchSpendReservation.findFirst({where:{ownerId:scope.ownerId}});
   assert.equal(reservation.status,"RESERVED");
 });
+
+
+// Separate connection, not SET ROLE. All targets must pass the existing
+// disposable fixture boundary before any fixture or grant mutation.
+integrationTest("canonical policy lifecycle with independent restricted runtime LOGIN", async db=>{
+  assertAuditFixtureUrls();
+  const url=new URL(process.env.AI98_RUNTIME_DATABASE_URL);
+  const writer=new URL(process.env.DATABASE_URL);
+  assert.equal(url.username,"ai98_runtime_login");
+  assert.equal(url.protocol,writer.protocol);
+  assert.equal(url.hostname,writer.hostname);
+  assert.equal(url.port,writer.port);
+  assert.equal(url.pathname,writer.pathname);
+  assert.equal(url.search,writer.search);
+  const runtime=new PrismaClient({datasourceUrl:url.toString()});
+  try {
+    const [identity]=await runtime.$queryRaw`SELECT current_user::text AS role,
+      session_user::text AS session, current_database() AS database,
+      has_schema_privilege(current_user,'public','CREATE') AS "schemaCreate",
+      pg_has_role(current_user,'test','MEMBER') AS "ownerMember",
+      has_parameter_privilege(current_user,'session_replication_role','SET') AS "replicationSet",
+      (SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname=current_user) AS elevated`;
+    assert.deepEqual(identity,{role:"ai98_runtime_login",session:"ai98_runtime_login",
+      database:"snapycall_ci",schemaCreate:false,ownerMember:false,replicationSet:false,elevated:false});
+    const [owner]=await db.$queryRaw`SELECT current_user::text AS role,session_user::text AS session`;
+    assert.deepEqual(owner,{role:"test",session:"test"});
+    const scope=await fixture(db,{freshCount:4,callCap:1,fullCallCap:3});
+    await ownerBudget(db,scope);
+    await db.aiSetting.create({data:{ownerId:scope.ownerId,...provider,
+      encryptedApiKey:"ci-test-only-not-a-key",keyFingerprint:randomUUID().replaceAll("-","")}});
+    const c=await claim(db,scope); assert.equal(c.status,"CLAIMED");
+    await finishPersonSourceJob(db,c,{providerInvoked:true});
+    await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{status:"PARTIAL_BUDGET"}});
+    assert.equal((await createNextSourceCycle(db,scope)).status,"CREATED");
+    const freshCampaign=await db.researchCampaign.create({data:{
+      workspaceId:scope.workspaceId,ownerId:scope.ownerId,idempotencyKey:"separate-login-"+randomUUID(),
+      query:"synthetic separate login",targetCount:100,planVersion:"ai98-db-test",status:"QUEUED",
+    }});
+    const fresh=row=>({...row,id:randomUUID(),campaignId:freshCampaign.id,status:"APPROVED",
+      ...(Object.hasOwn(row,"startedCalls")?{startedCalls:0,committedWorstCaseCents:0}:{})});
+    const full=fresh(await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}}));
+    const first=fresh(await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}}));
+    const cycle=fresh(await db.researchPersonSourceCycle.findFirst({where:{campaignId:scope.campaignId}}));
+    Object.assign(full,{allocationPolicyVersion:VERSION,allocationPolicyDigest:charterDigest(full)});
+    Object.assign(first,{allocationPolicyVersion:VERSION,allocationPolicyDigest:policyDigest(first,full.allocationPolicyDigest)});
+    Object.assign(cycle,{allocationPolicyVersion:VERSION,allocationPolicyDigest:cycleDigest(cycle,first.allocationPolicyDigest,full.allocationPolicyDigest)});
+    const denied=(fn,code)=>assert.rejects(fn,e=>e?.meta?.code===code);
+    const tables=["ResearchFullRun","ResearchPersonSourceApproval","ResearchPersonSourceCycle"];
+    const insert=(table,value)=>{
+      assert.ok(tables.includes(table));
+      return runtime.$executeRawUnsafe('INSERT INTO "'+table+'" SELECT * FROM jsonb_populate_record(NULL::"'+table+'", $1::jsonb)',JSON.stringify(value));
+    };
+    await denied(()=>insert("ResearchFullRun",{...full,allocationPolicyVersion:"unsupported"}),"23514");
+    await denied(()=>insert("ResearchFullRun",{...full,allocationPolicyDigest:null}),"23514");
+    await denied(()=>insert("ResearchPersonSourceCycle",cycle),"23514");
+    await insert("ResearchFullRun",full);
+    await denied(()=>insert("ResearchPersonSourceApproval",{...first,allocationPolicyVersion:null,allocationPolicyDigest:null}),"23514");
+    await insert("ResearchPersonSourceApproval",first);
+    await insert("ResearchPersonSourceCycle",cycle);
+    for(const table of tables){
+      const [acl]=await runtime.$queryRawUnsafe(
+        "SELECT has_table_privilege(current_user,$1,'DELETE') AS d,has_table_privilege(current_user,$1,'TRUNCATE') AS t,has_table_privilege(current_user,$1,'TRIGGER') AS g",
+        '"'+table+'"');
+      assert.deepEqual(acl,{d:false,t:false,g:false});
+      await denied(()=>runtime.$executeRawUnsafe('DELETE FROM "'+table+'" WHERE "campaignId"=$1',freshCampaign.id),"42501");
+      await denied(()=>runtime.$executeRawUnsafe('TRUNCATE TABLE "'+table+'"'),"42501");
+      await denied(()=>runtime.$executeRawUnsafe('ALTER TABLE "'+table+'" DISABLE TRIGGER USER'),"42501");
+      await denied(()=>runtime.$executeRawUnsafe('UPDATE "'+table+'" SET "id"=$1 WHERE "campaignId"=$2',randomUUID(),scope.campaignId),"23514");
+    }
+    await denied(()=>runtime.$executeRawUnsafe("SET ROLE test"),"42501");
+    await denied(()=>runtime.$executeRawUnsafe("SET session_replication_role = replica"),"42501");
+    await denied(()=>runtime.$executeRawUnsafe('DROP FUNCTION "ai98_guard_allocation_history_removal_v1"() CASCADE'),"42501");
+    await denied(()=>runtime.$executeRaw`UPDATE "ResearchPersonSourceCycle" SET "maxCalls"="maxCalls"+1 WHERE "campaignId"=${freshCampaign.id}`,"23514");
+    await runtime.researchPersonSourceCycle.update({where:{id:cycle.id},data:{status:"RUNNING"}});
+    assert.equal(chainValid(await runtime.researchFullRun.findUnique({where:{campaignId:freshCampaign.id}}),
+      await runtime.researchPersonSourceApproval.findUnique({where:{campaignId:freshCampaign.id}}),
+      await runtime.researchPersonSourceCycle.findUnique({where:{id:cycle.id}})),true);
+    // Defence in depth, restricted login with deliberately excessive temporary
+    // grants. Restore the fixture ACL even on failure. No runtime owner rights.
+    await db.$executeRawUnsafe('GRANT DELETE, TRUNCATE ON "ResearchFullRun","ResearchPersonSourceApproval","ResearchPersonSourceCycle" TO ai98_runtime_login');
+    try {
+      for(const table of tables){
+        for(const campaignId of [scope.campaignId,freshCampaign.id]){
+          await denied(()=>runtime.$executeRawUnsafe('DELETE FROM "'+table+'" WHERE "campaignId"=$1',campaignId),"23514");
+        }
+        await denied(()=>runtime.$executeRawUnsafe('TRUNCATE TABLE "'+table+'"'),"23514");
+      }
+    } finally {
+      await db.$executeRawUnsafe('REVOKE DELETE, TRUNCATE ON "ResearchFullRun","ResearchPersonSourceApproval","ResearchPersonSourceCycle" FROM ai98_runtime_login');
+    }
+    assert.equal(await db.researchSpendReservation.count({where:{ownerId:scope.ownerId}}),1);
+  } finally { await runtime.$disconnect(); }
+});
+
+async function legacySnapshot(db,scope) {
+  const values=await Promise.all([
+    db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}}),
+    db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}}),
+    db.researchPersonSourceCycle.findMany({where:{campaignId:scope.campaignId},orderBy:{cycleIndex:"asc"}}),
+    db.researchPersonSourceJob.findMany({where:{campaignId:scope.campaignId},orderBy:{observationId:"asc"}}),
+  ]);
+  const strip=row=>{
+    assert.ok(row);
+    if(Object.hasOwn(row,"allocationPolicyVersion")){
+      assert.equal(row.allocationPolicyVersion,null);
+      assert.equal(row.allocationPolicyDigest,null);
+    }
+    const {allocationPolicyVersion,allocationPolicyDigest,...legacy}=row;
+    return legacy;
+  };
+  return JSON.parse(JSON.stringify(values.map(v=>Array.isArray(v)?v.map(strip):strip(v))));
+}
+const upgradePhase=process.env.AI98_UPGRADE_PHASE;
+if(integration && upgradePhase==="seed"){
+  integrationTest("seed exact baseline active and terminal legacy fixtures",async db=>{
+    const active=await fixture(db,{freshCount:3});
+    await ownerBudget(db,active);
+    const cycleActive=await fixture(db,{futureCycle:true});
+    const terminal=await fixture(db,{futureCycle:true});
+    assert.equal((await stopFullRunSourceOnZeroYield(db,terminal)).status,"PARTIAL");
+    const control=await fixture(db,{freshCount:3});
+    await ownerBudget(db,control);
+    const before=await claim(db,control);
+    assert.equal(before.status,"CLAIMED");
+    const reason=(await db.researchPersonSourceJob.findUnique({where:{observationId:before.observationId}})).reason;
+    const scopes=[active,cycleActive,terminal,control];
+    const snapshots=await Promise.all(scopes.map(s=>legacySnapshot(db,s)));
+    writeFileSync(join(process.env.RUNNER_TEMP,"ai98-upgrade-fixtures.json"),JSON.stringify({scopes,snapshots,reason}),{mode:0o600});
+  });
+}
+if(integration && upgradePhase==="verify"){
+  integrationTest("upgrade preserves exact legacy rows, fingerprints, snapshots and claim/stop behavior",async db=>{
+    const saved=JSON.parse(readFileSync(join(process.env.RUNNER_TEMP,"ai98-upgrade-fixtures.json"),"utf8"));
+    for(let i=0;i<saved.scopes.length;i++){
+      const scope=saved.scopes[i];
+      assert.deepEqual(await legacySnapshot(db,scope),saved.snapshots[i]);
+      const rows=await db.researchPersonSourceJob.findMany({where:{campaignId:scope.campaignId}});
+      const observations=await db.researchCampaignObservation.findMany({where:{campaignId:scope.campaignId}});
+      const lookup=new Map(observations.map(o=>[o.id,o]));
+      for(const job of rows)assert.equal(job.evidenceFingerprint,personSourceFingerprint(lookup.get(job.observationId)));
+      assert.equal((await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}})).jobSnapshotHash,
+        personSourceJobSnapshot(rows.map(j=>({...j,status:"QUEUED"}))));
+    }
+    const [active,cycleActive,terminal]=saved.scopes;
+    const c=await claim(db,active); assert.equal(c.status,"CLAIMED");
+    assert.equal((await db.researchPersonSourceJob.findUnique({where:{observationId:c.observationId}})).reason,saved.reason);
+    assert.equal((await stopFullRunSourceOnZeroYield(db,cycleActive)).status,"PARTIAL");
+    assert.equal((await claim(db,terminal)).code,"PERSON_SOURCE_APPROVAL_REQUIRED");
+  });
+}
