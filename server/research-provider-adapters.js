@@ -607,14 +607,48 @@ function discoveryContactHintScore(record) {
   return Number(contactPath) + 2 * Number(contactText);
 }
 
+// An exact full-name match is only a retrieval hint, not proof of identity.
+function namedSourceMatcher(subject) {
+  if (!subject || subject.name.length < 5) return null;
+  const escaped = subject.name.split(/\s+/)
+    .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+  return new RegExp("(?<![\\p{L}\\p{N}])" + escaped +
+    "(?![\\p{L}\\p{N}])", "iu");
+}
+
+// Preserve a contiguous window of the original evidence, never rewrite or
+// synthesize its contents. A name beyond the prefix can otherwise disappear
+// even when all the provider-cited source IDs survive compaction.
+function compactNamedSourceText(text, maxChars, matcher) {
+  if (!matcher || text.length <= maxChars) return text.slice(0, maxChars);
+  const match = matcher.exec(text);
+  if (!match || match[0].length > maxChars || match.index + match[0].length <= maxChars) {
+    return text.slice(0, maxChars);
+  }
+  const start = Math.max(0, Math.min(text.length - maxChars,
+    match.index - Math.floor((maxChars - match[0].length) / 2)));
+  return text.slice(start, start + maxChars);
+}
+
+function namedSourceHintScore(record, matcher) {
+  if (!matcher) return 0;
+  const titleMatch = matcher.test(record.title);
+  const excerptMatch = matcher.test(record.excerpt);
+  if (!titleMatch && !excerptMatch) return 0;
+  // Off-target contact pages never outrank a literal target-name hint.
+  return 4 * Number(titleMatch) + 2 * Number(excerptMatch) +
+    discoveryContactHintScore(record) / 4;
+}
+
 // Tavily may return up to 20 full excerpts that are individually valid yet
 // collectively exceed the independently approved Gemini input ceiling.
 // Compact the ALREADY retrieved evidence deterministically. This is local
 // transformation only: it never repeats retrieval, invents a sourceId or
 // weakens provider countTokens preflight. Manifests are canonicalized by
 // sourceId, NOT provider rank. On generic discovery, prefer contact hints
-// when a subset is necessary; named-person resolution keeps its existing
-// selection contract. The selected manifest is rehashed before any call.
+// when a subset is necessary. For an exact subject, prioritize literal
+// name-bearing hints and preserve contiguous name context in compact text.
+// Neither policy changes source acceptance; rehash the selected manifest.
 export function fitGemini3RetrievalEvidence({
   query, limit, manifest, maxInputTokens, sourceSubject = null,
 }) {
@@ -630,11 +664,14 @@ export function fitGemini3RetrievalEvidence({
   if (verified.manifestDigest !== manifest.digest) {
     throw new TypeError("Untrusted source manifest");
   }
-  const ordered = sourceSubject == null
-    ? [...manifest.records].sort((a, b) =>
-      discoveryContactHintScore(b) - discoveryContactHintScore(a) ||
-      (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0))
-    : manifest.records;
+  const subject = validatedSourceSubject(sourceSubject);
+  const matcher = namedSourceMatcher(subject);
+  const score = subject == null
+    ? discoveryContactHintScore
+    : record => namedSourceHintScore(record, matcher);
+  const ordered = [...manifest.records].sort((a, b) =>
+    score(b) - score(a) ||
+    (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0));
   // Prefer source coverage to longer excerpts. On unusually large escaped or
   // Unicode text, shrink excerpts and finally source count; never expand.
   for (let count = ordered.length; count >= 1; count--) {
@@ -645,8 +682,8 @@ export function fitGemini3RetrievalEvidence({
         records: ordered.slice(0, count).map(record => ({
           sourceId: record.sourceId,
           url: record.url,
-          title: record.title.slice(0, 100),
-          excerpt: record.excerpt.slice(0, excerptChars),
+          title: compactNamedSourceText(record.title, 100, matcher),
+          excerpt: compactNamedSourceText(record.excerpt, excerptChars, matcher),
         })),
       });
       try {

@@ -1445,3 +1445,90 @@ test("discovery prompt prioritizes contact invitations without expanding the sou
   assert.equal(result.imported, false);
   assert.equal(result.sendingEnabled, false);
 });
+
+test("named-source compaction preserves a late exact subject and contact context under the approved cap", async () => {
+  const { fitGemini3RetrievalEvidence, buildGemini3TextOnlyPayload,
+    parseGemini3TextOnlyResponse } = await import("../server/research-provider-adapters.js");
+  const { buildBoundedRetrievalManifest, normalizeBoundedRetrievalEvidence } =
+    await import("../server/research-evidence.js");
+  const sourceSubject = { name: "Synthetic Avery", category: "AI_AUTOMATION" };
+  const makeManifest = records => buildBoundedRetrievalManifest({
+    provider: "tavily", observedAt: "2026-11-18T00:00:00.000Z", records,
+  });
+  const unrelated = Array.from({ length: 19 }, (_, i) => ({
+    sourceId: "noise-" + String(i).padStart(2, "0"),
+    url: "https://profiles.example.org/contact/" + i,
+    title: "Synthetic Averyson contact page " + i,
+    excerpt: "Synthetic Averyson welcomes professional contact. " + "X".repeat(1350),
+  }));
+  const target = {
+    sourceId: "zz-target",
+    url: "https://advisory.example.org/consultant",
+    title: "Synthetic professional consulting services",
+    excerpt: "X".repeat(1050) + " Synthetic Avery — professional contact: public business inquiries.",
+  };
+  const manifest = makeManifest([...unrelated, target]);
+  const common = { query, limit: 3, manifest, sourceSubject };
+  assert.equal(manifest.records.at(-1).sourceId, target.sourceId);
+  assert.equal(target.excerpt.slice(0, 600).includes(sourceSubject.name), false,
+    "The legacy prefix strategy loses the exact name even at its largest excerpt window");
+  const prepared = fitGemini3RetrievalEvidence({ ...common, maxInputTokens: 16_384 });
+  const preserved = prepared.manifest.records.find(r => r.sourceId === target.sourceId);
+  assert.ok(preserved);
+  assert.ok(preserved.excerpt.includes("Synthetic Avery — professional contact"));
+  assert.ok(target.excerpt.includes(preserved.excerpt), "Only contiguous original text is retained");
+  assert.ok(Buffer.byteLength(JSON.stringify(prepared.payload), "utf8") + 256 <= 16_384);
+  assert.equal(prepared.payload.tools, undefined);
+  // Constrained subset: an unrelated contact page with a longer name must
+  // not displace the literal full-name contact hint.
+  const one = makeManifest([{ ...target, excerpt: target.excerpt.slice(-60) }]);
+  const onePayload = buildGemini3TextOnlyPayload({
+    ...common, manifest: one, maxInputTokens: 16_384,
+  });
+  const cap = Buffer.byteLength(JSON.stringify(onePayload), "utf8") + 256;
+  const compact = fitGemini3RetrievalEvidence({ ...common, maxInputTokens: cap });
+  assert.equal(compact.manifest.records.length, 1);
+  assert.equal(compact.manifest.records[0].sourceId, target.sourceId);
+  assert.ok(compact.manifest.records[0].excerpt.includes(sourceSubject.name));
+  assert.equal(compact.manifest.records[0].url, target.url);
+  assert.equal(normalizeBoundedRetrievalEvidence({
+    text: '{"candidates":[]}', manifest: compact.manifest, limit: 3,
+  }).manifestDigest, compact.manifest.digest);
+  assert.deepEqual(fitGemini3RetrievalEvidence({ ...common, maxInputTokens: cap }), compact);
+  assert.equal(manifest.records.length, 20);
+  assert.equal(manifest.records.at(-1).excerpt, target.excerpt);
+
+  const response = { candidates: [{ finishReason: "STOP", content: { parts: [{
+    text: JSON.stringify({ candidates: [
+      { ...sourceSubject, sourceId: target.sourceId, rationale: "Named synthetic professional source hint" },
+      { ...sourceSubject, sourceId: "not-cited", rationale: "Fabricated citation must be rejected" },
+      { name: "Synthetic Averyson", category: sourceSubject.category,
+        sourceId: target.sourceId, rationale: "Wrong target identity must be rejected" },
+      { ...sourceSubject, sourceId: target.sourceId, rationale: "Fabricated contact must be rejected",
+        email: "fixture@example.org" },
+    ] }),
+  }] } }] };
+  const extracted = parseGemini3TextOnlyResponse({
+    response, manifest: compact.manifest, limit: 3, sourceSubject,
+  });
+  assert.equal(extracted.candidates.length, 1);
+  assert.equal(extracted.candidates[0].sourceUrl, target.url);
+  assert.equal(extracted.candidates[0].email, null);
+  assert.equal(extracted.imported, false);
+  assert.equal(extracted.sendingEnabled, false);
+});
+
+test("named-source compaction preserves legacy prefixes when the target has no literal match", async () => {
+  const { fitGemini3RetrievalEvidence } = await import("../server/research-provider-adapters.js");
+  const { buildBoundedRetrievalManifest } = await import("../server/research-evidence.js");
+  const manifest = buildBoundedRetrievalManifest({
+    provider: "tavily", observedAt: "2026-11-18T00:00:00.000Z",
+    records: [{ sourceId: "a", url: "https://example.org/biography",
+      title: "A synthetic consultant", excerpt: "A".repeat(800) + " Synthetic Averyson contact" }],
+  });
+  const result = fitGemini3RetrievalEvidence({
+    query, limit: 3, manifest, maxInputTokens: 16_384,
+    sourceSubject: { name: "Synthetic Avery", category: "AI_AUTOMATION" },
+  });
+  assert.equal(result.manifest.records[0].excerpt, manifest.records[0].excerpt.slice(0, 600));
+});
