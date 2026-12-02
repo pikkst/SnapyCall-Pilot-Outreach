@@ -20,6 +20,9 @@ import { classifyPersonSourceInspectionFailure }
 import { repeatedUnavailableSourceDomains } from "./research-source-domain-feedback.js";
 import { resolveCampaignResearchExecution } from "./research-campaign-worker.js";
 import { decryptKey } from "./security.js";
+import { readAllocationHistory, chooseExplorationJob } from "./research-source-allocation-policy.js";
+import { MAX_SOURCE_CYCLES } from "./research-person-source-cycles.js";
+import { checkEnrolledSourceStopLocked } from "./research-full-run-stages.js";
 
 const LEASE_MS = 120_000;
 const MAX_JOBS = 250;
@@ -100,9 +103,13 @@ function sourcePriorityAdjustments(jobs) {
   }
   return adjustments;
 }
-export function selectNextPersonSourceJob(jobs) {
+export function selectNextPersonSourceJob(jobs, explorationCounts = null) {
   if (!Array.isArray(jobs) || jobs.length > MAX_JOBS) {
     throw new TypeError("Bounded persisted person source jobs required");
+  }
+  if (explorationCounts !== null) {
+    const exploration = chooseExplorationJob(jobs.filter(j=>j.status==="QUEUED" && j.attempts===0),explorationCounts);
+    if(exploration)return exploration;
   }
   const adjustments = sourcePriorityAdjustments(jobs);
   let selected = null;
@@ -196,10 +203,8 @@ export async function claimPersonSourceJob(db, {
         !["APPROVED", "RUNNING"].includes(approval.status)) {
       return { status: "BLOCKED", code: "PERSON_SOURCE_APPROVAL_REQUIRED" };
     }
+    const full = await tx.researchFullRun.findUnique({where:{campaignId}});
     if (continuation) {
-      const full = await tx.researchFullRun.findUnique({
-        where: { campaignId },
-      });
       if (!full || full.workspaceId !== workspaceId ||
           full.ownerId !== ownerId || full.status !== "SOURCE_RUNNING" ||
           !(full.expiresAt instanceof Date) || full.expiresAt <= now) {
@@ -220,6 +225,19 @@ export async function claimPersonSourceJob(db, {
         approval.priceVersion !== price.priceVersion ||
         approval.worstCasePerCallCents !== price.worstCaseCents) {
       return { status: "BLOCKED", code: "PERSON_SOURCE_PRICE_CHANGED" };
+    }
+    const cycles=await tx.researchPersonSourceCycle.findMany({where:{campaignId},
+      orderBy:{cycleIndex:"asc"},take:MAX_SOURCE_CYCLES+1});
+    const scope={campaignId,workspaceId,ownerId};
+    const history=await readAllocationHistory(tx,scope,{initial,full,cycles,now,price,activeIndex:cycleIndex});
+    if(history.code)return {status:"BLOCKED",code:history.code};
+    if(history.enrolled){
+      if(history.remainingCalls<1 || history.remainingCents<price.worstCaseCents)
+        return {status:"BLOCKED",code:"SOURCE_APPROVED_SPEND_EXHAUSTED"};
+      if(full){
+        const stop=await checkEnrolledSourceStopLocked(tx,scope,now);
+        if(stop)return {status:"BLOCKED",code:stop};
+      }
     }
     const jobs = await tx.researchPersonSourceJob.findMany({
       where: continuation
@@ -255,7 +273,19 @@ export async function claimPersonSourceJob(db, {
           approval.maxWorstCaseCents) {
       return { status: "BLOCKED", code: "SOURCE_APPROVED_SPEND_EXHAUSTED" };
     }
-    const queued = selectNextPersonSourceJob(jobs);
+    if(history.enrolled){
+      const fresh=history.jobs.filter(j=>j.cycleIndex===cycleIndex && j.status==="QUEUED");
+      const live=await tx.researchCampaignObservation.findMany({where:{campaignId,id:{in:fresh.map(j=>j.observationId)}},
+        select:{...sourceFields,candidateId:true,personSourceUrl:true},take:MAX_JOBS+1});
+      const byId=new Map(live.map(row=>[row.id,row]));
+      if(live.length!==fresh.length || fresh.some(j=>{
+        const row=byId.get(j.observationId);
+        return !row || row.candidateId!==null || row.personSourceUrl!==null ||
+          !["UNCHECKED","BLOCKED","NO_EMAIL"].includes(row.emailTriageStatus) ||
+          personSourceFingerprint(row)!==j.evidenceFingerprint;
+      }))return {status:"BLOCKED",code:"SOURCE_JOB_EVIDENCE_CHANGED"};
+    }
+    const queued = selectNextPersonSourceJob(jobs,history.enrolled?history.counts:null);
     if (!queued) return { status: "IDLE", code: "NO_SOURCE_JOB_READY" };
     const observation = await tx.researchCampaignObservation.findFirst({
       where: { campaignId, id: queued.observationId },
@@ -290,6 +320,8 @@ export async function claimPersonSourceJob(db, {
     // lock, budget reservation and job CAS transaction.
     const approvalWhere = { id: approval.id, campaignId, workspaceId, ownerId,
       status: { in: ["APPROVED", "RUNNING"] }, expiresAt: { gt: now },
+      ...(history.enrolled?{allocationPolicyVersion:approval.allocationPolicyVersion,
+        allocationPolicyDigest:approval.allocationPolicyDigest}:{}),
       startedCalls: { lt: approval.maxCalls },
       committedWorstCaseCents: { lte:
         approval.maxWorstCaseCents - price.worstCaseCents } };
