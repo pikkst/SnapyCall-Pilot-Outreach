@@ -1532,3 +1532,104 @@ test("named-source compaction preserves legacy prefixes when the target has no l
   });
   assert.equal(result.manifest.records[0].excerpt, manifest.records[0].excerpt.slice(0, 600));
 });
+
+test("named-source compaction distinguishes exact name boundaries from joined names", async () => {
+  const { fitGemini3RetrievalEvidence } = await import("../server/research-provider-adapters.js");
+  const { buildBoundedRetrievalManifest } = await import("../server/research-evidence.js");
+  const sourceSubject = { name: "Synthetic Avery", category: "AI_AUTOMATION" };
+  const cases = [
+    ["Synthetic Avery", true],
+    ["Synthetic Averyson", false],
+    ["Synthetic Avery-Smith", false],
+    ["Synthetic Avery\u2010Smith", false],
+    ["Synthetic Avery\u2011Smith", false],
+    ["Other-Synthetic Avery", false],
+    ["Synthetic Avery\u0301", false],
+    ["\u0301Synthetic Avery", false],
+    ["Synthetic Avery'Neill", false],
+    ["Other\u2019Synthetic Avery", false],
+    ["Synthetic Avery's contact", true],
+    ["Synthetic Avery\u2019s contact", true],
+    ["(Synthetic Avery), contact", true],
+    ["Synthetic Avery — contact", true],
+    ["Synthetic Avery—contact", true],
+    ["Synthetic Avery - contact", true],
+  ];
+  for (const [phrase, expectedMatch] of cases) {
+    const record = {
+      sourceId: "boundary",
+      url: "https://example.org/biography",
+      title: "X".repeat(110) + " " + phrase,
+      excerpt: "X".repeat(800) + " " + phrase,
+    };
+    const manifest = buildBoundedRetrievalManifest({
+      provider: "tavily", observedAt: "2026-11-18T00:00:00.000Z",
+      records: [record],
+    });
+    const result = fitGemini3RetrievalEvidence({
+      query, limit: 3, manifest, sourceSubject, maxInputTokens: 16_384,
+    });
+    const compact = result.manifest.records[0];
+    if (expectedMatch) {
+      assert.ok(compact.title.includes(phrase), "Title: " + phrase);
+      assert.ok(compact.excerpt.includes(phrase), "Excerpt: " + phrase);
+    } else {
+      assert.equal(compact.title, record.title.slice(0, 100), "Title: " + phrase);
+      assert.equal(compact.excerpt, record.excerpt.slice(0, 600), "Excerpt: " + phrase);
+    }
+    assert.ok(record.title.includes(compact.title));
+    assert.ok(record.excerpt.includes(compact.excerpt));
+    assert.equal(compact.url, record.url);
+    assert.equal(compact.sourceId, record.sourceId);
+  }
+});
+
+test("named-source compaction skips earlier compound-name collisions and retains genuine sources under subset pressure", async () => {
+  const { fitGemini3RetrievalEvidence, buildGemini3TextOnlyPayload } =
+    await import("../server/research-provider-adapters.js");
+  const { buildBoundedRetrievalManifest, normalizeBoundedRetrievalEvidence } =
+    await import("../server/research-evidence.js");
+  const sourceSubject = { name: "Synthetic Avery", category: "AI_AUTOMATION" };
+  const target = {
+    sourceId: "zz-target",
+    url: "https://advisory.example.org/consultant",
+    title: "Synthetic professional consulting services",
+    excerpt: "Synthetic Avery-Smith " + "X".repeat(1050) +
+      " Synthetic Avery — professional contact.",
+  };
+  const noise = [
+    { sourceId: "aa-compound", url: "https://profiles.example.org/contact/compound",
+      title: "Synthetic Avery-Smith professional contact",
+      excerpt: "Synthetic Avery-Smith professional contact. " + "X".repeat(950) },
+    { sourceId: "ab-combining", url: "https://profiles.example.org/contact/combining",
+      title: "Synthetic Avery\u0301 professional contact",
+      excerpt: "Synthetic Avery\u0301 professional contact. " + "X".repeat(950) },
+  ];
+  const makeManifest = records => buildBoundedRetrievalManifest({
+    provider: "tavily", observedAt: "2026-11-18T00:00:00.000Z", records,
+  });
+  const manifest = makeManifest([...noise, target]);
+  const original = JSON.stringify(manifest);
+  const common = { query, limit: 3, manifest, sourceSubject };
+  const wide = fitGemini3RetrievalEvidence({ ...common, maxInputTokens: 16_384 });
+  const retained = wide.manifest.records.find(record => record.sourceId === target.sourceId);
+  assert.ok(retained.excerpt.includes("Synthetic Avery — professional contact."));
+  assert.ok(!retained.excerpt.includes("Synthetic Avery-Smith"));
+  const one = makeManifest([{ ...target, excerpt: target.excerpt.slice(-60) }]);
+  const onePayload = buildGemini3TextOnlyPayload({
+    ...common, manifest: one, maxInputTokens: 16_384,
+  });
+  const cap = Buffer.byteLength(JSON.stringify(onePayload), "utf8") + 256;
+  const compact = fitGemini3RetrievalEvidence({ ...common, maxInputTokens: cap });
+  assert.equal(compact.manifest.records.length, 1);
+  const selected = compact.manifest.records[0];
+  assert.equal(selected.sourceId, target.sourceId);
+  assert.equal(selected.url, target.url);
+  assert.ok(selected.excerpt.includes("Synthetic Avery — professional contact."));
+  assert.ok(target.excerpt.includes(selected.excerpt));
+  assert.equal(normalizeBoundedRetrievalEvidence({
+    text: '{"candidates":[]}', manifest: compact.manifest, limit: 3,
+  }).manifestDigest, compact.manifest.digest);
+  assert.deepEqual(fitGemini3RetrievalEvidence({ ...common, maxInputTokens: cap }), compact);
+  assert.equal(JSON.stringify(manifest), original, "Original manifest stays immutable");
+});

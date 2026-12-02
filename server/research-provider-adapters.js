@@ -612,8 +612,16 @@ function namedSourceMatcher(subject) {
   if (!subject || subject.name.length < 5) return null;
   const escaped = subject.name.split(/\s+/)
     .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
-  return new RegExp("(?<![\\p{L}\\p{N}])" + escaped +
-    "(?![\\p{L}\\p{N}])", "iu");
+  // Combining marks belong to the adjacent name, not to its boundary.
+  // Reject joined name components on both sides; keep punctuation and
+  // standalone possessive 's / ’s as contextual delimiters.
+  const word = "[\\p{L}\\p{N}\\p{M}]";
+  const hyphen = "[-\\u2010\\u2011]";
+  const apostrophe = "['\\u2019]";
+  return new RegExp("(?<!" + word + ")(?<!" + word + "(?:" +
+    hyphen + "|" + apostrophe + "))" + escaped +
+    "(?!" + word + "|" + hyphen + word + "|" + apostrophe +
+    "(?!s(?!" + word + "))" + word + ")", "iu");
 }
 
 // Preserve a contiguous window of the original evidence, never rewrite or
