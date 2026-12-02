@@ -182,11 +182,13 @@ export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,pr
   const committedCents=committedCalls*price.worstCaseCents;
   if(full && (committedCalls>full.maxSourceCalls || committedCents>full.maxSourceWorstCaseCents))return invalid();
   const reservations=ids.length?await tx.researchSpendReservation.findMany({where:{id:{in:ids}},take:251}):[];
-  const references=ids.length?await tx.researchPersonSourceJob.findMany({where:{spendReservationId:{in:ids}},
-    select:{id:true,campaignId:true,spendReservationId:true},take:251}):[];
+  // Each ID already has one unique reference in the locked campaign.
+  // Count globally to detect a duplicate without reading another tenant's
+  // job or observation identifiers.
+  const referenceCount=ids.length?await tx.researchPersonSourceJob.count({
+    where:{spendReservationId:{in:ids}}}):0;
   const byId=new Map(reservations.map(x=>[x.id,x]));
-  if(reservations.length!==ids.length || references.length!==ids.length ||
-    references.some(ref=>!claimed.some(j=>j.id===ref.id && j.campaignId===ref.campaignId && j.spendReservationId===ref.spendReservationId)))return invalid();
+  if(reservations.length!==ids.length || referenceCount!==ids.length)return invalid();
   const events=await tx.auditEvent.findMany({where:{action:{in:["research.person-source.spend.reserved","research.person-source.attempt.settled"]},
     metadata:{path:["campaignId"],equals:scope.campaignId}},
     select:{action:true,actorId:true,entityId:true,metadata:true},take:501});
