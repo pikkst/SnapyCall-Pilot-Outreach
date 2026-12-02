@@ -72,21 +72,21 @@ jobs:
             export DIRECT_URL="$DATABASE_URL"
             export PGPASSWORD=fixture_owner_only
             conn=(psql -X -h localhost -p 5432 -U ai98_migration_owner -d "$db" -v ON_ERROR_STOP=1)
-            "$conn" -c 'SELECT current_database(), current_user, session_user, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls FROM pg_roles WHERE rolname=current_user'
+            "${conn[@]}" -c 'SELECT current_database(), current_user, session_user, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls FROM pg_roles WHERE rolname=current_user'
             if [[ "$MIGRATION_MODE" == upgrade ]]; then
               npx prisma migrate deploy --schema "$RUNNER_TEMP/ai98-baseline/prisma/schema.prisma"
             fi
             npx prisma migrate deploy
             npx prisma migrate status
-            before=$("$conn" -Atc 'SELECT md5(string_agg(migration_name||checksum, E'\''\n'\'' ORDER BY migration_name)) FROM "_prisma_migrations"')
+            before=$("${conn[@]}" -Atc 'SELECT md5(string_agg(migration_name||checksum, E'\''\n'\'' ORDER BY migration_name)) FROM "_prisma_migrations"')
             test -n "$before"
             npx prisma migrate deploy
-            after=$("$conn" -Atc 'SELECT md5(string_agg(migration_name||checksum, E'\''\n'\'' ORDER BY migration_name)) FROM "_prisma_migrations"')
+            after=$("${conn[@]}" -Atc 'SELECT md5(string_agg(migration_name||checksum, E'\''\n'\'' ORDER BY migration_name)) FROM "_prisma_migrations"')
             test "$before" = "$after"
-            test "$("$conn" -Atc 'SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NULL AND rolled_back_at IS NULL')" = 0
+            test "$("${conn[@]}" -Atc 'SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NULL AND rolled_back_at IS NULL')" = 0
             echo "Canonical $MIGRATION_MODE and idempotent redeploy verified for $db"
-            "$conn" -f scripts/ai98-210-disposable-grants.sql
-            "$conn" <<'SQL'
+            "${conn[@]}" -f scripts/ai98-210-disposable-grants.sql
+            "${conn[@]}" <<'SQL'
           BEGIN;
           CREATE TABLE public.ai98_default_table (id integer);
           CREATE SEQUENCE public.ai98_default_sequence;
@@ -103,7 +103,7 @@ jobs:
           SQL
             PGPASSWORD=fixture_runtime_only psql -X -h localhost -p 5432 -U ai98_runtime_login -d "$db" -v ON_ERROR_STOP=1 -f scripts/ai98-210-disposable-privilege-probe.sql
           done
-          "$conn" -c 'GRANT USAGE ON SCHEMA public TO audit_reader; GRANT SELECT ON "PartnerMembership","PartnerUser","ResearchCampaign","ResearchCampaignObservation","ResearchPersonSourceJob","ResearchSpendReservation","AuditEvent","ResearchCampaignTask","ResearchCampaignRun","ResearchFullRun","ResearchContactBatch","ResearchContactBatchItem" TO audit_reader'
+          "${conn[@]}" -c 'GRANT USAGE ON SCHEMA public TO audit_reader; GRANT SELECT ON "PartnerMembership","PartnerUser","ResearchCampaign","ResearchCampaignObservation","ResearchPersonSourceJob","ResearchSpendReservation","AuditEvent","ResearchCampaignTask","ResearchCampaignRun","ResearchFullRun","ResearchContactBatch","ResearchContactBatchItem" TO audit_reader'
           npx prisma generate
       - name: Prisma advisory lock contention is bounded and fails closed
         shell: bash
@@ -115,12 +115,12 @@ jobs:
           set -euo pipefail
           unset PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK
           conn=(psql -X -h localhost -p 5432 -U ai98_migration_owner -d snapycall_ci -v ON_ERROR_STOP=1)
-          "$conn" -c 'SELECT pg_advisory_lock(72707369); SELECT pg_sleep(18); SELECT pg_advisory_unlock(72707369)' > "$RUNNER_TEMP/ai98-lock-holder.log" 2>&1 &
+          "${conn[@]}" -c 'SELECT pg_advisory_lock(72707369); SELECT pg_sleep(18); SELECT pg_advisory_unlock(72707369)' > "$RUNNER_TEMP/ai98-lock-holder.log" 2>&1 &
           holder=$!
           trap 'wait "$holder" || true' EXIT
           locked=0
           for i in $(seq 1 50); do
-            if [[ "$("$conn" -Atc "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=72707369 AND objsubid=1 AND granted")" == 1 ]]; then locked=1; break; fi
+            if [[ "$("${conn[@]}" -Atc "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=72707369 AND objsubid=1 AND granted")" == 1 ]]; then locked=1; break; fi
             sleep 0.1
           done
           test "$locked" = 1
