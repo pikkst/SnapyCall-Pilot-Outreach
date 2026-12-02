@@ -18,6 +18,7 @@ import { allocationDigest, allocationState, ALLOCATION_POLICY_VERSION } from "..
 import { reserveOwnerSpend, settleOwnerSpend, utcBudgetMonth } from "../server/research-budget.js";
 import { reserveResearchAttempt } from "../server/research-quota.js";
 import { createNextSourceCycle, finalizeSourceCycle } from "../server/research-person-source-cycles.js";
+import { quarantineUnverifiablePersonSource } from "../server/research-person-source-runner.js";
 import { personSourceFingerprint } from "../server/research-person-source-queue.js";
 import { personSourceJobSnapshot, approvePersonSourceResearch } from "../server/research-person-source-approval.js";
 import { requireResearchPriceEnvelope } from "../server/research-price-policy.js";
@@ -1120,7 +1121,8 @@ integrationTest("enrolled quality stop is rechecked inside the claim transaction
   assert.equal((await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}})).status,"PARTIAL");
 });
 integrationTest("enrolled incomplete history, missing/duplicate reservation and membership mutation fail before spend",async db=>{
-  for(const corruption of ["missing-job","missing-reservation","missing-ledger-row","duplicate-reservation","cross-campaign-duplicate","wrong-amount","wrong-scope","missing-audit","counter-drift","cycle-membership"]){
+  for(const corruption of ["missing-job","missing-reservation","missing-ledger-row","duplicate-reservation","cross-campaign-duplicate","wrong-amount","wrong-scope","missing-audit","missing-settlement","duplicate-reserve-event","duplicate-settlement-event",
+    "foreign-scope-duplicate-event","wrong-settlement-reservation","wrong-settlement-cycle","counter-drift","cycle-membership"]){
     const scope=await fixture(db,{enrolled:true,freshCount:6,callCap:corruption==="cycle-membership"?1:6,fullCallCap:6});
     await ownerBudget(db,scope);
     const first=await claim(db,scope); await settleFixture(db,first);
@@ -1143,6 +1145,22 @@ integrationTest("enrolled incomplete history, missing/duplicate reservation and 
       await db.researchSpendReservation.update({where:{id:first.reservationId},data:{workspaceId:"csyntheticwrongscope1"}});
     }else if(corruption==="missing-audit"){
       await db.auditEvent.deleteMany({where:{entityId:first.jobId,action:"research.person-source.spend.reserved"}});
+    }else if(corruption==="missing-settlement"){
+      await db.auditEvent.deleteMany({where:{entityId:first.jobId,action:"research.person-source.attempt.settled"}});
+    }else if(["duplicate-reserve-event","duplicate-settlement-event","foreign-scope-duplicate-event",
+      "wrong-settlement-reservation","wrong-settlement-cycle"].includes(corruption)){
+      const action=corruption==="duplicate-reserve-event"?"research.person-source.spend.reserved":"research.person-source.attempt.settled";
+      const event=await db.auditEvent.findFirst({where:{entityId:first.jobId,action}});
+      assert.ok(event);
+      if(corruption.startsWith("wrong-settlement")){
+        const metadata={...event.metadata,...(corruption==="wrong-settlement-reservation"?
+          {reservationId:randomUUID()}:{cycleIndex:1})};
+        await db.auditEvent.update({where:{id:event.id},data:{metadata}});
+      }else{
+        const metadata=corruption==="foreign-scope-duplicate-event"?
+          {...event.metadata,campaignId:"csyntheticforeigncampaign1",workspaceId:"csyntheticforeignworkspace1"}:event.metadata;
+        await db.auditEvent.create({data:{actorId:event.actorId,entityId:event.entityId,action,metadata}});
+      }
     }else if(corruption==="counter-drift"){
       await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{startedCalls:2}});
     }else{
@@ -1151,9 +1169,7 @@ integrationTest("enrolled incomplete history, missing/duplicate reservation and 
       const j=await db.researchPersonSourceJob.findFirst({where:{campaignId:scope.campaignId,cycleIndex:1}});
       await db.researchPersonSourceJob.update({where:{id:j.id},data:{cycleIndex:0}});
     }
-    const before=await counts(db,scope);
-    assert.equal((await claim(db,scope)).code,"SOURCE_ALLOCATION_HISTORY_INVALID");
-    assert.deepEqual(await counts(db,scope),before);
+    await assertBlockedWorker(db,scope,"SOURCE_ALLOCATION_HISTORY_INVALID");
   }
 });
 integrationTest("enrolled parent digest, mixed enrollment, unknown version and tampering reject with zero dispatch",async db=>{
@@ -1223,4 +1239,109 @@ integrationTest("server-only enrollment remains absent from ordinary source and 
   const legacy=await fixture(db,{freshCount:1});
   const legacyApproval=await db.researchPersonSourceApproval.findUnique({where:{campaignId:legacy.campaignId}});
   assert.equal(allocationState(legacyApproval,"initial"),"LEGACY");
+});
+
+
+// Exercise canonical worker preflight with transports that can never leave CI.
+// A blocked decision must not decrypt, retrieve, dispatch or change counters.
+async function assertBlockedWorker(db,scope,code){
+  const before=await counts(db,scope);
+  const ledger=await db.researchSpendMonth.findMany({where:{ownerId:scope.ownerId},orderBy:{monthUtc:"asc"}});
+  const transportCalls=[];
+  const fail=kind=>()=>{transportCalls.push(kind);throw Error("UNEXPECTED_"+kind);};
+  const result=await runOnePersonSourceJob(db,{...scope,encryptionKey:"synthetic-encryption-key-only"},{
+    tavilyApiKey:"tvly-fixtureonly",tavilyEnabled:true,accountCapVerified:true,allocationExecution:scope,
+    search:fail("PROVIDER"),decrypt:fail("DECRYPT"),retrieve:fail("RETRIEVE"),
+  });
+  assert.deepEqual(result,{status:"BLOCKED",code});
+  assert.deepEqual(transportCalls,[]);
+  assert.deepEqual(await counts(db,scope),before);
+  assert.deepEqual(await db.researchSpendMonth.findMany({where:{ownerId:scope.ownerId},orderBy:{monthUtc:"asc"}}),ledger);
+}
+
+integrationTest("enrolled pending independent proof blocks full-run and standalone claims before spend",async db=>{
+  for(const standalone of [false,true]){
+    const scope=await fixture(db,{enrolled:true,standalone,freshCount:3});
+    await ownerBudget(db,scope);
+    const c=await claim(db,scope); assert.equal(c.status,"CLAIMED");
+    const result=await finishPersonSourceJob(db,c,{
+      providerInvoked:true,proposedUrl:"https://example.org/experts/synthetic-person"});
+    assert.equal(result.sourceProposed,true);
+    await db.$executeRaw`UPDATE "ResearchRunLease" SET "createdAt"=NOW()-INTERVAL '36 seconds'
+      WHERE "id"=${c.leaseId} AND "releasedAt" IS NOT NULL`;
+    await assertBlockedWorker(db,scope,"SOURCE_JOB_SETTLEMENT_PENDING");
+    // The existing terminal quarantine path is not a pending proposal.
+    // Synthetic conflict classification only; no external source fetch.
+    const reviewed=await quarantineUnverifiablePersonSource(db,{...scope,jobId:c.jobId},"SOURCE_OBSERVATION_CHANGED");
+    assert.equal(reviewed.status,"REVIEW_REQUIRED");
+    assert.equal((await claim(db,scope)).status,"CLAIMED");
+  }
+});
+
+integrationTest("enrolled changed or removed current provider and expired authorization cannot reserve",async db=>{
+  for(const standalone of [false,true]){
+    const scope=await fixture(db,{enrolled:true,standalone,freshCount:2});
+    await ownerBudget(db,scope);
+    // Simulate a worker holding the previously read, approved model.
+    await db.aiSetting.update({where:{ownerId:scope.ownerId},data:{model:"changed-synthetic-model"}});
+    assert.equal((await claim(db,scope)).code,"APPROVED_PROVIDER_CHANGED");
+    assert.deepEqual(await counts(db,scope),empty);
+    await db.aiSetting.delete({where:{ownerId:scope.ownerId}});
+    assert.equal((await claim(db,scope)).code,"APPROVED_PROVIDER_CHANGED");
+    assert.deepEqual(await counts(db,scope),empty);
+  }
+  const scope=await fixture(db,{enrolled:true,freshCount:2});
+  await ownerBudget(db,scope);
+  const approval=await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}});
+  const expired=await claimPersonSourceJob(db,{...scope,...provider},{
+    now:new Date(approval.expiresAt.getTime()+1),allocationExecution:scope});
+  assert.equal(expired.code,"PERSON_SOURCE_APPROVAL_EXPIRED");
+  assert.deepEqual(await counts(db,scope),empty);
+});
+
+integrationTest("enrolled reserve-event and settlement-event writes rollback atomically with real claim and ledger",async db=>{
+  const scope=await fixture(db,{enrolled:true,freshCount:3});
+  await ownerBudget(db,scope);
+  const wrap=(action,verify)=>({$transaction:fn=>db.$transaction(async tx=>{
+    const wrapped=new Proxy(tx,{get(target,key){
+      if(key==="auditEvent")return new Proxy(target[key],{get(model,method){
+        if(method==="create")return async args=>{
+          const event=await model.create(args);
+          if(args.data.action===action){await verify(tx,event);throw Error("SYNTHETIC_AUDIT_WRITE_INTERRUPTION");}
+          return event;
+        };
+        return model[method];
+      }});
+      const v=target[key];return typeof v==="function"?v.bind(target):v;
+    }});
+    return fn(wrapped);
+  })});
+  const reserveAction="research.person-source.spend.reserved";
+  const settleAction="research.person-source.attempt.settled";
+  await assert.rejects(claim(wrap(reserveAction,async(tx,event)=>{
+    assert.deepEqual(await counts(tx,scope),one);
+    const job=await tx.researchPersonSourceJob.findUnique({where:{id:event.entityId}});
+    const reservation=await tx.researchSpendReservation.findUnique({where:{id:event.metadata.reservationId}});
+    assert.equal(job.spendReservationId,reservation.id);
+    assert.equal(reservation.status,"RESERVED");
+  }),scope),/SYNTHETIC_AUDIT_WRITE_INTERRUPTION/);
+  assert.deepEqual(await counts(db,scope),empty);
+  assert.equal(await db.researchSpendMonth.count({where:{ownerId:scope.ownerId}}),0);
+  const c=await claim(db,scope); assert.equal(c.status,"CLAIMED");
+  await assert.rejects(finishPersonSourceJob(wrap(settleAction,async(tx,event)=>{
+    const job=await tx.researchPersonSourceJob.findUnique({where:{id:c.jobId}});
+    const reservation=await tx.researchSpendReservation.findUnique({where:{id:c.reservationId}});
+    assert.equal(job.status,"COMPLETED");
+    assert.equal(reservation.status,"SETTLED");
+    assert.equal(event.metadata.reservationId,reservation.id);
+    assert.equal(event.metadata.cycleIndex,job.cycleIndex);
+  }),c,{providerInvoked:true}),/SYNTHETIC_AUDIT_WRITE_INTERRUPTION/);
+  assert.deepEqual(await counts(db,scope),one);
+  assert.equal((await db.researchSpendReservation.findUnique({where:{id:c.reservationId}})).status,"RESERVED");
+  assert.equal(await db.auditEvent.count({where:{entityId:c.jobId,action:settleAction}}),0);
+  await settleFixture(db,c);
+  const events=await db.auditEvent.findMany({where:{entityId:c.jobId,action:{in:[reserveAction,settleAction]}}});
+  assert.equal(events.length,2);
+  assert.ok(events.every(e=>e.metadata.reservationId===c.reservationId && e.metadata.cycleIndex===0));
+  assert.equal((await claim(db,scope)).status,"CLAIMED");
 });

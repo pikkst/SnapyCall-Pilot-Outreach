@@ -4,7 +4,8 @@ import { lockActiveWorkspaceMembership } from "./workspace-access.js";
 import { personSourceJobSnapshot } from "./research-person-source-approval.js";
 import { personSourceFingerprint } from "./research-person-source-queue.js";
 import { requireResearchPriceEnvelope } from "./research-price-policy.js";
-import { readAllocationHistory, allocationMembership, allocationFields, allocationExecutionAuthorized } from "./research-source-allocation-policy.js";
+import { readAllocationHistory, allocationMembership, allocationFields, allocationExecutionAuthorized,
+  lockedAllocationProviderMatches } from "./research-source-allocation-policy.js";
 import { checkEnrolledSourceStopLocked } from "./research-full-run-stages.js";
 
 // Shared continuation-eligibility contract for an unattempted job.
@@ -94,6 +95,8 @@ export async function createNextSourceCycle(db, {
     if(history.enrolled){
       if(!allocationExecutionAuthorized(allocationExecution,{campaignId,workspaceId,ownerId}))
         return {status:"BLOCKED",code:"SOURCE_ALLOCATION_ACTIVATION_DISABLED"};
+      if(!await lockedAllocationProviderMatches(tx,ownerId,first))
+        return {status:"BLOCKED",code:"APPROVED_PROVIDER_CHANGED"};
       const stop=await checkEnrolledSourceStopLocked(tx,{campaignId,workspaceId,ownerId},now);
       if(stop)return {status:"BLOCKED",code:stop};
     }

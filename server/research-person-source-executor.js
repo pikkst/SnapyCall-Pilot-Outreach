@@ -20,7 +20,8 @@ import { classifyPersonSourceInspectionFailure }
 import { repeatedUnavailableSourceDomains } from "./research-source-domain-feedback.js";
 import { resolveCampaignResearchExecution } from "./research-campaign-worker.js";
 import { decryptKey } from "./security.js";
-import { readAllocationHistory, chooseExplorationJob, allocationExecutionAuthorized } from "./research-source-allocation-policy.js";
+import { readAllocationHistory, chooseExplorationJob, allocationExecutionAuthorized,
+  lockedAllocationProviderMatches } from "./research-source-allocation-policy.js";
 import { MAX_SOURCE_CYCLES } from "./research-person-source-cycles.js";
 import { checkEnrolledSourceStopLocked } from "./research-full-run-stages.js";
 
@@ -234,6 +235,8 @@ export async function claimPersonSourceJob(db, {
     if(history.enrolled){
       if(!allocationExecutionAuthorized(allocationExecution,scope))
         return {status:"BLOCKED",code:"SOURCE_ALLOCATION_ACTIVATION_DISABLED"};
+      if(!await lockedAllocationProviderMatches(tx,ownerId,approval))
+        return {status:"BLOCKED",code:"APPROVED_PROVIDER_CHANGED"};
       if(history.remainingCalls<1 || history.remainingCents<price.worstCaseCents)
         return {status:"BLOCKED",code:"SOURCE_APPROVED_SPEND_EXHAUSTED"};
       if(full){
@@ -686,6 +689,7 @@ export async function finishPersonSourceJob(db, claim, {
       actorId: claim.ownerId, entityId: claim.jobId,
       action: "research.person-source.attempt.settled",
       metadata: { workspaceId: claim.workspaceId, campaignId: claim.campaignId,
+        reservationId: claim.reservationId, cycleIndex: job.cycleIndex,
         status: state, code: reason, providerInvoked,
         ...(inspection ? { sourceInspection: inspection } : {}),
         conservativeCharge: providerInvoked, automaticBillableReplay: false,

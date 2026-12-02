@@ -425,7 +425,21 @@ export async function checkEnrolledSourceStopLocked(tx,scope,now) {
   const goal=await stopFullRunSourceAtGoalLocked(tx,scope);
   if(goal.status!=="WAITING" || goal.code!=="QUALIFIED_TARGET_NOT_REACHED")return goal.code;
   const quality=await stopFullRunSourceOnZeroYieldLocked(tx,scope,{now});
-  return quality.status==="WAITING"?null:quality.code;
+  // WAITING describes the quality-stop decision, not dispatch authority.
+  // Only these known non-stops may proceed to the remaining enrolled gates.
+  // Budget and eligibility are checked by the active claim/continuation;
+  // the history gate already rejects unsettled and pending-proof states.
+  // VERIFIED/UNAVAILABLE/NOT_ATTRIBUTABLE/REVIEW_REQUIRED are legitimate
+  // terminal inspection outcomes, not permission to erase pending proof.
+  const nonStops = new Set([
+    "SOURCE_ZERO_YIELD_SAMPLE_INSUFFICIENT",
+    "SOURCE_HAS_QUALIFIED_EVIDENCE",
+    "SOURCE_REVIEW_OR_RECONCILIATION_PENDING",
+    "SOURCE_APPROVED_BUDGET_EXHAUSTED",
+    "NO_CURRENTLY_ELIGIBLE_SOURCE_JOBS",
+  ]);
+  if (quality.status === "WAITING" && nonStops.has(quality.code)) return null;
+  return quality.code ?? "SOURCE_STOP_RECONCILIATION_REQUIRED";
 }
 
 export async function tickFullRunStages(db, {

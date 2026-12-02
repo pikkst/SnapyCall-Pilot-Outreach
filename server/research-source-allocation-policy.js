@@ -45,6 +45,16 @@ export function explicitAllocationEnrollment(enrollment,scope) {
 export function allocationExecutionAuthorized(authorization,scope) {
   return explicitAllocationEnrollment(authorization,scope);
 }
+// Settings writers update/delete this same row. Hold a shared row lock until
+// the claim or continuation commits, so a saved provider/model read before
+// the campaign transaction cannot authorize a new reservation after drift.
+export async function lockedAllocationProviderMatches(tx, ownerId, approval) {
+  const rows = await tx.$queryRaw`
+    SELECT "provider", "model" FROM "AiSetting"
+    WHERE "ownerId" = ${ownerId} FOR SHARE`;
+  return rows.length === 1 && rows[0].provider === approval.provider &&
+    rows[0].model === approval.model;
+}
 export function allocationDigest(kind,row,{initial=null,charter=null}={}) {
   if (!row || !["campaignId","workspaceId","ownerId"].every(k=>isWorkspaceId(row[k])) ||
       !["provider","model","priceVersion"].every(k=>text(row[k])) || !date(row.expiresAt)) {
@@ -195,6 +205,14 @@ export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,pr
     select:{action:true,actorId:true,entityId:true,metadata:true},take:501});
   if(events.length>500 || events.some(e=>e.actorId!==scope.ownerId || e.metadata?.workspaceId!==scope.workspaceId ||
     !claimed.some(j=>j.id===e.entityId)))return invalid();
+  // A second event with a corrupt campaign/scope must not disappear behind
+  // the campaign JSON filter. Count only known job IDs, never return foreign
+  // event identities. This detects persisted duplicates, not DB uniqueness.
+  const eventReferenceCount=claimed.length?await tx.auditEvent.count({where:{
+    entityId:{in:claimed.map(j=>j.id)},
+    action:{in:["research.person-source.spend.reserved","research.person-source.attempt.settled"]},
+  }}):0;
+  if(eventReferenceCount!==events.length)return invalid();
   for(const j of claimed){
     const item=byId.get(j.spendReservationId);
     const reserve=events.filter(e=>e.entityId===j.id && e.action==="research.person-source.spend.reserved");
@@ -206,12 +224,20 @@ export async function readAllocationHistory(tx,scope,{initial,full,cycles,now,pr
       !samePrice(reserve[0].metadata,initial) ||
       (j.status==="RUNNING" ? item.status!=="RESERVED" || item.chargedCents!==null || settle.length!==0 :
         item.status!=="SETTLED" || settle.length!==1 ||
+        settle[0].metadata.reservationId!==j.spendReservationId ||
+        settle[0].metadata.cycleIndex!==j.cycleIndex ||
+        settle[0].metadata.status!==(j.status==="PAUSED"?"PAUSED":"COMPLETED") ||
         typeof settle[0].metadata.providerInvoked!=="boolean" ||
+        settle[0].metadata.conservativeCharge!==settle[0].metadata.providerInvoked ||
         item.chargedCents!==(settle[0].metadata.providerInvoked?item.reservedCents:0)))return invalid();
   }
   if(jobs.some(j=>j.status==="RUNNING" || j.status==="PAUSED"))return blocked("SOURCE_JOB_UNSETTLED");
   if(jobs.some(j=>j.status==="COMPLETED" && j.proposedSourceUrl!==null &&
       TERMINAL.has(approvals[j.cycleIndex].status)))return invalid();
+  // Pending independent proof must precede further paid starts, even on a
+  // standalone approval or a concurrent worker that bypasses tick's pre-read.
+  if(jobs.some(j=>j.status==="COMPLETED" && j.proposedSourceUrl!==null))
+    return blocked("SOURCE_JOB_SETTLEMENT_PENDING");
   const counts=Object.fromEntries(REASONS.map(reason=>[reason,0]));
   for(const j of claimed)counts[j.reason]++;
   return {code:null,enrolled:true,counts,jobs,committedCalls,committedCents,
