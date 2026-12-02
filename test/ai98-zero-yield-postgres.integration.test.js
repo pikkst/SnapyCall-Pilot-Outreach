@@ -800,9 +800,9 @@ integrationTest("canonical three-table policy guards and restricted-role lifecyc
 });
 
 
-policyTransactionTest("committed claim survives actual worker process exit and restart without replay", async (db,enrolled)=>{
-  const scope=await fixture(db,{enrolled,freshCount:2});
-  await ownerBudget(db,scope);
+dualPolicyTransactionTest("committed claim survives actual worker process exit and restart without replay", async (db,enrolled,owner,freshClient)=>{
+  const scope=await fixture(owner,{runtime:db,enrolled,freshCount:2});
+  await ownerBudget(owner,scope);
   const childSource = `
     import { PrismaClient } from "@prisma/client";
     import { writeSync } from "node:fs";
@@ -810,12 +810,24 @@ policyTransactionTest("committed claim survives actual worker process exit and r
     import { REVIEWED_RESEARCH_TIME } from "./test/helpers/reviewed-research-clock.js";
     import { assertAuditFixtureUrls, verifyAuditFixtureConnections } from "./test/helpers/audit-postgres-target.js";
     import { claimPersonSourceJob } from "./server/research-person-source-executor.js";
-    assertAuditFixtureUrls();
+    const restricted = process.env.AI98_RESTRICTED_WORKER === "isolated-ci";
+    if (!restricted) assertAuditFixtureUrls();
     mock.timers.enable({ apis:["Date"], now: REVIEWED_RESEARCH_TIME });
     const db = new PrismaClient();
-    const reader = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
-    try { await verifyAuditFixtureConnections(db, reader); }
-    finally { await reader.$disconnect(); }
+    if (restricted) {
+      const url = new URL(process.env.DATABASE_URL);
+      if (process.env.GITHUB_ACTIONS !== "true" || url.username !== "ai98_runtime_login" ||
+          url.hostname !== "localhost" || url.port !== "5432" || url.pathname !== "/snapycall_ci" ||
+          url.search !== "?schema=public" || process.env.DIRECT_URL !== process.env.DATABASE_URL ||
+          process.env.AUDIT_DATABASE_URL || process.env.AI98_RUNTIME_DATABASE_URL) throw Error("RESTRICTED_WORKER_ENV_INVALID");
+      const [identity] = await db.$queryRawUnsafe("SELECT current_database() AS database, current_user AS role, session_user AS login");
+      if (identity.database !== "snapycall_ci" || identity.role !== "ai98_runtime_login" ||
+          identity.login !== identity.role) throw Error("RESTRICTED_WORKER_IDENTITY_INVALID");
+    } else {
+      const reader = new PrismaClient({ datasourceUrl: process.env.AUDIT_DATABASE_URL });
+      try { await verifyAuditFixtureConnections(db, reader); }
+      finally { await reader.$disconnect(); }
+    }
     const scope = JSON.parse(process.argv[1]);
     const result = await claimPersonSourceJob(db, {
       ...scope, provider:"gemini", model:"gemini-3-flash-preview"
@@ -826,9 +838,17 @@ policyTransactionTest("committed claim survives actual worker process exit and r
     process.exit(0);
   `;
   const startWorker=async()=>{
+    const childEnv = {...process.env};
+    if (owner !== db) {
+      childEnv.DATABASE_URL = process.env.AI98_RUNTIME_DATABASE_URL;
+      childEnv.DIRECT_URL = childEnv.DATABASE_URL;
+      childEnv.AI98_RESTRICTED_WORKER = "isolated-ci";
+      delete childEnv.AUDIT_DATABASE_URL;
+      delete childEnv.AI98_RUNTIME_DATABASE_URL;
+    }
     const result=await promisify(execFile)(process.execPath,[
       "--input-type=module","-e",childSource,JSON.stringify(scope)
-    ],{cwd:fileURLToPath(new URL("../",import.meta.url)),timeout:15000});
+    ],{cwd:fileURLToPath(new URL("../",import.meta.url)),timeout:15000,env:childEnv});
     return JSON.parse(result.stdout);
   };
   assert.deepEqual(await startWorker(),{status:"CLAIMED",code:null});
@@ -1130,24 +1150,24 @@ dualIntegrationTest("enrolled quality stop is rechecked inside the claim transac
 });
 for(const corruption of ["missing-job","missing-reservation","missing-ledger-row","duplicate-reservation","cross-campaign-duplicate","wrong-amount","wrong-scope","missing-audit","missing-settlement","duplicate-reserve-event","duplicate-settlement-event",
     "foreign-scope-duplicate-event","wrong-settlement-reservation","wrong-settlement-cycle","counter-drift","cycle-membership"]){
-  integrationTest("enrolled corrupted history: "+corruption,async db=>{
-    const scope=await fixture(db,{enrolled:true,freshCount:6,callCap:corruption==="cycle-membership"?1:6,fullCallCap:6});
-    await ownerBudget(db,scope);
-    const first=await claim(db,scope); await settleFixture(db,first);
+  dualIntegrationTest("enrolled corrupted history: "+corruption,async (db,owner,freshClient)=>{
+    const scope=await fixture(owner,{runtime:db,enrolled:true,freshCount:6,callCap:corruption==="cycle-membership"?1:6,fullCallCap:6});
+    await ownerBudget(owner,scope);
+    const first=await claim(db,scope); await settleFixture(owner,first,{runtime:db});
     if(corruption==="missing-job"){
       const queued=await db.researchPersonSourceJob.findFirst({where:{campaignId:scope.campaignId,status:"QUEUED"}});
-      await db.researchPersonSourceJob.delete({where:{id:queued.id}});
+      await owner.researchPersonSourceJob.delete({where:{id:queued.id}});
     }else if(corruption==="missing-reservation"){
-      await db.researchPersonSourceJob.update({where:{id:first.jobId},data:{spendReservationId:null}});
+      await owner.researchPersonSourceJob.update({where:{id:first.jobId},data:{spendReservationId:null}});
     }else if(corruption==="missing-ledger-row"){
-      await db.researchSpendReservation.delete({where:{id:first.reservationId}});
+      await owner.researchSpendReservation.delete({where:{id:first.reservationId}});
     }else if(corruption==="duplicate-reservation" || corruption==="cross-campaign-duplicate"){
       let target;
       if(corruption==="duplicate-reservation"){
-        const second=await claim(db,scope); await settleFixture(db,second);
+        const second=await claim(db,scope); await settleFixture(owner,second,{runtime:db});
         target=await db.researchPersonSourceJob.findUnique({where:{id:second.jobId}});
       }else{
-        const foreign=await fixture(db,{freshCount:1});
+        const foreign=await fixture(owner,{runtime:db,freshCount:1});
         target=await db.researchPersonSourceJob.findFirst({where:{campaignId:foreign.campaignId}});
       }
       assert.ok(target);
@@ -1164,7 +1184,9 @@ for(const corruption of ["missing-job","missing-reservation","missing-ledger-row
       // Exercise defence in depth only in a rollback-only disposable owner
       // transaction, modelling corruption if the historical index is absent.
       // Keep canonical locks, history reads and blocked worker transports real.
-      await assert.rejects(db.$transaction(async tx=>{
+      // This schema-corruption scenario requires owner DDL and intentionally remains
+      // a rollback-only baseline proof; the restricted lane proves uniqueness denial.
+      if(owner===db)await assert.rejects(owner.$transaction(async tx=>{
         await tx.$executeRawUnsafe('DROP INDEX "ResearchPersonSourceJob_spendReservationId_key"');
         await duplicate(tx);
         const nested=new Proxy(tx,{get(object,key){
@@ -1180,13 +1202,13 @@ for(const corruption of ["missing-job","missing-reservation","missing-ledger-row
       assert.deepEqual(await counts(db,scope),before);
       return;
     }else if(corruption==="wrong-amount"){
-      await db.researchSpendReservation.update({where:{id:first.reservationId},data:{reservedCents:price.worstCaseCents+1}});
+      await owner.researchSpendReservation.update({where:{id:first.reservationId},data:{reservedCents:price.worstCaseCents+1}});
     }else if(corruption==="wrong-scope"){
-      await db.researchSpendReservation.update({where:{id:first.reservationId},data:{workspaceId:"csyntheticwrongscope1"}});
+      await owner.researchSpendReservation.update({where:{id:first.reservationId},data:{workspaceId:"csyntheticwrongscope1"}});
     }else if(corruption==="missing-audit"){
-      await db.auditEvent.deleteMany({where:{entityId:first.jobId,action:"research.person-source.spend.reserved"}});
+      await owner.auditEvent.deleteMany({where:{entityId:first.jobId,action:"research.person-source.spend.reserved"}});
     }else if(corruption==="missing-settlement"){
-      await db.auditEvent.deleteMany({where:{entityId:first.jobId,action:"research.person-source.attempt.settled"}});
+      await owner.auditEvent.deleteMany({where:{entityId:first.jobId,action:"research.person-source.attempt.settled"}});
     }else if(["duplicate-reserve-event","duplicate-settlement-event","foreign-scope-duplicate-event",
       "wrong-settlement-reservation","wrong-settlement-cycle"].includes(corruption)){
       const action=corruption==="duplicate-reserve-event"?"research.person-source.spend.reserved":"research.person-source.attempt.settled";
@@ -1195,19 +1217,19 @@ for(const corruption of ["missing-job","missing-reservation","missing-ledger-row
       if(corruption.startsWith("wrong-settlement")){
         const metadata={...event.metadata,...(corruption==="wrong-settlement-reservation"?
           {reservationId:randomUUID()}:{cycleIndex:1})};
-        await db.auditEvent.update({where:{id:event.id},data:{metadata}});
+        await owner.auditEvent.update({where:{id:event.id},data:{metadata}});
       }else{
         const metadata=corruption==="foreign-scope-duplicate-event"?
           {...event.metadata,campaignId:"csyntheticforeigncampaign1",workspaceId:"csyntheticforeignworkspace1"}:event.metadata;
-        await db.auditEvent.create({data:{actorId:event.actorId,entityId:event.entityId,action,metadata}});
+        await owner.auditEvent.create({data:{actorId:event.actorId,entityId:event.entityId,action,metadata}});
       }
     }else if(corruption==="counter-drift"){
-      await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{startedCalls:2}});
+      await owner.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{startedCalls:2}});
     }else{
-      await db.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{status:"PARTIAL_BUDGET"}});
+      await owner.researchPersonSourceApproval.update({where:{campaignId:scope.campaignId},data:{status:"PARTIAL_BUDGET"}});
       assert.equal((await createNextSourceCycle(db,scope,{allocationExecution:scope})).status,"CREATED");
       const j=await db.researchPersonSourceJob.findFirst({where:{campaignId:scope.campaignId,cycleIndex:1}});
-      await db.researchPersonSourceJob.update({where:{id:j.id},data:{cycleIndex:0}});
+      await owner.researchPersonSourceJob.update({where:{id:j.id},data:{cycleIndex:0}});
     }
     await assertBlockedWorker(db,scope,"SOURCE_ALLOCATION_HISTORY_INVALID");
   });
