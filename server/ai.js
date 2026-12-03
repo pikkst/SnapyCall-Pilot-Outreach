@@ -4,6 +4,7 @@ export const aiConfigSchema = z.object({
   provider: z.enum(["openai", "gemini", "anthropic"]),
   model: z.string().min(2).max(80).regex(/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/),
   apiKey: z.string().min(8).max(4096).optional(),
+  retrievalMode: z.enum(["AUTO", "GOOGLE", "TAVILY", "DISABLED"]).optional(),
 });
 
 async function safePost(url, headers, payload, signal) {

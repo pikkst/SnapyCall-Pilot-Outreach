@@ -1519,3 +1519,30 @@ function dualPolicyTransactionTest(name,fn) {
   for(const enrolled of [false,true])dualIntegrationTest(name+(enrolled?" [enrolled]":" [legacy]"),
     (db,owner,freshClient)=>fn(db,enrolled,owner,freshClient));
 }
+
+
+// Run in the existing isolated owner and restricted-runtime lanes.
+dualLegacyTest("Google Search quota serializes independent connections and fences source stage", async (db,owner,freshClient) => {
+  const { reserveGoogleSearchQuota } = await import("../server/google-search-usage.js");
+  const { stopSourceOnGoogleQuota } = await import("../server/research-person-source-runner.js");
+  const scope = await fixture(owner,{runtime:db,freshCount:2,callCap:2});
+  const other = freshClient();
+  const ids = Array.from({length:16},()=>randomUUID());
+  try {
+    for (const reservationId of ids.slice(0,14)) {
+      const result = await db.$transaction(tx=>reserveGoogleSearchQuota(tx,{ownerId:scope.ownerId,reservationId}));
+      assert.equal(result.allowed,true);
+    }
+    const results = await Promise.all([db,other].map((client,i)=>client.$transaction(tx=>
+      reserveGoogleSearchQuota(tx,{ownerId:scope.ownerId,reservationId:ids[14+i]}))));
+    assert.equal(results.filter(x=>x.allowed).length,1);
+    assert.equal(results.find(x=>!x.allowed).code,"GOOGLE_SEARCH_DAILY_LIMIT");
+    assert.equal((await stopSourceOnGoogleQuota(db,scope,"GOOGLE_SEARCH_DAILY_LIMIT")).status,"PARTIAL");
+    assert.equal((await db.researchFullRun.findUnique({where:{campaignId:scope.campaignId}})).lastCode,"GOOGLE_SEARCH_DAILY_LIMIT");
+    assert.equal((await db.researchPersonSourceApproval.findUnique({where:{campaignId:scope.campaignId}})).status,"QUOTA_STOP");
+    assert.equal((await db.researchPersonSourceJob.count({where:{campaignId:scope.campaignId,status:"QUEUED"}})),2);
+  } finally {
+    await other.$disconnect();
+    await owner.auditEvent.deleteMany({where:{entityId:{in:ids},action:"research.google-search.reserved"}});
+  }
+});

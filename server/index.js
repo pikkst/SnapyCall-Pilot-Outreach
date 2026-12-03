@@ -1,3 +1,4 @@
+import { observeGoogleSearch, readGoogleSearchUsage, requireGoogleSearchQuota, GoogleSearchQuotaExceeded } from "./google-search-usage.js";
 import "dotenv/config";
 import express from "express";
 import helmet from "helmet";
@@ -746,7 +747,7 @@ async function ownerResearchBudgetReadiness(ownerId) {
   const [snapshot, setting] = await Promise.all([
     readOwnerBudgetSnapshot(prisma, ownerId),
     prisma.aiSetting.findUnique({
-      where: { ownerId }, select: { provider: true, model: true },
+      where: { ownerId }, select: { provider: true, model: true, retrievalMode: true },
     }),
   ]);
   // Project the exact saved provider/model through the same reviewed tariff
@@ -930,6 +931,7 @@ app.post("/api/discovery/gemini3-one-shot", candidateReadScope, requireOrigin,
           maxConcurrent: prefs.maxConcurrent,
         });
         const reservationId = randomUUID();
+        await requireGoogleSearchQuota(tx, { ownerId: identity.id, reservationId });
         // The budget row lock serializes the consumed marker across every
         // workspace, browser tab and Render worker for this owner.
         await reserveOwnerSpend(tx, {
@@ -960,6 +962,9 @@ app.post("/api/discovery/gemini3-one-shot", candidateReadScope, requireOrigin,
         return { reservationId, leaseId, quota };
       });
     } catch (error) {
+      if (error instanceof GoogleSearchQuotaExceeded) {
+        return res.status(429).json({ code: error.code, error: "Google Search application quota unavailable" });
+      }
       if (error?.code === "GEMINI3_TEST_ALREADY_USED") {
         return res.status(409).json({ code: "GEMINI3_TEST_ALREADY_USED",
           error: "The one-shot experiment is already consumed. No replay allowed." });
@@ -1088,9 +1093,7 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
   // reserve/settle integration and verified prices land in #44.
   let priceEnvelope;
   try {
-    priceEnvelope = requireResearchPriceEnvelope({
-      provider: setting.provider, model: setting.model,
-    }, { nativeSearchOnly: true });
+    priceEnvelope = requireResearchPriceEnvelope(setting, { nativeSearchOnly: true });
   } catch (error) {
     if (error instanceof ResearchPricingUnavailable) {
       return res.status(503).json({
@@ -1133,6 +1136,9 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
       // the workspace lease and daily quota. A failed monetary reservation
       // rolls back the lease and never consumes a daily attempt.
       const reservationId = randomUUID();
+      if (priceEnvelope.retrievalProvider === "google") {
+        await requireGoogleSearchQuota(tx, { ownerId: identity.id, reservationId });
+      }
       await reserveOwnerSpend(tx, {
         ownerId: identity.id, workspaceId: req.candidateScope, reservationId,
         worstCaseCents: priceEnvelope.worstCaseCents,
@@ -1151,6 +1157,9 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
       return { ...quota, preferences, leaseId, reservationId };
     });
   } catch (error) {
+    if (error instanceof GoogleSearchQuotaExceeded) {
+      return res.status(429).json({ code: error.code, error: "Google Search application quota unavailable" });
+    }
     if (error instanceof ResearchQuotaExceeded) {
       return res.status(429).json({ error: "Daily research quota reached",
         code: "RESEARCH_QUOTA_EXCEEDED" });
@@ -1203,9 +1212,11 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
       await settle(0);
       return res.status(403).json({ error: "Workspace membership revoked" });
     }
-    const output = await researchCandidates({
-      ...input, provider: setting.provider, model: setting.model, apiKey,
-    });
+    const searchInput = { ...input, provider: setting.provider, model: setting.model, apiKey };
+    const output = await (setting.provider === "gemini"
+      ? observeGoogleSearch(prisma, { ownerId: identity.id, reservationId: quota.reservationId },
+          onGoogleSearchResponse => researchCandidates(searchInput, { onGoogleSearchResponse }))
+      : researchCandidates(searchInput));
     // Only server-side provider usage with a reviewed exact-model tariff can
     // reduce the reservation. Missing or unsupported usage keeps the entire
     // worst-case amount charged; browser numbers are never accepted.
@@ -2203,7 +2214,7 @@ app.get("/api/research-campaigns/:id/approved-run",
     if (!run && env.AI_AGENT_AUTORUN_ENABLED === "true") {
       const setting = await prisma.aiSetting.findUnique({
         where: { ownerId: identity.id },
-        select: { provider: true, model: true },
+        select: { provider: true, model: true, retrievalMode: true },
       });
       if (setting) {
         try {
@@ -2533,10 +2544,11 @@ app.post("/api/candidates", candidateReadScope, requireOrigin, safe(async (req, 
 
 app.get("/api/ai-settings", aiOwnerAuthenticated, safe(async (req, res) => {
   const setting = await prisma.aiSetting.findUnique({ where: { ownerId: req.aiOwnerId } });
+  const googleSearchUsage = await readGoogleSearchUsage(prisma, req.aiOwnerId);
   res.json(setting ? {
-    provider: setting.provider, model: setting.model,
-    keyConfigured: true, fingerprint: setting.keyFingerprint,
-  } : { provider: "gemini", model: "gemini-3-flash-preview", keyConfigured: false });
+    googleSearchUsage, provider: setting.provider, model: setting.model,
+    keyConfigured: true, fingerprint: setting.keyFingerprint, retrievalMode: setting.retrievalMode,
+  } : { provider: "gemini", model: "gemini-3-flash-preview", keyConfigured: false, retrievalMode: "AUTO", googleSearchUsage });
 }));
 app.put("/api/ai-settings", ...aiWrite, safe(async (req, res) => {
   const input = aiConfigSchema.parse(req.body);
@@ -2554,13 +2566,15 @@ app.put("/api/ai-settings", ...aiWrite, safe(async (req, res) => {
       where: { ownerId: req.aiOwnerId },
       create: {
         ownerId: req.aiOwnerId, provider: input.provider, model: input.model,
-        encryptedApiKey, keyFingerprint: fingerprint,
+        encryptedApiKey, keyFingerprint: fingerprint, retrievalMode: input.retrievalMode ?? "AUTO",
       },
-      update: { provider: input.provider, model: input.model, encryptedApiKey, keyFingerprint: fingerprint },
+      update: { provider: input.provider, model: input.model, encryptedApiKey, keyFingerprint: fingerprint,
+        ...(input.retrievalMode === undefined ? {} : { retrievalMode: input.retrievalMode }) },
     });
     await tx.auditEvent.create({ data: {
       actorId: req.aiOwnerId, action: "ai.settings.updated", entityId: req.aiOwnerId,
-      metadata: { provider: input.provider, model: input.model },
+      metadata: { provider: input.provider, model: input.model,
+        ...(input.retrievalMode === undefined ? {} : { retrievalMode: input.retrievalMode }) },
     } });
   });
   res.json({ saved: true, keyConfigured: true, fingerprint });

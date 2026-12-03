@@ -1,3 +1,4 @@
+import { observeGoogleSearch, requireGoogleSearchQuota } from "./google-search-usage.js";
 // One bounded, explicitly invoked campaign work unit. No background loop.
 // All chargeable calls reuse existing BYOK, price, quota, concurrency, spend
 // reservation/settlement and workspace-membership contracts.
@@ -98,9 +99,7 @@ export async function runOneCampaignTask(db, {
     try { assertWebResearchModel(setting.provider, setting.model); }
     catch { throw new ResearchWorkerPreflightError("RESEARCH_MODEL_UNSUPPORTED"); }
   }
-  const price = requireResearchPriceEnvelope({
-    provider: setting.provider, model: setting.model,
-  });
+  const price = requireResearchPriceEnvelope(setting);
   const plan = resolveCampaignResearchExecution({
     provider: setting.provider, model: setting.model, price, search,
     tavilyApiKey, tavilyEnabled, accountCapVerified,
@@ -138,6 +137,9 @@ export async function runOneCampaignTask(db, {
         workspaceId, userId: ownerId, maxConcurrent: preferences.maxConcurrent,
       });
       const reservationId = randomUUID();
+      if (price.retrievalProvider === "google") {
+        await requireGoogleSearchQuota(tx, { ownerId, reservationId, now: now() });
+      }
       await reserveOwnerSpend(tx, { ownerId, workspaceId, reservationId,
         worstCaseCents: price.worstCaseCents });
       await reserveResearchAttempt(tx, { workspaceId, userId: ownerId,
@@ -200,7 +202,7 @@ export async function runOneCampaignTask(db, {
         },
       } }));
       invoked = true;
-      const result = await plan.search({
+      const searchInput = {
         query: claim.query, limit: claim.limit,
         provider: setting.provider, model: setting.model, apiKey,
         ...(plan.dualProvider ? {
@@ -208,7 +210,11 @@ export async function runOneCampaignTask(db, {
           maxResults: plan.maxResults,
           maxInputTokens: plan.maxInputTokens,
         } : {}),
-      });
+      };
+      const result = await (setting.provider === "gemini" && !plan.dualProvider
+        ? observeGoogleSearch(db, { ownerId, reservationId }, onGoogleSearchResponse =>
+            plan.search(searchInput, { onGoogleSearchResponse }))
+        : plan.search(searchInput));
       providerReturned = true;
       // Best-effort receipt only; telemetry failure must not turn a valid
       // provider response into another chargeable attempt.

@@ -71,7 +71,7 @@ export async function approvePersonSourceResearch(db, {
   // Read-only model lookup: pricing must be from the same approved registry as
   // discovery, not user-supplied rates or an unverified provider capability.
   const setting = await db.aiSetting.findUnique({
-    where: { ownerId }, select: { provider: true, model: true },
+    where: { ownerId }, select: { provider: true, model: true, retrievalMode: true },
   });
   if (!setting) return { status: 409, code: "RESEARCH_AI_SETTINGS_REQUIRED" };
   const price = requireResearchPriceEnvelope(setting);

@@ -1,6 +1,7 @@
 // One DB-persisted campaign per tick. Designed for a single Render process.
 // It is restart-safe at the DB lease boundary but availability requires a
 // continuously running worker/scheduler; a sleeping free instance is NOT one.
+import { GoogleSearchQuotaExceeded } from "./google-search-usage.js";
 import { runOneCampaignTask } from "./research-campaign-worker.js";
 import { ResearchPacingRequired, ResearchQuotaExceeded } from "./research-quota.js";
 import { finishApprovedRunTask, pauseApprovedRun,
@@ -35,6 +36,10 @@ export async function tickApprovedCampaignRun(db, {
     await finish(db, { ...scope, result });
     return { status: result.status, code: result.code ?? null };
   } catch (error) {
+    if (error instanceof GoogleSearchQuotaExceeded) {
+      await pause(db, { ...scope, code: error.code });
+      return { status: "PAUSED", code: error.code };
+    }
     if (error instanceof ResearchPacingRequired) {
       // The failed transaction reserved no money, quota or task claim.
       // Persist an informational wait under the normal membership and

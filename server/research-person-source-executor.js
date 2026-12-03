@@ -1,3 +1,4 @@
+import { observeGoogleSearch, requireGoogleSearchQuota } from "./google-search-usage.js";
 // An authorized person-source task is a distinct paid research unit.
 // Claim, owner-wide budget reservation and quota are one atomic transaction.
 // Existing ResearchCampaignTask and Candidate acceptance contracts are untouched.
@@ -168,10 +169,10 @@ export function personSourceSearchQuery({ name, category, reason = "ALTERNATE_EM
 // This stage uses a frozen manifest of observation fingerprints rather than
 // trusting the statuses returned by the browser or cached running task.
 export async function claimPersonSourceJob(db, {
-  campaignId, workspaceId, ownerId, provider, model,
+  campaignId, workspaceId, ownerId, provider, model, retrievalMode = "AUTO",
 }, { now = new Date(), allocationExecution } = {}) {
   validateScope({ campaignId, workspaceId, ownerId }, now);
-  const price = requireResearchPriceEnvelope({ provider, model });
+  const price = requireResearchPriceEnvelope({ provider, model, retrievalMode });
   return db.$transaction(async tx => {
     if (!await lockActiveWorkspaceMembership(tx, { workspaceId, userId: ownerId })) {
       return { status: "BLOCKED", code: "WORKSPACE_ACCESS_REVOKED" };
@@ -312,6 +313,9 @@ export async function claimPersonSourceJob(db, {
       workspaceId, userId: ownerId, maxConcurrent: preferences.maxConcurrent,
     });
     const reservationId = randomUUID();
+    if (price.retrievalProvider === "google") {
+      await requireGoogleSearchQuota(tx, { ownerId, reservationId, now });
+    }
     await reserveOwnerSpend(tx, {
       ownerId, workspaceId, reservationId,
       worstCaseCents: price.worstCaseCents, now,
@@ -736,9 +740,7 @@ export async function runOnePersonSourceJob(db, {
   // Reuse the discovery executor's exact provider-specific billing contract.
   // Gemini 3's approved tariff is Tavily Basic + text-only Gemini, NEVER
   // Google's differently billed grounding search on the same model.
-  const price = requireResearchPriceEnvelope({
-    provider: setting.provider, model: setting.model,
-  });
+  const price = requireResearchPriceEnvelope(setting);
   const plan = resolveCampaignResearchExecution({
     provider: setting.provider, model: setting.model, price, search,
     tavilyApiKey, tavilyEnabled, accountCapVerified,
@@ -747,7 +749,7 @@ export async function runOnePersonSourceJob(db, {
   // source-stage approval. Claim transaction rechecks model and pricing.
   const claim = await claimPersonSourceJob(db, {
     campaignId, workspaceId, ownerId,
-    provider: setting.provider, model: setting.model,
+    provider: setting.provider, model: setting.model, retrievalMode: setting.retrievalMode,
   }, { now: now(), allocationExecution });
   if (claim.status !== "CLAIMED") return claim;
   let invoked = false;
@@ -787,7 +789,7 @@ export async function runOnePersonSourceJob(db, {
       }
     }
     invoked = true;
-    result = await plan.search({
+    const searchInput = {
       query: claim.query, limit: 5, provider: claim.provider,
       model: claim.model, apiKey: key,
       ...(plan.dualProvider ? {
@@ -796,7 +798,11 @@ export async function runOnePersonSourceJob(db, {
         sourceSubject: { name: claim.name, category: claim.category },
         excludeDomains,
       } : {}),
-    });
+    };
+    result = await (claim.provider === "gemini" && !plan.dualProvider
+      ? observeGoogleSearch(db, { ownerId, reservationId: claim.reservationId }, onGoogleSearchResponse =>
+          plan.search(searchInput, { onGoogleSearchResponse }))
+      : plan.search(searchInput));
     const inspected = await inspectEvidenceBackedPersonSources(result, claim,
       { retrieve, mayFollowLinked: () =>
         claim.leaseUntil.getTime() - now().getTime() > 18000 });

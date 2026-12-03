@@ -159,6 +159,24 @@ export const researchPricePolicyRegistry = Object.freeze({
   ]),
 });
 
+// Native Gemini 3 grounding is a distinct policy candidate. The daily project
+// quota is not a request-local bound and the free allowance is shared.
+// Founder-authorized application-quota experiment. Search is accounted
+// separately from token spend. This is NOT a hard upstream invoice cap.
+// This explicit exception does not authorize any other model or tariff.
+export const gemini3NativeGooglePolicy = Object.freeze({
+  provider: "gemini", model: "gemini-3-flash-preview",
+  retrievalProvider: "google", enforcementReady: true,
+  externalSpendHardCapped: false,
+  priceVersion: "gemini3-native-google-search-2026-12-03",
+  billingContractVersion: "gemini3-google-search-query-v1",
+  validFrom: "2026-12-03T00:00:00Z", expiresAt: "2027-01-01T00:00:00Z",
+  worstCaseCents: 2,
+  pricing: Object.freeze({ billingUnit: "tokens_only_experimental", searchCentsPerThousand: 0,
+    inputCentsPerMillion: 50, outputCentsPerMillion: 300 }),
+  usageLimits: Object.freeze({ maxInputTokens: 16384, maxOutputTokens: 3200 }),
+});
+
 // Compute a strictly conservative ceiling for the only currently modeled
 // billing shape. Other provider tool billing units require their own reviewed
 // capability contracts; we never reinterpret them as search requests.
@@ -184,6 +202,14 @@ export function calculateBoundedWorstCaseCents(pricing, limits) {
 // tariff; it does not register it or authorize any billable execution. Existing
 // single-provider policy behavior is unchanged.
 export function calculateResearchPricePolicyCeilingCents(policy) {
+  if (policy === gemini3NativeGooglePolicy || (policy?.priceVersion === gemini3NativeGooglePolicy.priceVersion &&
+      policy?.billingContractVersion === gemini3NativeGooglePolicy.billingContractVersion)) {
+    if (policy.pricing?.billingUnit !== "tokens_only_experimental" || policy.externalSpendHardCapped !== false ||
+        policy.pricing.inputCentsPerMillion !== 50 || policy.pricing.outputCentsPerMillion !== 300 ||
+        policy.pricing.searchCentsPerThousand !== 0 || policy.usageLimits?.maxInputTokens !== 16384 ||
+        policy.usageLimits?.maxOutputTokens !== 3200) return null;
+    return Math.ceil((16384 * 50 + 3200 * 300) / 1_000_000);
+  }
   if (policy?.billingContractVersion === "tavily-basic-gemini3-text-v1") {
     if (policy.provider !== "gemini" ||
         policy.model !== "gemini-3-flash-preview" ||
@@ -208,7 +234,7 @@ export class ResearchPricingUnavailable extends Error {
 // Fail closed for every provider/model/tool combination not explicitly
 // approved under a versioned, bounded price envelope. Never accept browser
 // pricing, unbounded provider search calls or a wildcard model allowance.
-export function requireResearchPriceEnvelope({ provider, model }, { nativeSearchOnly = false } = {}) {
+export function requireResearchPriceEnvelope({ provider, model, retrievalMode = "AUTO" }, { nativeSearchOnly = false } = {}) {
   if (typeof provider !== "string" || typeof model !== "string" ||
       !/^[a-z0-9][a-z0-9._-]{1,79}$/.test(model)) {
     throw new ResearchPricingUnavailable();
@@ -224,8 +250,13 @@ export function requireResearchPriceEnvelope({ provider, model }, { nativeSearch
     const expiry = Date.parse(version.expiresAt);
     return Number.isFinite(expiry) && start <= now && now < expiry;
   });
-  const policy = current.length === 1 ? current[0] : null;
+  const policy = retrievalMode === "GOOGLE" && key === "gemini:gemini-3-flash-preview"
+    ? gemini3NativeGooglePolicy : current.length === 1 ? current[0] : null;
   if (!policy || policy.enforcementReady !== true ||
+      !["AUTO", "GOOGLE", "TAVILY"].includes(retrievalMode) ||
+      (retrievalMode === "GOOGLE" && (provider !== "gemini" ||
+        !["gemini-2.5-google-search-grounded-prompt-v1", "gemini3-google-search-query-v1"].includes(policy.billingContractVersion))) ||
+      (retrievalMode === "TAVILY" && policy.retrievalProvider !== "tavily") ||
       // The legacy native-search endpoint must never borrow a text-only
       // dual-provider tariff to dispatch differently billed Google grounding.
       (nativeSearchOnly && policy.billingContractVersion === "tavily-basic-gemini3-text-v1") ||
@@ -237,7 +268,8 @@ export function requireResearchPriceEnvelope({ provider, model }, { nativeSearch
       policy.worstCaseCents < calculateResearchPricePolicyCeilingCents(policy) ||
       typeof policy.priceVersion !== "string" || !policy.priceVersion ||
       !Number.isFinite(Date.parse(policy.expiresAt)) ||
-      Date.parse(policy.expiresAt) <= now) {
+      Date.parse(policy.expiresAt) <= now ||
+      (policy.validFrom !== undefined && Date.parse(policy.validFrom) > now)) {
     throw new ResearchPricingUnavailable();
   }
   // Preserve the existing Date-valued envelope contract without returning
@@ -257,7 +289,7 @@ export function researchPriceReadiness({ setting, enabled, remainingCents }) {
   }
   let price;
   try {
-    price = requireResearchPriceEnvelope({ provider, model });
+    price = requireResearchPriceEnvelope(setting);
   } catch (error) {
     if (!(error instanceof ResearchPricingUnavailable)) throw error;
     return { provider, model, pricingStatus: "MODEL_PRICING_UNAVAILABLE",

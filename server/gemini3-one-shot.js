@@ -10,6 +10,17 @@ function units(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+// Count reported searches, not candidate results or estimated charges.
+// Missing or malformed metadata is unknown, never an assumed zero.
+export function countReportedGoogleSearchQueries(response) {
+  const candidates = response?.candidates;
+  if (!Array.isArray(candidates) || candidates.length !== 1) return null;
+  const queries = candidates[0]?.groundingMetadata?.webSearchQueries;
+  return Array.isArray(queries) && queries.length <= 100 &&
+    queries.every(query => typeof query === "string" && query.trim().length > 0)
+    ? queries.length : null;
+}
+
 export function summarizeGemini3TestResponse(response) {
   const raw = response?.usageMetadata;
   const candidate = Array.isArray(response?.candidates) ? response.candidates[0] : null;
@@ -17,9 +28,7 @@ export function summarizeGemini3TestResponse(response) {
   const inputTokens = units(raw?.promptTokenCount);
   const outputTokens = units(raw?.candidatesTokenCount);
   const thinkingTokens = units(raw?.thoughtsTokenCount ?? 0);
-  const searchQueries = Array.isArray(metadata?.webSearchQueries) &&
-    metadata.webSearchQueries.length <= 100
-    ? metadata.webSearchQueries.length : null;
+  const searchQueries = countReportedGoogleSearchQueries(response);
   const groundingChunks = Array.isArray(metadata?.groundingChunks) &&
     metadata.groundingChunks.length <= 200
     ? metadata.groundingChunks.length : null;

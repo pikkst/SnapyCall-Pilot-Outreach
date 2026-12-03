@@ -48,7 +48,7 @@ export async function approveCampaignRun(db, {
     Object.entries(input).filter(([key]) => key !== "fullRun")) : input;
   const limits = validateCampaignRunApproval(discoveryInput);
   const setting = await db.aiSetting.findUnique({ where: { ownerId },
-    select: { provider: true, model: true } });
+    select: { provider: true, model: true, retrievalMode: true } });
   if (!setting) return { status: 409, code: "RESEARCH_AI_SETTINGS_REQUIRED" };
   // Policy is checked again at execution before every reservation.
   const price = requireResearchPriceEnvelope(setting);
@@ -395,7 +395,8 @@ export async function pauseApprovedRun(db, {
 }) {
   const allow = new Set(["RUN_PREFLIGHT_BLOCKED", "RUN_EXECUTION_UNCERTAIN",
     "RUN_NO_READY_TASK", "RUN_PRICE_OR_MODEL_CHANGED",
-    "RUN_APPROVAL_EXPIRED"]);
+    "RUN_APPROVAL_EXPIRED", "GOOGLE_SEARCH_DAILY_LIMIT", "GOOGLE_SEARCH_MONTHLY_LIMIT",
+    "GOOGLE_SEARCH_USAGE_UNKNOWN", "GOOGLE_SEARCH_RESERVATION_EXISTS"]);
   const lastCode = allow.has(code) ? code : "RUN_EXECUTION_UNCERTAIN";
   await db.researchCampaignRun.updateMany({
     where: { campaignId, workspaceId, ownerId,

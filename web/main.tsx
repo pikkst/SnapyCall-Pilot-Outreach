@@ -191,7 +191,9 @@ type ResearchPreview = {
       "PUBLIC_SOURCE_INSPECTED_NO_CONTACT" | "PROVIDER_CITATION_ONLY";
     manualReviewRequired: true; individualEmailVerified: false }>;
 };
-type AiSetting = { provider: string; model: string; keyConfigured: boolean; fingerprint?: string };
+type RetrievalMode = "AUTO" | "GOOGLE" | "TAVILY" | "DISABLED";
+type GoogleSearchUsage = { dailyQueries: number; monthlyQueries: number; dailyUnknown: number; monthlyUnknown: number; dayUtc: string; monthUtc: string };
+type AiSetting = { googleSearchUsage?: GoogleSearchUsage | null; retrievalMode?: RetrievalMode; provider: string; model: string; keyConfigured: boolean; fingerprint?: string };
 type ResearchLimits = { dailyLimit: number; maxCandidates: number; maxConcurrent: number };
 type ResearchReconciliationOverview = {
   checkedAt: string; staleAfterMinutes: number; pendingReservations: number;
@@ -1952,7 +1954,7 @@ function App() {
     event.preventDefault();
     await execute(async () => {
       await api("/ai-settings", { method: "PUT", body: JSON.stringify({
-        provider: personalAi.provider, model: personalAi.model,
+        provider: personalAi.provider, model: personalAi.model, retrievalMode: personalAi.retrievalMode ?? "AUTO",
         ...(personalApiKey.trim() ? { apiKey: personalApiKey.trim() } : {}),
       }) });
       setPersonalApiKey("");
@@ -2232,7 +2234,7 @@ function App() {
   async function saveSettings(event: React.FormEvent) {
     event.preventDefault();
     await execute(async () => {
-      const payload = { provider: setting.provider, model: setting.model, ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}) };
+      const payload = { provider: setting.provider, model: setting.model, retrievalMode: setting.retrievalMode ?? "AUTO", ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}) };
       await api("/ai-settings", { method: "PUT", body: JSON.stringify(payload) });
       setApiKey("");
       await load();
@@ -3942,6 +3944,18 @@ function App() {
               </label>
               <label>Model <input required value={personalAi.model}
                 onChange={e => setPersonalAi({ ...personalAi, model: e.target.value })} /></label>
+              <label>Web search provider
+                <select value={personalAi.retrievalMode ?? "AUTO"} onChange={e => setPersonalAi({ ...personalAi, retrievalMode: e.target.value as RetrievalMode })}>
+                  <option value="AUTO">Automatic (existing policy)</option>
+                  <option value="GOOGLE">Google Search</option>
+                  <option value="TAVILY">Tavily Search</option>
+                  <option value="DISABLED">Web search disabled</option>
+                </select>
+              </label>
+              <p className="muted">Saving a selection does not launch research. Unsupported combinations remain blocked by the server.</p>
+              {personalAi.retrievalMode === "GOOGLE" && <p role="status">Google Search uses the shared application limits of 1,500 searches per UTC day and 5,000 per UTC month. Search is accounted against the application allowance; Gemini token accounting is separate. External project usage and provider overage are not hard-capped by this application.</p>}
+              <p className="muted">Google Search usage (application-observed, UTC): {personalAi.googleSearchUsage ?
+                `${personalAi.googleSearchUsage.dailyQueries} today / ${personalAi.googleSearchUsage.monthlyQueries} this month; unknown responses: ${personalAi.googleSearchUsage.dailyUnknown} today / ${personalAi.googleSearchUsage.monthlyUnknown} this month` : "Unavailable"}. Not the Google project quota.</p>
               {personalAi.provider === "gemini" && personalAi.model === "gemini-2.5-flash" &&
                 <button type="button" className="secondary" disabled={busy}
                   onClick={() => setPersonalAi({ ...personalAi, model: "gemini-3-flash-preview" })}>
@@ -3949,6 +3963,7 @@ function App() {
                 </button>}
               {personalAi.provider === "gemini" &&
                 personalAi.model === "gemini-3-flash-preview" &&
+                (personalAi.retrievalMode === undefined || ["AUTO", "TAVILY"].includes(personalAi.retrievalMode)) &&
                 <p role="status" className="muted">
                   Gemini 3 Flash uses one bounded Tavily Basic search,
                   followed by text-only Gemini extraction with no native
@@ -4386,6 +4401,18 @@ function App() {
         <form onSubmit={saveSettings}>
           <label>Provider<select value={setting.provider} onChange={e => setSetting({ ...setting, provider: e.target.value, model: defaultAiModels[e.target.value] ?? setting.model })}><option value="gemini">Google Gemini</option><option value="openai">OpenAI</option><option value="anthropic">Claude (Anthropic)</option></select></label>
           <label>Model ID<input required minLength={2} maxLength={80} value={setting.model} onChange={e => setSetting({ ...setting, model: e.target.value })} placeholder="gemini-3-flash-preview"/></label>
+          <label>Web search provider
+                <select value={setting.retrievalMode ?? "AUTO"} onChange={e => setSetting({ ...setting, retrievalMode: e.target.value as RetrievalMode })}>
+                  <option value="AUTO">Automatic (existing policy)</option>
+                  <option value="GOOGLE">Google Search</option>
+                  <option value="TAVILY">Tavily Search</option>
+                  <option value="DISABLED">Web search disabled</option>
+                </select>
+              </label>
+              <p className="muted">Saving a selection does not launch research. Unsupported combinations remain blocked by the server.</p>
+              {setting.retrievalMode === "GOOGLE" && <p role="status">Google Search uses the shared application limits of 1,500 searches per UTC day and 5,000 per UTC month. Search is accounted against the application allowance; Gemini token accounting is separate. External project usage and provider overage are not hard-capped by this application.</p>}
+              <p className="muted">Google Search usage (application-observed, UTC): {setting.googleSearchUsage ?
+                `${setting.googleSearchUsage.dailyQueries} today / ${setting.googleSearchUsage.monthlyQueries} this month; unknown responses: ${setting.googleSearchUsage.dailyUnknown} today / ${setting.googleSearchUsage.monthlyUnknown} this month` : "Unavailable"}. Not the Google project quota.</p>
           <label>API key<input type="password" autoComplete="new-password" placeholder={setting.keyConfigured ? "Key saved • leave blank to keep" : "Paste provider API key"} value={apiKey} onChange={e => setApiKey(e.target.value)} /></label>
           <div className="key-status">{setting.keyConfigured ? "● Key configured (fingerprint: " + setting.fingerprint + ")" : "○ No API key configured"}</div>
           <button disabled={busy}>Save AI configuration</button>
