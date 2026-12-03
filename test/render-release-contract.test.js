@@ -19,6 +19,11 @@ test("Render Blueprint keeps staging startup and build migration-free", () => {
   assert.deepEqual(configValues("autoDeployTrigger"), ["off"]);
 });
 
+test("Render Blueprint does not provision persistent admin bootstrap credentials", () => {
+  assert.doesNotMatch(blueprint, /^\s*-\s*key:\s*ADMIN_PASSWORD(?:_HASH)?\s*$/m);
+  assert.match(blueprint, /^\s*-\s*key:\s*ADMIN_EMAIL\s*$/m);
+});
+
 test("Render npm lifecycle does not indirectly invoke canonical migrations", () => {
   assert.equal(scripts.start, "node server/index.js");
   assert.equal(scripts.build, "prisma generate && vite build");

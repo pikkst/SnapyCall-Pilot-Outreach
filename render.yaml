@@ -24,8 +24,8 @@ services:
         sync: false
       - key: ADMIN_EMAIL
         sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
+      # Admin bootstrap is owner-only and completed before web startup.
+      # Do not provision a persistent ADMIN_PASSWORD in the service.
       - key: SESSION_SIGNING_KEY
         generateValue: true
       - key: AI_ENCRYPTION_KEY
