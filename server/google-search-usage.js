@@ -7,10 +7,16 @@ export async function observeGoogleSearch(db, { ownerId, reservationId }, invoke
   try {
     return await invoke(raw => { queries = countReportedGoogleSearchQueries(raw); });
   } finally {
-    await db.auditEvent.create({ data: {
-      actorId: ownerId, action: "research.google-search.usage",
-      entityId: reservationId, metadata: { searchQueries: queries },
-    } });
+    // Usage telemetry must not mask a provider outcome or cause a paid
+    // request to be replayed. Keep the existing settlement path authoritative.
+    try {
+      await db.$transaction(tx => tx.auditEvent.create({ data: {
+        actorId: ownerId, action: "research.google-search.usage",
+        entityId: reservationId, metadata: { searchQueries: queries },
+      } }));
+    } catch {
+      console.warn("[research] Google Search usage audit unavailable");
+    }
   }
 }
 

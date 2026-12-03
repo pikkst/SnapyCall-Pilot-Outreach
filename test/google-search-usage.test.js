@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { observeGoogleSearch, summarizeGoogleSearchUsage, readGoogleSearchUsage } from "../server/google-search-usage.js";
 test("counts raw responses even when evidence validation fails", async () => {
   const events = [];
-  const db = { auditEvent: { create: async ({data}) => events.push(data) } };
+  const db = { $transaction: fn => fn({ auditEvent: { create: async ({data}) => events.push(data) } }) };
   await assert.rejects(observeGoogleSearch(db, {ownerId:"owner", reservationId:"reservation"}, async receive => {
     receive({candidates:[{groundingMetadata:{webSearchQueries:["one","two"]}}]});
     throw Error("no evidence");
@@ -21,4 +21,16 @@ test("UTC counters distinguish known zero and unknown", () => {
 test("read is owner scoped and bounded", async () => {
   const db={auditEvent:{findMany:async args=>{assert.equal(args.where.actorId,"owner");assert.equal(args.take,10001);return [];}}};
   assert.equal((await readGoogleSearchUsage(db,"owner")).dailyQueries,0);
+});
+
+test("usage audit failure preserves successful result and original error without replay", async () => {
+  const db = { $transaction: async () => { throw Error("audit unavailable"); } };
+  let calls = 0;
+  const scope = { ownerId: "owner", reservationId: "reservation" };
+  const expected = { candidates: [] };
+  assert.equal(await observeGoogleSearch(db, scope, async () => { calls++; return expected; }), expected);
+  const original = Object.assign(Error("no evidence"), { code: "NO_VERIFIABLE_GROUNDING" });
+  await assert.rejects(observeGoogleSearch(db, scope, async () => { calls++; throw original; }),
+    error => error === original);
+  assert.equal(calls, 2);
 });

@@ -80,7 +80,7 @@ test("source-only domain feedback is scoped to a claimed campaign and does not a
     new URL("../server/research-provider-adapters.js", import.meta.url),
     "utf8");
   const start = executor.indexOf("let excludeDomains = [];");
-  const end = executor.indexOf("result = await plan.search", start);
+  const end = executor.indexOf("const searchInput = {", start);
   assert.ok(start >= 0 && end > start);
   const scoped = executor.slice(start, end);
   assert.match(scoped, /campaignId, status: "SOURCE_UNAVAILABLE"/);
