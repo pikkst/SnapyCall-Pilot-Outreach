@@ -1,4 +1,4 @@
-import { observeGoogleSearch, readGoogleSearchUsage } from "./google-search-usage.js";
+import { observeGoogleSearch, readGoogleSearchUsage, requireGoogleSearchQuota, GoogleSearchQuotaExceeded } from "./google-search-usage.js";
 import "dotenv/config";
 import express from "express";
 import helmet from "helmet";
@@ -931,6 +931,7 @@ app.post("/api/discovery/gemini3-one-shot", candidateReadScope, requireOrigin,
           maxConcurrent: prefs.maxConcurrent,
         });
         const reservationId = randomUUID();
+        await requireGoogleSearchQuota(tx, { ownerId: identity.id, reservationId });
         // The budget row lock serializes the consumed marker across every
         // workspace, browser tab and Render worker for this owner.
         await reserveOwnerSpend(tx, {
@@ -961,6 +962,9 @@ app.post("/api/discovery/gemini3-one-shot", candidateReadScope, requireOrigin,
         return { reservationId, leaseId, quota };
       });
     } catch (error) {
+      if (error instanceof GoogleSearchQuotaExceeded) {
+        return res.status(429).json({ code: error.code, error: "Google Search application quota unavailable" });
+      }
       if (error?.code === "GEMINI3_TEST_ALREADY_USED") {
         return res.status(409).json({ code: "GEMINI3_TEST_ALREADY_USED",
           error: "The one-shot experiment is already consumed. No replay allowed." });
@@ -1132,6 +1136,9 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
       // the workspace lease and daily quota. A failed monetary reservation
       // rolls back the lease and never consumes a daily attempt.
       const reservationId = randomUUID();
+      if (priceEnvelope.retrievalProvider === "google") {
+        await requireGoogleSearchQuota(tx, { ownerId: identity.id, reservationId });
+      }
       await reserveOwnerSpend(tx, {
         ownerId: identity.id, workspaceId: req.candidateScope, reservationId,
         worstCaseCents: priceEnvelope.worstCaseCents,
@@ -1150,6 +1157,9 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
       return { ...quota, preferences, leaseId, reservationId };
     });
   } catch (error) {
+    if (error instanceof GoogleSearchQuotaExceeded) {
+      return res.status(429).json({ code: error.code, error: "Google Search application quota unavailable" });
+    }
     if (error instanceof ResearchQuotaExceeded) {
       return res.status(429).json({ error: "Daily research quota reached",
         code: "RESEARCH_QUOTA_EXCEEDED" });
