@@ -1,0 +1,89 @@
+name: RD-05 disposable design feasibility
+on:
+  pull_request:
+    paths:
+      - "docs/AI98_RD05*"
+      - "docs/proposals/AI98_RD05_SOURCE_ONLY_ADMISSION.sql"
+      - "docs/proposals/rd05-*.mjs"
+      - "docs/proposals/rd05-*.sql"
+      - ".github/workflows/ai98-rd05-design-feasibility.yml"
+permissions:
+  contents: read
+jobs:
+  offline-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Pin accepted Slice A source independently of proposal branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin 16394088fed0df8675613ac13a91fd9d0afefe3a
+          git worktree add --detach "$RUNNER_TEMP/ai98-slice-a" 16394088fed0df8675613ac13a91fd9d0afefe3a
+          test "$(git -C "$RUNNER_TEMP/ai98-slice-a" rev-parse HEAD)" = 16394088fed0df8675613ac13a91fd9d0afefe3a
+      - name: Complete tracked-scope provenance and task consumer inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          node docs/proposals/rd05-consumer-inventory.mjs "$RUNNER_TEMP/ai98-slice-a" "$RUNNER_TEMP/rd05-consumer-inventory.json" | tee "$RUNNER_TEMP/rd05-consumer-inventory.log"
+      - name: Install accepted baseline dependencies and execute synthetic contract scenarios
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix "$RUNNER_TEMP/ai98-slice-a"
+          AI98_BASELINE_DIR="$RUNNER_TEMP/ai98-slice-a" node --test docs/proposals/rd05-source-only-feasibility.mjs | tee "$RUNNER_TEMP/rd05-offline-tests.log"
+          grep -x '# pass 8' "$RUNNER_TEMP/rd05-offline-tests.log"
+          grep -x '# fail 0' "$RUNNER_TEMP/rd05-offline-tests.log"
+          grep -x '# skipped 0' "$RUNNER_TEMP/rd05-offline-tests.log"
+      - name: Canonical disposable schema under non-superuser authority
+        shell: bash
+        run: |
+          set -euo pipefail
+          PGPASSWORD=test psql -X -h localhost -p 5432 -U test -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE rd05_migration_owner LOGIN PASSWORD 'rd05-fixture-owner-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+          CREATE DATABASE rd05_disposable OWNER rd05_migration_owner;
+          REVOKE ALL ON DATABASE rd05_disposable FROM PUBLIC;
+          SQL
+          export DATABASE_URL="postgresql://rd05_migration_owner:rd05-fixture-owner-only@localhost:5432/rd05_disposable?schema=public"
+          export DIRECT_URL="$DATABASE_URL"
+          cd "$RUNNER_TEMP/ai98-slice-a"
+          npx prisma migrate deploy
+          npx prisma migrate status
+      - name: Actual candidate DDL with legacy rows and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          PGPASSWORD=rd05-fixture-owner-only psql -X -h localhost -p 5432 -U rd05_migration_owner -d rd05_disposable -v ON_ERROR_STOP=1 -f docs/proposals/rd05-source-only-ddl-rehearsal.sql 2>&1 | tee "$RUNNER_TEMP/rd05-ddl.log"
+          grep -F 'RD05 actual disposable PostgreSQL candidate DDL rollback proof: PASS' "$RUNNER_TEMP/rd05-ddl.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rd05-design-evidence
+          path: |
+            ${{ runner.temp }}/rd05-consumer-inventory.json
+            ${{ runner.temp }}/rd05-consumer-inventory.log
+            ${{ runner.temp }}/rd05-offline-tests.log
+            ${{ runner.temp }}/rd05-ddl.log
+          if-no-files-found: warn
+          retention-days: 7
