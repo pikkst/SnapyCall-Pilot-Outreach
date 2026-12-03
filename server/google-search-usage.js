@@ -113,3 +113,15 @@ export async function reserveGoogleSearchQuota(tx, { ownerId, reservationId, now
   } });
   return decision;
 }
+
+export class GoogleSearchQuotaExceeded extends Error {
+  constructor(code) {
+    super("Google Search application quota unavailable");
+    this.name = "GoogleSearchQuotaExceeded";
+    this.code = code;
+  }
+}
+export async function requireGoogleSearchQuota(tx, scope) {
+  const decision = await reserveGoogleSearchQuota(tx, scope);
+  if (!decision.allowed) throw new GoogleSearchQuotaExceeded(decision.code);
+}

@@ -1,4 +1,4 @@
-import { observeGoogleSearch } from "./google-search-usage.js";
+import { observeGoogleSearch, requireGoogleSearchQuota } from "./google-search-usage.js";
 // An authorized person-source task is a distinct paid research unit.
 // Claim, owner-wide budget reservation and quota are one atomic transaction.
 // Existing ResearchCampaignTask and Candidate acceptance contracts are untouched.
@@ -313,6 +313,9 @@ export async function claimPersonSourceJob(db, {
       workspaceId, userId: ownerId, maxConcurrent: preferences.maxConcurrent,
     });
     const reservationId = randomUUID();
+    if (price.retrievalProvider === "google") {
+      await requireGoogleSearchQuota(tx, { ownerId, reservationId, now });
+    }
     await reserveOwnerSpend(tx, {
       ownerId, workspaceId, reservationId,
       worstCaseCents: price.worstCaseCents, now,

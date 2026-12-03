@@ -1,4 +1,4 @@
-import { observeGoogleSearch } from "./google-search-usage.js";
+import { observeGoogleSearch, requireGoogleSearchQuota } from "./google-search-usage.js";
 // One bounded, explicitly invoked campaign work unit. No background loop.
 // All chargeable calls reuse existing BYOK, price, quota, concurrency, spend
 // reservation/settlement and workspace-membership contracts.
@@ -137,6 +137,9 @@ export async function runOneCampaignTask(db, {
         workspaceId, userId: ownerId, maxConcurrent: preferences.maxConcurrent,
       });
       const reservationId = randomUUID();
+      if (price.retrievalProvider === "google") {
+        await requireGoogleSearchQuota(tx, { ownerId, reservationId, now: now() });
+      }
       await reserveOwnerSpend(tx, { ownerId, workspaceId, reservationId,
         worstCaseCents: price.worstCaseCents });
       await reserveResearchAttempt(tx, { workspaceId, userId: ownerId,
