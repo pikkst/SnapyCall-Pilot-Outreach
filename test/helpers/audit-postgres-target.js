@@ -15,7 +15,12 @@ export function assertAuditFixtureUrls(env = process.env) {
     assert.equal(url.port, writer.port);
     assert.equal(url.hostname, writer.hostname);
   }
-  assert.equal(writer.username, "test");
+  const restricted = env.AI98_RESTRICTED_TRANSACTION_TEST === "isolated-ci";
+  if (env.AI98_RESTRICTED_TRANSACTION_TEST) {
+    assert.equal(env.AI98_RESTRICTED_TRANSACTION_TEST, "isolated-ci");
+    assert.equal(env.GITHUB_ACTIONS, "true");
+  }
+  assert.equal(writer.username, restricted ? "ai98_migration_owner" : "test");
   assert.equal(direct.username, writer.username);
   assert.equal(reader.username, "audit_reader");
 }
@@ -26,7 +31,8 @@ export async function verifyAuditFixtureConnections(writer, reader) {
   const [[w], [r]] = await Promise.all([identity(writer), identity(reader)]);
   assert.equal(w.database, "snapycall_ci");
   assert.equal(r.database, w.database);
-  assert.equal(w.role, "test");
+  assert.equal(w.role, process.env.AI98_RESTRICTED_TRANSACTION_TEST === "isolated-ci"
+    ? "ai98_migration_owner" : "test");
   assert.equal(r.role, "audit_reader");
   assert.ok(w.host);
   assert.equal(r.host, w.host);

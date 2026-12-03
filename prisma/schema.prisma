@@ -504,6 +504,8 @@ model ResearchPersonSourceApproval {
   provider String
   model String
   priceVersion String
+  allocationPolicyVersion String?
+  allocationPolicyDigest String? @db.Char(64)
   worstCasePerCallCents Int
   maxCalls Int
   maxWorstCaseCents Int
@@ -535,6 +537,8 @@ model ResearchPersonSourceCycle {
   provider String
   model String
   priceVersion String
+  allocationPolicyVersion String?
+  allocationPolicyDigest String? @db.Char(64)
   worstCasePerCallCents Int
   maxCalls Int
   maxWorstCaseCents Int
@@ -606,6 +610,8 @@ model ResearchFullRun {
   provider String
   model String
   priceVersion String
+  allocationPolicyVersion String?
+  allocationPolicyDigest String? @db.Char(64)
   targetQualifiedContacts Int
   maxDiscoveryCalls Int
   maxSourceCalls Int

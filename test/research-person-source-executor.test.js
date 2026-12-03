@@ -107,6 +107,7 @@ function fixture({ member = true, campaignStatus = "PARTIAL",
     },
     researchPersonSourceCycle: {
       findFirst: async () => continuation ? cycle : null,
+      findMany: async () => continuation ? [cycle] : [],
       count: async () => 0,
       updateMany: async ({ data, where }) => {
         assert.equal(where.id, cycle.id);

@@ -6,6 +6,7 @@ import { isWorkspaceId, lockActiveWorkspaceMembership }
   from "./workspace-access.js";
 import { requireResearchPriceEnvelope } from "./research-price-policy.js";
 import { personSourceFingerprint } from "./research-person-source-queue.js";
+import { allocationState, allocationFields, explicitAllocationEnrollment } from "./research-source-allocation-policy.js";
 
 const MAX_CALLS = 250;
 const MAX_RUN_CENTS = 50_000;
@@ -56,11 +57,13 @@ export function validatePersonSourceApproval(input) {
 
 export async function approvePersonSourceResearch(db, {
   campaignId, workspaceId, ownerId, input,
-}, { now = () => new Date() } = {}) {
+}, { now = () => new Date(), allocationEnrollment } = {}) {
   if (![campaignId, workspaceId, ownerId].every(isWorkspaceId)) {
     throw new TypeError("Owner-scoped campaign required");
   }
   const limits = validatePersonSourceApproval(input);
+  const scope={campaignId,workspaceId,ownerId};
+  const explicitEnrollment=explicitAllocationEnrollment(allocationEnrollment,scope);
   const clock = now();
   if (!(clock instanceof Date) || !Number.isFinite(clock.getTime())) {
     throw new TypeError("Valid approval clock required");
@@ -94,15 +97,30 @@ export async function approvePersonSourceResearch(db, {
     if (!["PARTIAL", "COMPLETED"].includes(campaigns[0].status)) {
       return { status: 409, code: "DISCOVERY_NOT_TERMINAL" };
     }
+    const full=await tx.researchFullRun.findUnique({where:{campaignId}});
+    const charterState=allocationState(full,"charter");
+    if(charterState==="INVALID" || (explicitEnrollment && full))
+      return {status:409,code:"SOURCE_ALLOCATION_POLICY_INVALID"};
+    const enrolled=explicitEnrollment || charterState==="ENROLLED";
+    if(enrolled && (full && (full.workspaceId!==workspaceId || full.ownerId!==ownerId ||
+      full.status!=="SOURCE_PREPARE" || full.expiresAt<=clock || full.provider!==setting.provider ||
+      full.model!==setting.model || full.priceVersion!==price.priceVersion ||
+      limits.maxCalls>full.maxSourceCalls || limits.maxWorstCaseCents>full.maxSourceWorstCaseCents) ||
+      await tx.researchPersonSourceCycle.count({where:{campaignId}})!==0))
+      return {status:409,code:"SOURCE_ALLOCATION_POLICY_INVALID"};
     const jobs = await tx.researchPersonSourceJob.findMany({
       where: { campaignId },
       select: { observationId: true, evidenceFingerprint: true,
-        reason: true, status: true },
+        reason: true, status: true,
+        ...(enrolled?{attempts:true,cycleIndex:true,spendReservationId:true,leaseToken:true,leaseUntil:true,researchLeaseId:true,proposedSourceUrl:true}: {}) },
       orderBy: { observationId: "asc" }, take: MAX_CALLS + 1,
     });
     if (!jobs.length || jobs.length > MAX_CALLS) {
       return { status: 409, code: "SOURCE_JOB_COUNT_INVALID" };
     }
+    if(enrolled && jobs.some(j=>j.status!=="QUEUED" || j.attempts!==0 || j.cycleIndex!==0 ||
+      j.spendReservationId!==null || j.leaseToken!==null || j.leaseUntil!==null || j.researchLeaseId!==null || j.proposedSourceUrl!==null))
+      return {status:409,code:"SOURCE_ALLOCATION_HISTORY_INVALID"};
     if (limits.maxCalls > jobs.length) {
       return { status: 409, code: "SOURCE_RUN_CALL_CAP_EXCEEDS_JOBS" };
     }
@@ -110,7 +128,8 @@ export async function approvePersonSourceResearch(db, {
       where: { campaignId, id: { in: jobs.map(job => job.observationId) } },
       select: { id: true, name: true, category: true, citationUrl: true,
         groundingStatus: true, groundingResolvedUrl: true,
-        groundingProvenance: true, emailTriageStatus: true },
+        groundingProvenance: true, emailTriageStatus: true,
+        ...(enrolled?{candidateId:true,personSourceUrl:true}:{}) },
       take: MAX_CALLS + 1,
     });
     const live = new Map(observations.map(row => [row.id, row]));
@@ -119,13 +138,16 @@ export async function approvePersonSourceResearch(db, {
           job.evidenceFingerprint)) {
       return { status: 409, code: "SOURCE_JOB_EVIDENCE_CHANGED" };
     }
+    if(enrolled && observations.some(row=>row.candidateId!==null || row.personSourceUrl!==null ||
+      !["UNCHECKED","BLOCKED","NO_EMAIL"].includes(row.emailTriageStatus)))
+      return {status:409,code:"SOURCE_JOB_EVIDENCE_CHANGED"};
     let snapshot;
     try { snapshot = personSourceJobSnapshot(jobs); }
     catch { return { status: 409, code: "SOURCE_JOB_SNAPSHOT_REVIEW_REQUIRED" }; }
     // Prior account budget and provider quota are rechecked by the executor
     // at EACH dispatch; approval is intentionally not spend authorization
     // beyond the frozen provider/model/run job set.
-    const created = await tx.researchPersonSourceApproval.create({ data: {
+    const data = {
       campaignId, workspaceId, ownerId,
       provider: setting.provider, model: setting.model,
       priceVersion: price.priceVersion,
@@ -133,8 +155,10 @@ export async function approvePersonSourceResearch(db, {
       maxCalls: limits.maxCalls, maxWorstCaseCents: limits.maxWorstCaseCents,
       eligibleJobCount: jobs.length, jobSnapshotHash: snapshot,
       publicInspectionAuthorized: true,
-      expiresAt: new Date(clock.getTime() + APPROVAL_MS),
-    } });
+      expiresAt: enrolled && full ? full.expiresAt : new Date(clock.getTime() + APPROVAL_MS),
+    };
+    const created=await tx.researchPersonSourceApproval.create({data:{...data,
+      ...(enrolled?allocationFields("initial",data,{charter:full?.allocationPolicyDigest??null}):{})}});
     await tx.auditEvent.create({ data: {
       actorId: ownerId, entityId: campaignId,
       action: "research.campaign.person-source-run.approved",

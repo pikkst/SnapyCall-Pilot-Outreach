@@ -1,0 +1,189 @@
+name: AI98 #210 disposable privilege verification
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "server/**"
+      - "src/**"
+      - "web/**"
+      - "prisma/**"
+      - "scripts/**"
+      - "test/**"
+      - "package.json"
+      - "package-lock.json"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - "server/**"
+      - "src/**"
+      - "web/**"
+      - "prisma/**"
+      - "scripts/**"
+      - "test/**"
+      - "package.json"
+      - "package-lock.json"
+
+permissions:
+  contents: read
+
+jobs:
+  restricted-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        migration: [clean-start, upgrade]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      MIGRATION_MODE: ${{ matrix.migration }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Create independent fixture-only identities and databases
+        shell: bash
+        run: |
+          set -euo pipefail
+          PGPASSWORD=test psql -X -h localhost -p 5432 -U test -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE ai98_migration_owner LOGIN PASSWORD 'fixture_owner_only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+          CREATE ROLE ai98_runtime_login LOGIN PASSWORD 'fixture_runtime_only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+          CREATE ROLE audit_reader LOGIN PASSWORD 'fixture_reader_only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+          CREATE DATABASE pilot_test OWNER ai98_migration_owner;
+          CREATE DATABASE snapycall_ci OWNER ai98_migration_owner;
+          REVOKE ALL ON DATABASE pilot_test, snapycall_ci FROM PUBLIC;
+          GRANT CONNECT ON DATABASE pilot_test, snapycall_ci TO ai98_runtime_login;
+          GRANT CONNECT ON DATABASE snapycall_ci TO audit_reader;
+          SQL
+      - name: Canonical migrations under non-superuser direct migration LOGIN
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$MIGRATION_MODE" == upgrade ]]; then
+            mkdir -p "$RUNNER_TEMP/ai98-baseline"
+            git archive 9b38c32a7918410f1e8f48ea659decce3750ceee prisma | tar -x -C "$RUNNER_TEMP/ai98-baseline"
+          fi
+          for db in pilot_test snapycall_ci; do
+            export DATABASE_URL="postgresql://ai98_migration_owner:fixture_owner_only@localhost:5432/$db?schema=public"
+            export DIRECT_URL="$DATABASE_URL"
+            export PGPASSWORD=fixture_owner_only
+            conn=(psql -X -h localhost -p 5432 -U ai98_migration_owner -d "$db" -v ON_ERROR_STOP=1)
+            "${conn[@]}" -c 'SELECT current_database(), current_user, session_user, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls FROM pg_roles WHERE rolname=current_user'
+            if [[ "$MIGRATION_MODE" == upgrade ]]; then
+              npx prisma migrate deploy --schema "$RUNNER_TEMP/ai98-baseline/prisma/schema.prisma"
+            fi
+            npx prisma migrate deploy
+            npx prisma migrate status
+            before=$("${conn[@]}" -Atc 'SELECT md5(string_agg(migration_name||checksum, E'\''\n'\'' ORDER BY migration_name)) FROM "_prisma_migrations"')
+            test -n "$before"
+            npx prisma migrate deploy
+            after=$("${conn[@]}" -Atc 'SELECT md5(string_agg(migration_name||checksum, E'\''\n'\'' ORDER BY migration_name)) FROM "_prisma_migrations"')
+            test "$before" = "$after"
+            test "$("${conn[@]}" -Atc 'SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NULL AND rolled_back_at IS NULL')" = 0
+            echo "Canonical $MIGRATION_MODE and idempotent redeploy verified for $db"
+            "${conn[@]}" -f scripts/ai98-210-disposable-grants.sql
+            "${conn[@]}" <<'SQL'
+          BEGIN;
+          CREATE TABLE public.ai98_default_table (id integer);
+          CREATE SEQUENCE public.ai98_default_sequence;
+          CREATE FUNCTION public.ai98_default_function() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+          DO $proof$
+          BEGIN
+            IF has_table_privilege('ai98_runtime_login','public.ai98_default_table','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+              OR has_sequence_privilege('ai98_runtime_login','public.ai98_default_sequence','SELECT,UPDATE,USAGE')
+              OR has_function_privilege('ai98_runtime_login','public.ai98_default_function()','EXECUTE') THEN
+              RAISE EXCEPTION 'Unexpected future-object privilege';
+            END IF;
+          END $proof$;
+          ROLLBACK;
+          SQL
+            PGPASSWORD=fixture_runtime_only psql -X -h localhost -p 5432 -U ai98_runtime_login -d "$db" -v ON_ERROR_STOP=1 -f scripts/ai98-210-disposable-privilege-probe.sql
+          done
+          "${conn[@]}" -c 'GRANT USAGE ON SCHEMA public TO audit_reader; GRANT SELECT ON "PartnerMembership","PartnerUser","ResearchCampaign","ResearchCampaignObservation","ResearchPersonSourceJob","ResearchSpendReservation","AuditEvent","ResearchCampaignTask","ResearchCampaignRun","ResearchFullRun","ResearchContactBatch","ResearchContactBatchItem" TO audit_reader'
+          npx prisma generate
+      - name: Prisma advisory lock contention is bounded and fails closed
+        shell: bash
+        env:
+          DATABASE_URL: postgresql://ai98_migration_owner:fixture_owner_only@localhost:5432/snapycall_ci?schema=public
+          DIRECT_URL: postgresql://ai98_migration_owner:fixture_owner_only@localhost:5432/snapycall_ci?schema=public
+          PGPASSWORD: fixture_owner_only
+        run: |
+          set -euo pipefail
+          unset PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK
+          conn=(psql -X -h localhost -p 5432 -U ai98_migration_owner -d snapycall_ci -v ON_ERROR_STOP=1)
+          "${conn[@]}" -c 'SELECT pg_advisory_lock(72707369); SELECT pg_sleep(18); SELECT pg_advisory_unlock(72707369)' > "$RUNNER_TEMP/ai98-lock-holder.log" 2>&1 &
+          holder=$!
+          trap 'wait "$holder" || true' EXIT
+          locked=0
+          for i in $(seq 1 50); do
+            if [[ "$("${conn[@]}" -Atc "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=72707369 AND objsubid=1 AND granted")" == 1 ]]; then locked=1; break; fi
+            sleep 0.1
+          done
+          test "$locked" = 1
+          set +e
+          timeout 25s npx prisma migrate deploy > "$RUNNER_TEMP/ai98-lock-contender.log" 2>&1
+          result=$?
+          set -e
+          cat "$RUNNER_TEMP/ai98-lock-contender.log"
+          test "$result" != 0
+          test "$result" != 124
+          grep -F 'P1002' "$RUNNER_TEMP/ai98-lock-contender.log"
+          grep -i 'advisory lock' "$RUNNER_TEMP/ai98-lock-contender.log"
+          wait "$holder"
+          trap - EXIT
+          cat "$RUNNER_TEMP/ai98-lock-holder.log"
+          npx prisma migrate deploy
+          npx prisma migrate status
+      - name: Actual restricted canonical financial and research transactions
+        shell: bash
+        env:
+          DATABASE_URL: postgresql://ai98_migration_owner:fixture_owner_only@localhost:5432/snapycall_ci?schema=public
+          DIRECT_URL: postgresql://ai98_migration_owner:fixture_owner_only@localhost:5432/snapycall_ci?schema=public
+          AUDIT_DATABASE_URL: postgresql://audit_reader:fixture_reader_only@localhost:5432/snapycall_ci?schema=public
+          AI98_RUNTIME_DATABASE_URL: postgresql://ai98_runtime_login:fixture_runtime_only@localhost:5432/snapycall_ci?schema=public
+          AI98_TEST_POSTGRES: isolated-ci
+          AI98_RESTRICTED_TRANSACTION_TEST: isolated-ci
+        run: |
+          set -euo pipefail
+          node --test --test-name-pattern='AI98 #210 restricted runtime:' test/ai98-zero-yield-postgres.integration.test.js | tee "$RUNNER_TEMP/ai98-restricted-transactions.log"
+          grep -x '# pass 47' "$RUNNER_TEMP/ai98-restricted-transactions.log"
+          grep -x '# fail 0' "$RUNNER_TEMP/ai98-restricted-transactions.log"
+          grep -x '# skipped 0' "$RUNNER_TEMP/ai98-restricted-transactions.log"
+      - name: Build and execute actual application HTTP smoke with restricted LOGIN
+        shell: bash
+        env:
+          DATABASE_URL: postgresql://ai98_migration_owner:fixture_owner_only@localhost:5432/pilot_test
+          DIRECT_URL: postgresql://ai98_migration_owner:fixture_owner_only@localhost:5432/pilot_test
+          AI98_RUNTIME_DATABASE_URL: postgresql://ai98_runtime_login:fixture_runtime_only@localhost:5432/pilot_test
+          AI98_RESTRICTED_SMOKE: isolated-ci
+        run: |
+          set -euo pipefail
+          npm run build
+          node scripts/smoke.mjs
+      - name: Recheck effective ACL after application and transaction execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          for db in pilot_test snapycall_ci; do
+            PGPASSWORD=fixture_runtime_only psql -X -h localhost -p 5432 -U ai98_runtime_login -d "$db" -v ON_ERROR_STOP=1 -f scripts/ai98-210-disposable-privilege-probe.sql
+          done
