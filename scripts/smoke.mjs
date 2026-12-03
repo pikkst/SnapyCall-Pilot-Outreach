@@ -1675,7 +1675,98 @@ try {
       assert.equal(await partnerDb.researchCampaign.count({ where: {
         workspaceId: secondWorkspace, ownerId: member.id, idempotencyKey: legacyRequest.idempotencyKey,
       } }), 1);
-      assert.deepEqual(await ledgerSnapshot(), ledgerBefore, "Planning cannot reserve money, quota or leases");
+
+      // RD-05C: exercise the actual owner-scoped HTTP projection, not a
+      // pricing reconstruction. All records below are synthetic CI fixtures.
+      const costCampaign = await partnerDb.researchCampaign.create({ data: {
+        workspaceId: firstWorkspace, ownerId: member.id,
+        ...campaignRequest, idempotencyKey: randomUUID(), planVersion: CURRENT_CAMPAIGN_PLAN_VERSION,
+        status: "PARTIAL",
+      } });
+      const costScope = { campaignId: costCampaign.id, workspaceId: firstWorkspace,
+        ownerId: member.id, provider: "gemini", model: "gemini-3-flash-preview",
+        priceVersion: "tavily-basic-gemini3-flash-preview-2026-12-01" };
+      const costUrl = "/research-campaigns/" + costCampaign.id + "/approved-run?workspaceId=";
+      const getCost = (workspaceId = firstWorkspace, session = partnerCookie) =>
+        call(costUrl + workspaceId, { headers: { cookie: session } });
+      const readCost = async () => {
+        const response = await getCost();
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      await partnerDb.researchCampaignRun.create({ data: {
+        ...costScope, worstCasePerCallCents: 3, maxTasks: 10, maxWorstCaseCents: 30,
+        startedTasks: 10, committedWorstCaseCents: 30, status: "COMPLETED", expiresAt: approvalExpiry,
+      } });
+      const discoveryOnly = await readCost();
+      assert.equal(discoveryOnly.run.committedWorstCaseCents, 30);
+      assert.equal(discoveryOnly.fullRun, null);
+      assert.equal(Object.hasOwn(discoveryOnly, "fullRunCost"), false);
+      await partnerDb.researchFullRun.create({ data: {
+        ...costScope, targetQualifiedContacts: 100, maxDiscoveryCalls: 10, maxSourceCalls: 20,
+        maxEmailInspectionPages: 250, maxDiscoveryWorstCaseCents: 30,
+        maxSourceWorstCaseCents: 60, maxTotalWorstCaseCents: 90,
+        publicInspectionAuthorized: true, status: "SOURCE_PREPARE", expiresAt: approvalExpiry,
+      } });
+      const costExpected = sourceCommittedCents => ({
+        discoveryCommittedCents: 30, sourceCommittedCents,
+        totalCommittedCents: 30 + sourceCommittedCents, approvedMaximumCents: 90, complete: true,
+      });
+      assert.deepEqual((await readCost()).fullRunCost, costExpected(0));
+      const firstSource = await partnerDb.researchPersonSourceApproval.create({ data: {
+        ...costScope, worstCasePerCallCents: 3, maxCalls: 20, maxWorstCaseCents: 60,
+        eligibleJobCount: 20, jobSnapshotHash: "a".repeat(64), publicInspectionAuthorized: true,
+        startedCalls: 20, committedWorstCaseCents: 60, status: "COMPLETED", expiresAt: approvalExpiry,
+      } });
+      await partnerDb.researchFullRun.update({ where: { campaignId: costCampaign.id },
+        data: { status: "PARTIAL", lastCode: "SOURCE_CONTINUATION_BUDGET_EXHAUSTED" } });
+      assert.deepEqual((await readCost()).fullRunCost, costExpected(60));
+      assert.equal((await getCost(secondWorkspace)).status, 404);
+      assert.equal((await getCost(firstWorkspace, outsiderCookie)).status, 403);
+      assert.equal((await getCost(firstWorkspace, cookie)).status, 403);
+      assert.equal((await call(costUrl + firstWorkspace)).status, 401);
+      // A single atomic writer changes both stage commitments. Concurrent
+      // HTTP reads may see either committed version, never a mixed total.
+      const changeCost = (discoveryCents, sourceCents) => partnerDb.$transaction([
+        partnerDb.researchCampaignRun.update({ where: { campaignId: costCampaign.id },
+          data: { committedWorstCaseCents: discoveryCents, startedTasks: discoveryCents / 3 } }),
+        partnerDb.researchPersonSourceApproval.update({ where: { id: firstSource.id },
+          data: { committedWorstCaseCents: sourceCents, startedCalls: sourceCents / 3 } }),
+      ]);
+      for (let i = 0; i < 3; i++) {
+        const alternate = i % 2 === 0;
+        const [read] = await Promise.all([readCost(), changeCost(alternate ? 27 : 30, alternate ? 57 : 60)]);
+        assert.equal(read.fullRunCost.complete, true);
+        assert.ok([84, 90].includes(read.fullRunCost.totalCommittedCents));
+        assert.equal(read.fullRunCost.discoveryCommittedCents - read.fullRunCost.sourceCommittedCents, -30);
+      }
+      await changeCost(30, 60);
+      await partnerDb.researchPersonSourceApproval.update({ where: { id: firstSource.id },
+        data: { committedWorstCaseCents: 61 } });
+      const invalid = (await readCost()).fullRunCost;
+      assert.equal(invalid.complete, false);
+      assert.equal(invalid.totalCommittedCents, null);
+
+      await changeCost(30, 60);
+      // Exercise the real endpoint at the complete supported cycle boundary.
+      const { MAX_SOURCE_CYCLES } = await import("../server/research-person-source-cycles.js");
+      await partnerDb.researchPersonSourceApproval.update({ where: { id: firstSource.id },
+        data: { startedCalls: 1, committedWorstCaseCents: 3 } });
+      await partnerDb.researchPersonSourceCycle.createMany({ data:
+        Array.from({ length: MAX_SOURCE_CYCLES }, (_, i) => ({
+          ...costScope, cycleIndex: i + 1, worstCasePerCallCents: 3,
+          maxCalls: 1, maxWorstCaseCents: 3, eligibleJobCount: 1,
+          jobSnapshotHash: "b".repeat(64), status: "COMPLETED",
+          startedCalls: 1, committedWorstCaseCents: 3, expiresAt: approvalExpiry,
+        })),
+      });
+      const maxCycles = await readCost();
+      assert.deepEqual(maxCycles.fullRunCost, costExpected(33));
+      assert.equal(maxCycles.stageProgress.SOURCE_RUNNING.cyclesCreated, MAX_SOURCE_CYCLES);
+      assert.equal(maxCycles.stageProgress.SOURCE_RUNNING.completed, MAX_SOURCE_CYCLES + 1);
+      console.log("RD-05C HTTP projection regression passed: legacy, pre-source, Run 3, all ten cycles, concurrent snapshots, invalid counters and auth boundaries");
+
+      assert.deepEqual(await ledgerSnapshot(), ledgerBefore, "Planning and progress reads cannot reserve money, quota or leases");
       assert.equal(logs.includes("SMOKE_UNEXPECTED_AI_PROVIDER_DISPATCH"), false);
       console.log("RD-04 HTTP campaign idempotency regression passed: v2 create/replay, v1 replay, conflicts, tenant isolation, immutable tasks/approvals, zero provider dispatch and ledger changes");
       smokeClientIp = previousSmokeIp;
@@ -1811,6 +1902,14 @@ try {
       method: "DELETE", headers: protectedHeaders,
     });
     assert.equal(firstRevoke.status, 200);
+    const revokedCostCampaign = await partnerDb.researchCampaign.findFirst({
+      where: { workspaceId: firstWorkspace, ownerId: member.id, fullRun: { isNot: null } },
+      select: { id: true },
+    });
+    assert.ok(revokedCostCampaign);
+    assert.equal((await call("/research-campaigns/" + revokedCostCampaign.id +
+      "/approved-run?workspaceId=" + firstWorkspace, { headers: { cookie: partnerCookie } })).status, 401,
+      "The existing partner session contract rejects a user with no active memberships");
     assert.deepEqual(await firstRevoke.json(), {
       revoked: true, workspaceId: firstWorkspace, changed: true,
     });
