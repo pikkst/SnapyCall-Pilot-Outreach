@@ -72,3 +72,44 @@ export function googleSearchQuotaDecision({ dailyUsed, monthlyUsed }) {
   }
   return { allowed: true, code: null };
 }
+
+// Serialize app-wide reservations across workers using a transaction-scoped
+// PostgreSQL advisory lock. No provider request runs inside this transaction.
+export async function reserveGoogleSearchQuota(tx, { ownerId, reservationId, now = new Date() }) {
+  await tx.$queryRaw`SELECT pg_advisory_xact_lock(215, 98)::text`;
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const rows = await tx.auditEvent.findMany({
+    where: { action: { in: ["research.google-search.reserved", "research.google-search.usage", "ai.gemini3-one-shot.finished"] },
+      createdAt: { gte: start, lte: now } },
+    select: { action: true, entityId: true, createdAt: true, metadata: true },
+    take: 10001,
+  });
+  if (rows.length > 10000) return { allowed: false, code: "GOOGLE_SEARCH_USAGE_UNKNOWN" };
+  const existing = new Map();
+  for (const row of rows) {
+    if (!row.entityId) return { allowed: false, code: "GOOGLE_SEARCH_USAGE_UNKNOWN" };
+    const prior = existing.get(row.entityId);
+    if (!prior || row.action === "research.google-search.reserved") {
+      existing.set(row.entityId, { createdAt: row.createdAt, metadata: row.metadata,
+        reserved: row.action === "research.google-search.reserved",
+        receipt: prior?.receipt ?? (row.action !== "research.google-search.reserved" ? row.metadata : null) });
+    } else {
+      prior.receipt = row.metadata;
+    }
+  }
+  if (existing.has(reservationId)) return { allowed: false, code: "GOOGLE_SEARCH_RESERVATION_EXISTS" };
+  const accounted = Array.from(existing.values(), row => {
+    const queries = row.receipt?.searchQueries;
+    return { createdAt: row.createdAt, metadata: { searchQueries:
+      Number.isSafeInteger(queries) && queries >= 0 && queries <= 100
+        ? queries : GOOGLE_SEARCH_RESERVATION_QUERIES } };
+  });
+  const usage = summarizeGoogleSearchUsage(accounted, now);
+  const decision = googleSearchQuotaDecision({ dailyUsed: usage.dailyQueries, monthlyUsed: usage.monthlyQueries });
+  if (!decision.allowed) return decision;
+  await tx.auditEvent.create({ data: {
+    actorId: ownerId, entityId: reservationId, action: "research.google-search.reserved",
+    metadata: { searchQueries: GOOGLE_SEARCH_RESERVATION_QUERIES },
+  } });
+  return decision;
+}
