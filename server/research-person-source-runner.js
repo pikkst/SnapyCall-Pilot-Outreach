@@ -128,6 +128,53 @@ export async function finalizePersonSourceStage(db, scope) {
   });
 }
 
+// Quota rejection occurs before dispatch and rolls the claim transaction back.
+// Fence future claims under the same campaign lock, preserving all evidence.
+export async function stopSourceOnGoogleQuota(db, scope, code) {
+  if (!["GOOGLE_SEARCH_DAILY_LIMIT", "GOOGLE_SEARCH_MONTHLY_LIMIT",
+    "GOOGLE_SEARCH_USAGE_UNKNOWN", "GOOGLE_SEARCH_RESERVATION_EXISTS"].includes(code)) {
+    throw new TypeError("Invalid Google Search quota stop");
+  }
+  return db.$transaction(async tx => {
+    if (!await lockActiveWorkspaceMembership(tx, {
+      workspaceId: scope.workspaceId, userId: scope.ownerId,
+    })) return { status: "BLOCKED", code: "WORKSPACE_ACCESS_REVOKED" };
+    const campaign = await tx.$queryRaw`
+      SELECT "id" FROM "ResearchCampaign" WHERE "id" = ${scope.campaignId}
+        AND "workspaceId" = ${scope.workspaceId}
+        AND "ownerId" = ${scope.ownerId}
+        AND "status" IN ('PARTIAL', 'COMPLETED') FOR UPDATE`;
+    if (campaign.length !== 1) return { status: "BLOCKED", code: "CAMPAIGN_NOT_FOUND" };
+    // Never fence a concurrent claim that still needs settlement or readback.
+    const pending = await tx.researchPersonSourceJob.count({
+      where: { campaignId: scope.campaignId, OR: [
+        { status: { in: ["RUNNING", "PAUSED"] } },
+        { status: "COMPLETED", proposedSourceUrl: { not: null } },
+      ] },
+    });
+    if (pending) return { status: "WAITING", code };
+    const where = { ...scope, status: { in: ["APPROVED", "RUNNING"] } };
+    const approval = await tx.researchPersonSourceApproval.updateMany({
+      where, data: { status: "QUOTA_STOP" },
+    });
+    const cycle = await tx.researchPersonSourceCycle.updateMany({
+      where, data: { status: "QUOTA_STOP" },
+    });
+    if (!approval.count && !cycle.count) return { status: "UNCHANGED", code };
+    await tx.researchFullRun.updateMany({
+      where: { ...scope, status: "SOURCE_RUNNING" },
+      data: { status: "PARTIAL", lastCode: code },
+    });
+    await tx.auditEvent.create({ data: {
+      actorId: scope.ownerId, entityId: scope.campaignId,
+      action: "research.person-source.quota.stopped",
+      metadata: { workspaceId: scope.workspaceId, code,
+        automaticBillableReplay: false, sendingEnabled: false },
+    } });
+    return { status: "PARTIAL", code };
+  });
+}
+
 export async function tickPersonSourcePipeline(db, {
   encryptionKey, runTask = runOnePersonSourceJob,
   inspect = verifyPersonSourceProposal,
@@ -186,7 +233,7 @@ export async function tickPersonSourcePipeline(db, {
     return { status: paid.status, code: paid.code ?? null };
   } catch (error) {
     if (error instanceof GoogleSearchQuotaExceeded) {
-      return { status: "BLOCKED", code: error.code };
+      return stopSourceOnGoogleQuota(db, scope, error.code);
     }
     // Pacing and preflight failures do not grant permission to retry a
     // possibly billable provider call. A claimed job is already fenced.
