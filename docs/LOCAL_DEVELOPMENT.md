@@ -22,8 +22,10 @@ Copy-Item .env.example .env
 ```
 
 Fill `.env` with **separate development** database credentials, `ADMIN_EMAIL`,
-a one-time `ADMIN_PASSWORD` (12–72 UTF-8 bytes), and random signing/encryption
-keys. Generate keys on your own computer:
+a one-time `ADMIN_PASSWORD` (at least 12 characters and at most 72 UTF-8
+bytes), and random signing/encryption keys for the isolated development database.
+For restricted staging provisioning, use the separate owner-only bootstrap
+in [the staging release runbook](live-deployment.md), not the local dev flow. Generate keys on your own computer:
 
 ```powershell
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"

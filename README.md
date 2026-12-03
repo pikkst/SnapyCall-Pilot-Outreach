@@ -39,7 +39,7 @@ npm run db:deploy
 npm run dev
 ```
 
-Do not put real credentials or Google refresh tokens in the repository. The Render service runs `npm run db:deploy && npm start` and has automatic deploy disabled: merging does **not** deploy. Database migrations require upgrade + clean-start test evidence before an authorized staging deployment. Do not run migrations blindly against an unknown database.
+Do not put real credentials or Google refresh tokens in the repository. The Render service runs `npm start` with restricted runtime credentials and automatic deploy disabled: merging does **not** deploy. Canonical migrations run separately in a serialized, explicitly authorized direct migration-owner release process, never during web startup or build. Database migrations require upgrade + clean-start test evidence and target/checksum/recovery verification before execution. See the [staging release runbook](docs/live-deployment.md).
 
 ## Integration / release rules
 
