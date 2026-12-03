@@ -159,6 +159,20 @@ export const researchPricePolicyRegistry = Object.freeze({
   ]),
 });
 
+// Native Gemini 3 grounding is a distinct policy candidate. The daily project
+// quota is not a request-local bound and the free allowance is shared.
+// Keep this candidate non-dispatchable until an upstream exposure bound is verified.
+export const gemini3NativeGooglePolicy = Object.freeze({
+  provider: "gemini", model: "gemini-3-flash-preview",
+  retrievalProvider: "google", enforcementReady: false,
+  priceVersion: "gemini3-native-google-search-2026-12-03",
+  billingContractVersion: "gemini3-google-search-query-v1",
+  validFrom: "2026-12-03T00:00:00Z", expiresAt: "2027-01-01T00:00:00Z",
+  worstCaseCents: null,
+  pricing: Object.freeze({ billingUnit: "search_requests", searchCentsPerThousand: 1400 }),
+  usageLimits: null,
+});
+
 // Compute a strictly conservative ceiling for the only currently modeled
 // billing shape. Other provider tool billing units require their own reviewed
 // capability contracts; we never reinterpret them as search requests.
@@ -224,11 +238,12 @@ export function requireResearchPriceEnvelope({ provider, model, retrievalMode = 
     const expiry = Date.parse(version.expiresAt);
     return Number.isFinite(expiry) && start <= now && now < expiry;
   });
-  const policy = current.length === 1 ? current[0] : null;
+  const policy = retrievalMode === "GOOGLE" && key === "gemini:gemini-3-flash-preview"
+    ? gemini3NativeGooglePolicy : current.length === 1 ? current[0] : null;
   if (!policy || policy.enforcementReady !== true ||
       !["AUTO", "GOOGLE", "TAVILY"].includes(retrievalMode) ||
       (retrievalMode === "GOOGLE" && (provider !== "gemini" ||
-        policy.billingContractVersion !== "gemini-2.5-google-search-grounded-prompt-v1")) ||
+        !["gemini-2.5-google-search-grounded-prompt-v1", "gemini3-google-search-query-v1"].includes(policy.billingContractVersion))) ||
       (retrievalMode === "TAVILY" && policy.retrievalProvider !== "tavily") ||
       // The legacy native-search endpoint must never borrow a text-only
       // dual-provider tariff to dispatch differently billed Google grounding.

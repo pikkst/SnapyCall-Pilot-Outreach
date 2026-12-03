@@ -25,7 +25,12 @@ export function validateContinuationProviderPrice(setting, full, first) {
       setting.model !== first.model) {
     return { code: "APPROVED_PROVIDER_CHANGED" };
   }
-  const price = requireResearchPriceEnvelope(setting);
+  let price;
+  try { price = requireResearchPriceEnvelope(setting); }
+  catch (error) {
+    if (error?.name !== "ResearchPricingUnavailable") throw error;
+    return { code: "APPROVED_PRICE_UNAVAILABLE" };
+  }
   if (price.priceVersion !== full.priceVersion ||
       price.priceVersion !== first.priceVersion ||
       price.worstCaseCents !== first.worstCasePerCallCents) {

@@ -169,10 +169,10 @@ export function personSourceSearchQuery({ name, category, reason = "ALTERNATE_EM
 // This stage uses a frozen manifest of observation fingerprints rather than
 // trusting the statuses returned by the browser or cached running task.
 export async function claimPersonSourceJob(db, {
-  campaignId, workspaceId, ownerId, provider, model,
+  campaignId, workspaceId, ownerId, provider, model, retrievalMode = "AUTO",
 }, { now = new Date(), allocationExecution } = {}) {
   validateScope({ campaignId, workspaceId, ownerId }, now);
-  const price = requireResearchPriceEnvelope({ provider, model });
+  const price = requireResearchPriceEnvelope({ provider, model, retrievalMode });
   return db.$transaction(async tx => {
     if (!await lockActiveWorkspaceMembership(tx, { workspaceId, userId: ownerId })) {
       return { status: "BLOCKED", code: "WORKSPACE_ACCESS_REVOKED" };
@@ -746,7 +746,7 @@ export async function runOnePersonSourceJob(db, {
   // source-stage approval. Claim transaction rechecks model and pricing.
   const claim = await claimPersonSourceJob(db, {
     campaignId, workspaceId, ownerId,
-    provider: setting.provider, model: setting.model,
+    provider: setting.provider, model: setting.model, retrievalMode: setting.retrievalMode,
   }, { now: now(), allocationExecution });
   if (claim.status !== "CLAIMED") return claim;
   let invoked = false;

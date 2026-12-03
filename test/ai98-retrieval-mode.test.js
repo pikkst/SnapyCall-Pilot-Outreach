@@ -27,3 +27,12 @@ test("settings input permits independent selection without requiring a replaceme
   assert.equal(aiConfigSchema.parse(setting).retrievalMode, undefined);
   assert.throws(() => aiConfigSchema.parse({ ...setting, retrievalMode: "INVALID" }));
 });
+
+// Candidate registration must not change the existing approved Tavily tariff.
+test("native Gemini 3 policy remains distinct and cannot authorize dispatch", async () => {
+  const { gemini3NativeGooglePolicy } = await import("../server/research-price-policy.js");
+  assert.equal(gemini3NativeGooglePolicy.retrievalProvider, "google");
+  assert.equal(gemini3NativeGooglePolicy.enforcementReady, false);
+  assert.equal(gemini3NativeGooglePolicy.worstCaseCents, null);
+  assert.throws(() => requireResearchPriceEnvelope({ provider: "gemini", model: "gemini-3-flash-preview", retrievalMode: "GOOGLE" }), ResearchPricingUnavailable);
+});
