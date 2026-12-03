@@ -69,9 +69,57 @@ const env = {
   // Mirror Render's one-hop trusted reverse proxy for HTTP client identity.
   TRUST_PROXY: "1",
 };
+// Opt-in disposable privilege lane: retain every HTTP assertion and keep fixture
+// writes in this parent process. The child receives only restricted DB URLs.
+const restrictedSmoke = process.env.AI98_RESTRICTED_SMOKE === "isolated-ci";
+if (process.env.AI98_RESTRICTED_SMOKE && !restrictedSmoke) {
+  throw new Error("Unrecognized restricted smoke mode");
+}
+const serverEnv = { ...env };
+if (restrictedSmoke) {
+  const fixtureUrl = new URL(process.env.DATABASE_URL);
+  const fixtureDirect = new URL(process.env.DIRECT_URL);
+  const runtimeUrl = new URL(process.env.AI98_RUNTIME_DATABASE_URL);
+  assert.equal(process.env.GITHUB_ACTIONS, "true");
+  assert.ok(disposableSmokeDatabase(runtimeUrl.href));
+  assert.equal(fixtureUrl.username, "ai98_migration_owner");
+  assert.equal(fixtureDirect.href, fixtureUrl.href);
+  assert.equal(runtimeUrl.username, "ai98_runtime_login");
+  assert.equal(runtimeUrl.host, fixtureUrl.host);
+  assert.equal(runtimeUrl.pathname, fixtureUrl.pathname);
+  const { PrismaClient } = await import("@prisma/client");
+  const owner = new PrismaClient({ datasourceUrl: fixtureUrl.href });
+  const runtime = new PrismaClient({ datasourceUrl: runtimeUrl.href });
+  const identity = client => client.$queryRaw`SELECT current_database() AS database,
+    current_user AS role, session_user AS login, inet_server_addr()::text AS host,
+    inet_server_port() AS port`;
+  try {
+    const [[o], [u]] = await Promise.all([identity(owner), identity(runtime)]);
+    assert.equal(o.database, "pilot_test");
+    assert.equal(o.role, "ai98_migration_owner");
+    assert.equal(o.login, o.role);
+    assert.equal(u.database, o.database);
+    assert.equal(u.role, "ai98_runtime_login");
+    assert.equal(u.login, u.role);
+    assert.ok(o.host);
+    assert.equal(u.host, o.host);
+    assert.equal(u.port, o.port);
+    const { bootstrapAdmin } = await import("../server/admin-auth.js");
+    assert.deepEqual(await bootstrapAdmin(owner, env), { created: true });
+    assert.equal(await runtime.adminCredential.count(), 1);
+    console.log("Restricted HTTP smoke: separate owner and runtime LOGIN verified; one-time admin bootstrap completed by owner");
+  } finally {
+    await Promise.all([owner.$disconnect(), runtime.$disconnect()]);
+  }
+  serverEnv.DATABASE_URL = runtimeUrl.href;
+  serverEnv.DIRECT_URL = runtimeUrl.href;
+  // Do not leak the owner URL or the one-time bootstrap password into the child.
+  delete serverEnv.ADMIN_PASSWORD;
+  delete serverEnv.AI98_RUNTIME_DATABASE_URL;
+}
 const server = spawn(process.execPath,
   ["--import", "./scripts/google-data-smoke-mock.mjs", "server/index.js"],
-  { env, stdio: ["ignore", "pipe", "pipe"] });
+  { env: serverEnv, stdio: ["ignore", "pipe", "pipe"] });
 let logs = "";
 for (const stream of [server.stdout, server.stderr]) {
   stream.on("data", chunk => { logs += chunk.toString(); });
