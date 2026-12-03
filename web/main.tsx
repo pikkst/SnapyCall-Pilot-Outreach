@@ -192,7 +192,8 @@ type ResearchPreview = {
     manualReviewRequired: true; individualEmailVerified: false }>;
 };
 type RetrievalMode = "AUTO" | "GOOGLE" | "TAVILY" | "DISABLED";
-type AiSetting = { retrievalMode?: RetrievalMode; provider: string; model: string; keyConfigured: boolean; fingerprint?: string };
+type GoogleSearchUsage = { dailyQueries: number; monthlyQueries: number; dailyUnknown: number; monthlyUnknown: number; dayUtc: string; monthUtc: string };
+type AiSetting = { googleSearchUsage?: GoogleSearchUsage | null; retrievalMode?: RetrievalMode; provider: string; model: string; keyConfigured: boolean; fingerprint?: string };
 type ResearchLimits = { dailyLimit: number; maxCandidates: number; maxConcurrent: number };
 type ResearchReconciliationOverview = {
   checkedAt: string; staleAfterMinutes: number; pendingReservations: number;
@@ -3953,6 +3954,8 @@ function App() {
               </label>
               <p className="muted">Saving a selection does not launch research. Unsupported combinations remain blocked by the server.</p>
               {personalAi.retrievalMode === "GOOGLE" && <p role="status">Google Search requires an active model-specific search policy. Gemini 3 native Search is not yet available for campaigns.</p>}
+              <p className="muted">Google Search usage (application-observed, UTC): {personalAi.googleSearchUsage ?
+                `${personalAi.googleSearchUsage.dailyQueries} today / ${personalAi.googleSearchUsage.monthlyQueries} this month; unknown responses: ${personalAi.googleSearchUsage.dailyUnknown} today / ${personalAi.googleSearchUsage.monthlyUnknown} this month` : "Unavailable"}. Not the Google project quota.</p>
               {personalAi.provider === "gemini" && personalAi.model === "gemini-2.5-flash" &&
                 <button type="button" className="secondary" disabled={busy}
                   onClick={() => setPersonalAi({ ...personalAi, model: "gemini-3-flash-preview" })}>
@@ -4408,6 +4411,8 @@ function App() {
               </label>
               <p className="muted">Saving a selection does not launch research. Unsupported combinations remain blocked by the server.</p>
               {setting.retrievalMode === "GOOGLE" && <p role="status">Google Search requires an active model-specific search policy. Gemini 3 native Search is not yet available for campaigns.</p>}
+              <p className="muted">Google Search usage (application-observed, UTC): {setting.googleSearchUsage ?
+                `${setting.googleSearchUsage.dailyQueries} today / ${setting.googleSearchUsage.monthlyQueries} this month; unknown responses: ${setting.googleSearchUsage.dailyUnknown} today / ${setting.googleSearchUsage.monthlyUnknown} this month` : "Unavailable"}. Not the Google project quota.</p>
           <label>API key<input type="password" autoComplete="new-password" placeholder={setting.keyConfigured ? "Key saved • leave blank to keep" : "Paste provider API key"} value={apiKey} onChange={e => setApiKey(e.target.value)} /></label>
           <div className="key-status">{setting.keyConfigured ? "● Key configured (fingerprint: " + setting.fingerprint + ")" : "○ No API key configured"}</div>
           <button disabled={busy}>Save AI configuration</button>

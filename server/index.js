@@ -1,3 +1,4 @@
+import { observeGoogleSearch, readGoogleSearchUsage } from "./google-search-usage.js";
 import "dotenv/config";
 import express from "express";
 import helmet from "helmet";
@@ -1201,9 +1202,11 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
       await settle(0);
       return res.status(403).json({ error: "Workspace membership revoked" });
     }
-    const output = await researchCandidates({
-      ...input, provider: setting.provider, model: setting.model, apiKey,
-    });
+    const searchInput = { ...input, provider: setting.provider, model: setting.model, apiKey };
+    const output = await (setting.provider === "gemini"
+      ? observeGoogleSearch(prisma, { ownerId: identity.id, reservationId: quota.reservationId },
+          onGoogleSearchResponse => researchCandidates(searchInput, { onGoogleSearchResponse }))
+      : researchCandidates(searchInput));
     // Only server-side provider usage with a reviewed exact-model tariff can
     // reduce the reservation. Missing or unsupported usage keeps the entire
     // worst-case amount charged; browser numbers are never accepted.
@@ -2531,10 +2534,11 @@ app.post("/api/candidates", candidateReadScope, requireOrigin, safe(async (req, 
 
 app.get("/api/ai-settings", aiOwnerAuthenticated, safe(async (req, res) => {
   const setting = await prisma.aiSetting.findUnique({ where: { ownerId: req.aiOwnerId } });
+  const googleSearchUsage = await readGoogleSearchUsage(prisma, req.aiOwnerId);
   res.json(setting ? {
-    provider: setting.provider, model: setting.model,
+    googleSearchUsage, provider: setting.provider, model: setting.model,
     keyConfigured: true, fingerprint: setting.keyFingerprint, retrievalMode: setting.retrievalMode,
-  } : { provider: "gemini", model: "gemini-3-flash-preview", keyConfigured: false, retrievalMode: "AUTO" });
+  } : { provider: "gemini", model: "gemini-3-flash-preview", keyConfigured: false, retrievalMode: "AUTO", googleSearchUsage });
 }));
 app.put("/api/ai-settings", ...aiWrite, safe(async (req, res) => {
   const input = aiConfigSchema.parse(req.body);

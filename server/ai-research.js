@@ -97,8 +97,13 @@ export async function researchCandidates({ query, limit = 10, provider = "anthro
         post, controller.signal);
     }
     if (provider === "gemini") {
-      return searchWithGemini({ query: input.query, limit: input.limit, model, apiKey },
-        post, controller.signal);
+      const observedPost = options.onGoogleSearchResponse ? async (...args) => {
+        const raw = await post(...args);
+        options.onGoogleSearchResponse(raw);
+        return raw;
+      } : post;
+      return await searchWithGemini({ query: input.query, limit: input.limit, model, apiKey },
+        observedPost, controller.signal);
     }
     if (provider !== "anthropic") throw new TypeError("Unsupported research provider");
     const payload = {

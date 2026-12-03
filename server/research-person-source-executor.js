@@ -1,3 +1,4 @@
+import { observeGoogleSearch } from "./google-search-usage.js";
 // An authorized person-source task is a distinct paid research unit.
 // Claim, owner-wide budget reservation and quota are one atomic transaction.
 // Existing ResearchCampaignTask and Candidate acceptance contracts are untouched.
@@ -785,7 +786,7 @@ export async function runOnePersonSourceJob(db, {
       }
     }
     invoked = true;
-    result = await plan.search({
+    const searchInput = {
       query: claim.query, limit: 5, provider: claim.provider,
       model: claim.model, apiKey: key,
       ...(plan.dualProvider ? {
@@ -794,7 +795,11 @@ export async function runOnePersonSourceJob(db, {
         sourceSubject: { name: claim.name, category: claim.category },
         excludeDomains,
       } : {}),
-    });
+    };
+    result = await (claim.provider === "gemini" && !plan.dualProvider
+      ? observeGoogleSearch(db, { ownerId, reservationId: claim.reservationId }, onGoogleSearchResponse =>
+          plan.search(searchInput, { onGoogleSearchResponse }))
+      : plan.search(searchInput));
     const inspected = await inspectEvidenceBackedPersonSources(result, claim,
       { retrieve, mayFollowLinked: () =>
         claim.leaseUntil.getTime() - now().getTime() > 18000 });

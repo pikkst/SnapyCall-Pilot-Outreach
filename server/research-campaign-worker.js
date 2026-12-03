@@ -1,3 +1,4 @@
+import { observeGoogleSearch } from "./google-search-usage.js";
 // One bounded, explicitly invoked campaign work unit. No background loop.
 // All chargeable calls reuse existing BYOK, price, quota, concurrency, spend
 // reservation/settlement and workspace-membership contracts.
@@ -198,7 +199,7 @@ export async function runOneCampaignTask(db, {
         },
       } }));
       invoked = true;
-      const result = await plan.search({
+      const searchInput = {
         query: claim.query, limit: claim.limit,
         provider: setting.provider, model: setting.model, apiKey,
         ...(plan.dualProvider ? {
@@ -206,7 +207,11 @@ export async function runOneCampaignTask(db, {
           maxResults: plan.maxResults,
           maxInputTokens: plan.maxInputTokens,
         } : {}),
-      });
+      };
+      const result = await (setting.provider === "gemini" && !plan.dualProvider
+        ? observeGoogleSearch(db, { ownerId, reservationId }, onGoogleSearchResponse =>
+            plan.search(searchInput, { onGoogleSearchResponse }))
+        : plan.search(searchInput));
       providerReturned = true;
       // Best-effort receipt only; telemetry failure must not turn a valid
       // provider response into another chargeable attempt.
