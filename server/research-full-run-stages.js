@@ -442,10 +442,13 @@ export async function checkEnrolledSourceStopLocked(tx,scope,now) {
   return quality.code ?? "SOURCE_STOP_RECONCILIATION_REQUIRED";
 }
 
-// Atomically transition a full-run QUALITY_STOP discovery into PARTIAL
-// when usable observations exist and all discovery tasks are settled.
-// No new discovery calls are authorized. Standalone quality-stop behavior
-// is preserved — this only applies when a full-run controller invokes it.
+// Finalize a full-run QUALITY_STOP discovery into PARTIAL when usable
+// observations exist and all discovery tasks are financially settled.
+// Reuses the same invariants as commitCampaignResearchResult: campaign
+// row lock, unsettled-task check, observation count, queued-task fencing
+// and discovery run finalization. No new discovery calls are authorized.
+// Standalone quality-stop behavior is preserved — this only applies when
+// a full-run controller invokes it during the DISCOVERY stage.
 export async function recoverDiscoveryQualityStop(db, scope, {
   now = new Date(),
 } = {}) {
@@ -464,8 +467,13 @@ export async function recoverDiscoveryQualityStop(db, scope, {
     if (campaigns.length !== 1) {
       return { status: "BLOCKED", code: "CAMPAIGN_NOT_FOUND" };
     }
-    if (campaigns[0].status !== "QUALITY_STOP") {
-      return { status: "UNCHANGED", code: "CAMPAIGN_NOT_QUALITY_STOPPED" };
+    const campaignStatus = campaigns[0].status;
+    if (campaignStatus === "CANCELLED") {
+      return { status: "BLOCKED", code: "CAMPAIGN_CANCELLED" };
+    }
+    if (campaignStatus !== "QUALITY_STOP") {
+      return { status: "UNCHANGED", code: "CAMPAIGN_NOT_QUALITY_STOPPED",
+        currentStatus: campaignStatus };
     }
     const full = await tx.researchFullRun.findUnique({
       where: { campaignId: scope.campaignId },
@@ -478,6 +486,9 @@ export async function recoverDiscoveryQualityStop(db, scope, {
     if (!(full.expiresAt instanceof Date) || full.expiresAt <= now) {
       return { status: "BLOCKED", code: "FULL_RUN_APPROVAL_EXPIRED" };
     }
+    // Financial settlement: no task may be in-flight, paused or failed.
+    // This is the same invariant commitCampaignResearchResult checks
+    // before allowing campaign finalization.
     const unsettled = await tx.researchCampaignTask.count({
       where: { campaignId: scope.campaignId,
         status: { in: ["RUNNING", "PAUSED", "FAILED"] } },
@@ -485,6 +496,20 @@ export async function recoverDiscoveryQualityStop(db, scope, {
     if (unsettled > 0) {
       return { status: "BLOCKED",
         code: "DISCOVERY_BILLING_RECONCILIATION_REQUIRED" };
+    }
+    // Verify the discovery run approval is in the expected settled state.
+    // finishApprovedRunTask sets the run to PAUSED with QUALITY_STOP code
+    // when the campaign quality gate fires.
+    const run = await tx.researchCampaignRun.findUnique({
+      where: { campaignId: scope.campaignId },
+    });
+    if (!run || run.workspaceId !== scope.workspaceId ||
+        run.ownerId !== scope.ownerId) {
+      return { status: "BLOCKED", code: "DISCOVERY_RUN_NOT_FOUND" };
+    }
+    if (!["PAUSED", "COMPLETED"].includes(run.status)) {
+      return { status: "BLOCKED",
+        code: "DISCOVERY_RUN_NOT_SETTLED" };
     }
     const observations = await tx.researchCampaignObservation.count({
       where: { campaignId: scope.campaignId },
@@ -495,6 +520,24 @@ export async function recoverDiscoveryQualityStop(db, scope, {
     }
     if (observations > MAX_OBSERVATIONS) {
       return { status: "BLOCKED", code: "OBSERVATION_SNAPSHOT_LIMIT" };
+    }
+    // Fence remaining queued discovery tasks. The quality gate in
+    // commitCampaignResearchResult deliberately preserves queued tasks
+    // so the original plan is visible for review. Recovery cancels them
+    // because the full-run is advancing to downstream verification.
+    const fenced = await tx.researchCampaignTask.updateMany({
+      where: { campaignId: scope.campaignId, status: "QUEUED" },
+      data: { status: "CANCELLED" },
+    });
+    // Finalize the discovery run approval so it cannot be resumed.
+    if (run.status === "PAUSED") {
+      await tx.researchCampaignRun.updateMany({
+        where: { campaignId: scope.campaignId,
+          workspaceId: scope.workspaceId, ownerId: scope.ownerId,
+          status: "PAUSED" },
+        data: { status: "COMPLETED",
+          lastCode: "DISCOVERY_FINALIZED_FOR_DOWNSTREAM" },
+      });
     }
     const transition = await tx.researchCampaign.updateMany({
       where: { id: scope.campaignId, workspaceId: scope.workspaceId,
@@ -511,7 +554,11 @@ export async function recoverDiscoveryQualityStop(db, scope, {
       metadata: {
         workspaceId: scope.workspaceId,
         priorStatus: "QUALITY_STOP", newStatus: "PARTIAL",
-        observations, fullRunStage: "DISCOVERY",
+        observations, fencedQueuedTasks: fenced.count,
+        discoveryRunFinalized: run.status === "PAUSED",
+        discoveryRunPriorStatus: run.status,
+        fullRunStage: "DISCOVERY",
+        fullRunExpiresAt: full.expiresAt.toISOString(),
         reason: "FULL_RUN_DISCOVERY_QUALITY_STOP_WITH_EVIDENCE",
         newDiscoveryAuthorized: false,
         automaticProviderRetry: false,
@@ -519,7 +566,8 @@ export async function recoverDiscoveryQualityStop(db, scope, {
       },
     } });
     return { status: "RECOVERED",
-      code: "DISCOVERY_QUALITY_STOP_RECOVERED", observations };
+      code: "DISCOVERY_QUALITY_STOP_RECOVERED", observations,
+      fencedQueuedTasks: fenced.count };
   });
 }
 
@@ -573,11 +621,21 @@ export async function tickFullRunStages(db, {
     if (recovery.status === "EMPTY") {
       return move("PARTIAL", recovery.code);
     }
-    if (recovery.status !== "RECOVERED") {
+    if (recovery.status === "UNCHANGED") {
+      // Another worker already transitioned the campaign. Use the actual
+      // current status to avoid acting on stale local state.
+      if (TERMINAL_CAMPAIGN.has(recovery.currentStatus)) {
+        qualityStopRecovered = true;
+      } else {
+        return move("NEEDS_REVIEW",
+          recovery.code ?? "DISCOVERY_REQUIRES_REVIEW");
+      }
+    } else if (recovery.status !== "RECOVERED") {
       return move("NEEDS_REVIEW",
         recovery.code ?? "DISCOVERY_REQUIRES_REVIEW");
+    } else {
+      qualityStopRecovered = true;
     }
-    qualityStopRecovered = true;
   }
   if (!qualityStopRecovered && !TERMINAL_CAMPAIGN.has(campaign.status)) {
     // A paused/expired discovery run is a reconciliation stop, not a healthy

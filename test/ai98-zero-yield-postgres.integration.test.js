@@ -1546,3 +1546,142 @@ dualLegacyTest("Google Search quota serializes independent connections and fence
     await owner.auditEvent.deleteMany({where:{entityId:{in:ids},action:"research.google-search.reserved"}});
   }
 });
+
+// --- P1-04: quality-stop recovery concurrency ---
+
+import { recoverDiscoveryQualityStop } from "../server/research-full-run-stages.js";
+
+async function qualityStopFixture(db, { runtime = db } = {}) {
+  const nonce = randomUUID().slice(0, 8);
+  const user = await db.partnerUser.create({ data: {
+    emailNormalized: `test-qs-${nonce}@example.org`,
+    googleSub: `test-qs-sub-${nonce}`,
+  } });
+  const partner = await db.partner.create({ data: { name: "AI98 QS " + nonce } });
+  await db.partnerMembership.create({ data: {
+    partnerId: partner.id, userId: user.id, role: "PARTNER",
+    inviteStatus: "ACCEPTED",
+  } });
+  const campaign = await db.researchCampaign.create({ data: {
+    workspaceId: partner.id, ownerId: user.id,
+    idempotencyKey: "qs-fixture-" + nonce, query: "AI quality stop test",
+    targetCount: 100, planVersion: "ai98-qs-test", status: "QUALITY_STOP",
+  } });
+  const scope = { campaignId: campaign.id, workspaceId: partner.id,
+    ownerId: user.id };
+  await db.aiSetting.upsert({ where: { ownerId: user.id }, create: {
+    ownerId: user.id, provider: "gemini", model: "gemini-3-flash-preview",
+    encryptedApiKey: "ci-test-only-not-a-key",
+    keyFingerprint: randomUUID().replaceAll("-", "") }, update: {} });
+  await db.researchUserLimits.upsert({ where: { ownerId: user.id }, create: {
+    ownerId: user.id, dailyLimit: 100, maxCandidates: 10,
+    maxConcurrent: 1 }, update: {} });
+  const approved = await approveCampaignRun(runtime, { ...scope, input: {
+    maxTasks: 4, maxWorstCaseCents: 4 * price.worstCaseCents,
+    confirmConservativeBudget: true, confirmNoAutomaticRetry: true,
+    fullRun: { maxSourceCalls: 1, maxEmailInspectionPages: 100,
+      maxTotalWorstCaseCents: 5 * price.worstCaseCents,
+      confirmPublicInspection: true, confirmNoAutomaticRetry: true,
+      confirmNoAutomaticSending: true },
+  } }, { allocationEnrollment: scope });
+  assert.equal(approved.code, "FULL_RUN_APPROVED");
+  // Set state to QUALITY_STOP with DISCOVERY full-run, PAUSED run.
+  await db.researchCampaign.update({
+    where: { id: campaign.id }, data: { status: "QUALITY_STOP" } });
+  await db.researchCampaignRun.update({
+    where: { campaignId: campaign.id },
+    data: { status: "PAUSED", lastCode: "QUALITY_STOP" } });
+  // Add synthetic observations.
+  const evidenceKey = createHash("sha256").update(
+    JSON.stringify(["ada lovelace", "AI_AUTOMATION",
+      "https://example.org/ada"])).digest("hex");
+  await db.researchCampaignObservation.create({ data: {
+    campaignId: campaign.id, evidenceKey,
+    name: "Ada Lovelace", category: "AI_AUTOMATION",
+    citationUrl: "https://example.org/ada",
+    rationale: "Synthetic fixture for quality-stop recovery test",
+    status: "UNVERIFIED",
+  } });
+  return scope;
+}
+
+dualLegacyTest("real PostgreSQL: concurrent quality-stop recovery produces exactly one transition", async (db, owner, freshClient) => {
+  const other = freshClient();
+  try {
+    const scope = await qualityStopFixture(owner, { runtime: db });
+    const now = new Date();
+    const results = await Promise.all([
+      recoverDiscoveryQualityStop(db, scope, { now }),
+      recoverDiscoveryQualityStop(other, scope, { now }),
+    ]);
+    const recovered = results.filter(r => r.status === "RECOVERED");
+    const blocked = results.filter(r =>
+      r.status === "UNCHANGED" || r.status === "BLOCKED");
+    assert.equal(recovered.length, 1,
+      "exactly one recovery wins the campaign row lock");
+    assert.equal(blocked.length, 1);
+    assert.equal(recovered[0].observations, 1);
+    // Verify final DB state.
+    const campaign = await db.researchCampaign.findUnique({
+      where: { id: scope.campaignId } });
+    assert.equal(campaign.status, "PARTIAL");
+    const run = await db.researchCampaignRun.findUnique({
+      where: { campaignId: scope.campaignId } });
+    assert.equal(run.status, "COMPLETED",
+      "discovery run finalized after recovery");
+    const audits = await db.auditEvent.findMany({
+      where: { entityId: scope.campaignId,
+        action: "research.campaign.quality-stop.recovered" } });
+    assert.equal(audits.length, 1,
+      "exactly one audit event from the winning recovery");
+  } finally {
+    await other.$disconnect();
+  }
+});
+
+dualLegacyTest("real PostgreSQL: recovery cannot overwrite a competing NEEDS_REVIEW transition", async (db, owner, freshClient) => {
+  const other = freshClient();
+  try {
+    const scope = await qualityStopFixture(owner, { runtime: db });
+    // Simulate a competing worker cancelling the campaign before recovery.
+    await db.researchCampaign.update({
+      where: { id: scope.campaignId },
+      data: { status: "CANCELLED" } });
+    const result = await recoverDiscoveryQualityStop(other, scope, {
+      now: new Date() });
+    assert.equal(result.status, "BLOCKED");
+    assert.equal(result.code, "CAMPAIGN_CANCELLED");
+    const campaign = await db.researchCampaign.findUnique({
+      where: { id: scope.campaignId } });
+    assert.equal(campaign.status, "CANCELLED",
+      "cancellation is not overridden by recovery");
+  } finally {
+    await other.$disconnect();
+  }
+});
+
+dualLegacyTest("real PostgreSQL: recovery fences queued tasks and finalizes discovery run", async (db, owner, freshClient) => {
+  try {
+    const scope = await qualityStopFixture(owner, { runtime: db });
+    // Add a queued task to verify fencing.
+    await db.researchCampaignTask.create({ data: {
+      campaignId: scope.campaignId, taskIndex: 0,
+      query: "test query", resultLimit: 10,
+      status: "QUEUED", observedCount: 0,
+    } });
+    const result = await recoverDiscoveryQualityStop(db, scope, {
+      now: new Date() });
+    assert.equal(result.status, "RECOVERED");
+    assert.equal(result.fencedQueuedTasks, 1);
+    const queued = await db.researchCampaignTask.count({
+      where: { campaignId: scope.campaignId, status: "QUEUED" } });
+    assert.equal(queued, 0, "all queued tasks fenced");
+    const cancelled = await db.researchCampaignTask.count({
+      where: { campaignId: scope.campaignId, status: "CANCELLED" } });
+    assert.equal(cancelled, 1, "queued tasks became CANCELLED");
+    const run = await db.researchCampaignRun.findUnique({
+      where: { campaignId: scope.campaignId } });
+    assert.equal(run.status, "COMPLETED");
+    assert.equal(run.lastCode, "DISCOVERY_FINALIZED_FOR_DOWNSTREAM");
+  } finally { /* client closed by lane wrapper */ }
+});

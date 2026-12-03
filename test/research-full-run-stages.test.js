@@ -580,6 +580,28 @@ test("QUALITY_STOP outside DISCOVERY stage stays NEEDS_REVIEW without recovery a
   assert.equal(recoveryCalled, false, "recovery must not be attempted outside DISCOVERY");
 });
 
+test("QUALITY_STOP UNCHANGED with terminal currentStatus advances normally", async () => {
+  const f = fixture({ status: "QUALITY_STOP", observations: 3 });
+  f.input.recoverQualityStop = async () => ({
+    status: "UNCHANGED", code: "CAMPAIGN_NOT_QUALITY_STOPPED",
+    currentStatus: "PARTIAL",
+  });
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "EMAIL_TRIAGE");
+  assert.deepEqual(f.actions, ["triage", "stage:EMAIL_TRIAGE"]);
+});
+
+test("QUALITY_STOP UNCHANGED with non-terminal currentStatus goes to NEEDS_REVIEW", async () => {
+  const f = fixture({ status: "QUALITY_STOP" });
+  f.input.recoverQualityStop = async () => ({
+    status: "UNCHANGED", code: "CAMPAIGN_NOT_QUALITY_STOPPED",
+    currentStatus: "RUNNING",
+  });
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "NEEDS_REVIEW");
+  assert.equal(result.code, "CAMPAIGN_NOT_QUALITY_STOPPED");
+});
+
 // --- P1-02 hard-stop preservation ---
 
 test("PAUSED_REVIEW always blocks regardless of observations", async () => {
@@ -600,8 +622,10 @@ function recoveryDb({
   fullStatus = "DISCOVERY", fullExpired = false,
   unsettled = 0, observations = 5,
   transitionSuccess = true,
+  runStatus = "PAUSED", queuedTasks = 2,
 } = {}) {
   const events = [];
+  const writes = [];
   return {
     db: { $transaction: async fn => fn({
       $queryRaw: async parts => {
@@ -616,7 +640,20 @@ function recoveryDb({
         ...scope, status: fullStatus,
         expiresAt: new Date(now.getTime() + (fullExpired ? -1000 : 600000)),
       }) },
-      researchCampaignTask: { count: async () => unsettled },
+      researchCampaignTask: {
+        count: async () => unsettled,
+        updateMany: async () => {
+          writes.push("fence-queued");
+          return { count: queuedTasks };
+        },
+      },
+      researchCampaignRun: {
+        findUnique: async () => ({ ...scope, status: runStatus }),
+        updateMany: async ({ data }) => {
+          writes.push("run:" + data.status);
+          return { count: 1 };
+        },
+      },
       researchCampaignObservation: { count: async () => observations },
       researchCampaign: { updateMany: async () => ({
         count: transitionSuccess ? 1 : 0 }) },
@@ -629,15 +666,18 @@ function recoveryDb({
       } },
     }) },
     events,
+    writes,
   };
 }
 
-test("recovery succeeds with valid scope and observations", async () => {
-  const { db, events } = recoveryDb();
+test("recovery succeeds, fences queued tasks and finalizes discovery run", async () => {
+  const { db, events, writes } = recoveryDb();
   const result = await recoverDiscoveryQualityStop(db, scope, { now });
   assert.equal(result.status, "RECOVERED");
   assert.equal(result.observations, 5);
+  assert.equal(result.fencedQueuedTasks, 2);
   assert.deepEqual(events, ["research.campaign.quality-stop.recovered"]);
+  assert.deepEqual(writes, ["fence-queued", "run:COMPLETED"]);
 });
 
 test("recovery blocked by revoked workspace membership", async () => {
@@ -653,7 +693,32 @@ test("recovery blocked when campaign is not QUALITY_STOP", async () => {
   const result = await recoverDiscoveryQualityStop(db, scope, { now });
   assert.equal(result.status, "UNCHANGED");
   assert.equal(result.code, "CAMPAIGN_NOT_QUALITY_STOPPED");
+  assert.equal(result.currentStatus, "RUNNING");
   assert.deepEqual(events, []);
+});
+
+test("recovery blocked when campaign is explicitly cancelled", async () => {
+  const { db, events } = recoveryDb({ campaignStatus: "CANCELLED" });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.code, "CAMPAIGN_CANCELLED");
+  assert.deepEqual(events, []);
+});
+
+test("recovery blocked when discovery run is not settled", async () => {
+  const { db, events } = recoveryDb({ runStatus: "RUNNING" });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.code, "DISCOVERY_RUN_NOT_SETTLED");
+  assert.deepEqual(events, []);
+});
+
+test("recovery skips run finalization when run is already COMPLETED", async () => {
+  const { db, events, writes } = recoveryDb({ runStatus: "COMPLETED" });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "RECOVERED");
+  assert.deepEqual(writes, ["fence-queued"],
+    "no run update when already COMPLETED");
 });
 
 test("recovery blocked when full-run is not in DISCOVERY", async () => {

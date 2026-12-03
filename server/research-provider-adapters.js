@@ -30,64 +30,6 @@ export class ResearchStructuredOutputUnavailableError extends Error {
   }
 }
 
-export function isGoogleGroundingRedirect(url) {
-  try {
-    const parsed = new URL(url);
-    return parsed.hostname === "vertexaisearch.cloud.google.com" &&
-      parsed.pathname.startsWith("/grounding-api-redirect/");
-  } catch { return false; }
-}
-
-// When Gemini returns Google redirect URLs in groundingChunks, the model's
-// JSON candidates use the underlying publisher URLs. groundingSupports
-// confirms which text segments are grounded in which chunks. We use this
-// to map grounding-confirmed publisher URLs back to redirect citations.
-export function resolveRedirectGroundingCitations(citations, metadata) {
-  if (!Array.isArray(citations) || citations.length === 0 ||
-      citations.length > 200) return citations;
-  const hasRedirects = citations.some(c =>
-    typeof c?.url === "string" && isGoogleGroundingRedirect(c.url));
-  if (!hasRedirects) return citations;
-  const supports = metadata?.groundingSupports;
-  if (!Array.isArray(supports) || supports.length === 0 ||
-      supports.length > 500) return citations;
-  const redirectIndices = new Set();
-  const chunks = metadata.groundingChunks;
-  if (!Array.isArray(chunks)) return citations;
-  for (let i = 0; i < chunks.length; i++) {
-    if (typeof chunks[i]?.web?.uri === "string" &&
-        isGoogleGroundingRedirect(chunks[i].web.uri)) {
-      redirectIndices.add(i);
-    }
-  }
-  // Collect grounding-confirmed publisher URLs from support segments.
-  // Only HTTPS URLs from segments linked to redirect chunks are accepted.
-  const confirmed = new Set();
-  const urlPattern = /https:\/\/[^\s"'<>,)}\]]+/g;
-  for (const support of supports) {
-    if (!Array.isArray(support?.groundingChunkIndices) ||
-        support.groundingChunkIndices.length === 0 ||
-        support.groundingChunkIndices.length > 20) continue;
-    const hasRedirect = support.groundingChunkIndices.some(i =>
-      redirectIndices.has(i));
-    if (!hasRedirect) continue;
-    const text = support?.segment?.text;
-    if (typeof text !== "string" || text.length > 5000) continue;
-    for (const match of text.matchAll(urlPattern)) {
-      const url = publicCitationUrl(match[0]);
-      if (url && !isGoogleGroundingRedirect(url)) confirmed.add(url);
-    }
-  }
-  if (confirmed.size === 0) return citations;
-  const existing = new Set(citations.map(c => c.url));
-  const result = [...citations];
-  for (const url of confirmed) {
-    if (!existing.has(url)) {
-      result.push({ url, title: "" });
-    }
-  }
-  return result;
-}
 
 const models = {
   openai: /^gpt-[a-zA-Z0-9][a-zA-Z0-9._-]{1,75}$/,
@@ -205,11 +147,9 @@ export async function searchWithGemini({ query, limit, model, apiKey }, post, si
       textParts.some(part => typeof part?.text !== "string")) {
     throw new Error("Gemini search returned no structured response");
   }
-  const rawCitations = metadata.groundingChunks
+  const citations = metadata.groundingChunks
     .filter(item => typeof item?.web?.uri === "string")
     .map(item => ({ url: item.web.uri, title: item.web.title }));
-  const citations = resolveRedirectGroundingCitations(
-    rawCitations, metadata);
   let extracted;
   try {
     extracted = normalizeResearchEvidence({
@@ -238,17 +178,14 @@ export async function searchWithGemini({ query, limit, model, apiKey }, post, si
   const billingComplete = inputTokens !== null && outputTokens !== null &&
     thinkingTokens === 0 && cachedTokens === 0 && totalTokens !== null &&
     totalTokens === inputTokens + outputTokens && inputTokens > 0;
-  const redirectsResolved = citations.length - rawCitations.length;
   return envelope(extracted, "gemini", model, {
     inputTokens, outputTokens,
     searchRequests: metadata.webSearchQueries.length,
     groundingDiagnostics: {
       groundingChunks: metadata.groundingChunks.length,
       groundingSupports: Array.isArray(metadata.groundingSupports)
-        ? metadata.groundingSupports.length : 0,
-      rawCitations: rawCitations.length,
-      resolvedCitations: citations.length,
-      redirectsResolved,
+        ? metadata.groundingSupports.length : null,
+      citations: citations.length,
       candidatesAccepted: extracted.candidates.length,
       sourcesAccepted: extracted.sources.length,
     },

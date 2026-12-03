@@ -4,8 +4,6 @@ import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
 useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { researchCandidates } from "../server/ai-research.js";
-import { isGoogleGroundingRedirect, resolveRedirectGroundingCitations }
-  from "../server/research-provider-adapters.js";
 
 const source = "https://consultants.example.org/experts/verified";
 const candidate = {
@@ -1690,93 +1688,10 @@ test("named-source compaction retains adjacent contact labels crossing the prefi
   }
 });
 
-// --- P1-04: Google grounding redirect URL resolution ---
+// --- P1-05: Gemini grounding diagnostics ---
 
-test("isGoogleGroundingRedirect identifies redirect URLs", () => {
-  assert.equal(isGoogleGroundingRedirect(
-    "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc123"), true);
-  assert.equal(isGoogleGroundingRedirect("https://example.org/profile"), false);
-  assert.equal(isGoogleGroundingRedirect("not-a-url"), false);
-  assert.equal(isGoogleGroundingRedirect(
-    "https://vertexaisearch.cloud.google.com/other-path"), false);
-});
-
-test("resolveRedirectGroundingCitations passes through non-redirect citations unchanged", () => {
-  const citations = [{ url: "https://example.org/a", title: "A" }];
-  const result = resolveRedirectGroundingCitations(citations, {});
-  assert.deepEqual(result, citations);
-});
-
-test("resolveRedirectGroundingCitations extracts publisher URLs from grounding supports", () => {
-  const redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc";
-  const publisher = "https://example.org/expert-profile";
-  const citations = [{ url: redirect, title: "Redirect" }];
-  const metadata = {
-    groundingChunks: [{ web: { uri: redirect } }],
-    groundingSupports: [{
-      groundingChunkIndices: [0],
-      segment: { text: "Expert found at " + publisher + " with AI experience" },
-    }],
-  };
-  const result = resolveRedirectGroundingCitations(citations, metadata);
-  assert.equal(result.length, 2);
-  assert.equal(result[0].url, redirect);
-  assert.equal(result[1].url, publisher);
-});
-
-test("resolveRedirectGroundingCitations does not duplicate existing citations", () => {
-  const redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc";
-  const publisher = "https://example.org/expert";
-  const citations = [
-    { url: redirect, title: "Redirect" },
-    { url: publisher, title: "Already present" },
-  ];
-  const metadata = {
-    groundingChunks: [{ web: { uri: redirect } }],
-    groundingSupports: [{
-      groundingChunkIndices: [0],
-      segment: { text: "Found at " + publisher },
-    }],
-  };
-  const result = resolveRedirectGroundingCitations(citations, metadata);
-  assert.equal(result.length, 2, "no duplicates added");
-});
-
-test("resolveRedirectGroundingCitations rejects redirect URLs extracted from supports", () => {
-  const redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc";
-  const citations = [{ url: redirect, title: "" }];
-  const metadata = {
-    groundingChunks: [{ web: { uri: redirect } }],
-    groundingSupports: [{
-      groundingChunkIndices: [0],
-      segment: { text: "See " + redirect + " for details" },
-    }],
-  };
-  const result = resolveRedirectGroundingCitations(citations, metadata);
-  assert.equal(result.length, 1, "redirect URLs from supports are not added");
-});
-
-test("resolveRedirectGroundingCitations handles empty/missing supports gracefully", () => {
-  const redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc";
-  const citations = [{ url: redirect, title: "" }];
-  assert.deepEqual(resolveRedirectGroundingCitations(citations, {}), citations);
-  assert.deepEqual(resolveRedirectGroundingCitations(citations, {
-    groundingChunks: [{ web: { uri: redirect } }],
-  }), citations);
-  assert.deepEqual(resolveRedirectGroundingCitations(citations, {
-    groundingChunks: [{ web: { uri: redirect } }],
-    groundingSupports: [],
-  }), citations);
-});
-
-test("resolveRedirectGroundingCitations bounds input sizes", () => {
-  assert.deepEqual(resolveRedirectGroundingCitations([], {}), []);
-  const oversized = Array(201).fill({ url: "https://example.org", title: "" });
-  assert.deepEqual(resolveRedirectGroundingCitations(oversized, {}), oversized);
-});
-
-test("Gemini adapter includes grounding diagnostics in usage envelope", async () => {
-  const result = await researchCandidates({
+test("Gemini adapter includes grounding diagnostics distinguishing unavailable from zero", async () => {
+  const withSupports = await researchCandidates({
     provider: "gemini", model: "gemini-2.5-flash",
     apiKey: "gemini-test-user-key", query,
   }, { post: async () => ({
@@ -1791,10 +1706,24 @@ test("Gemini adapter includes grounding diagnostics in usage envelope", async ()
     }],
     usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 155 },
   }) });
-  assert.equal(result.usage.groundingDiagnostics.groundingChunks, 1);
-  assert.equal(result.usage.groundingDiagnostics.groundingSupports, 1);
-  assert.equal(result.usage.groundingDiagnostics.rawCitations, 1);
-  assert.equal(result.usage.groundingDiagnostics.resolvedCitations, 1);
-  assert.equal(result.usage.groundingDiagnostics.redirectsResolved, 0);
-  assert.equal(result.usage.groundingDiagnostics.candidatesAccepted, 1);
+  assert.equal(withSupports.usage.groundingDiagnostics.groundingChunks, 1);
+  assert.equal(withSupports.usage.groundingDiagnostics.groundingSupports, 1);
+  assert.equal(withSupports.usage.groundingDiagnostics.citations, 1);
+  assert.equal(withSupports.usage.groundingDiagnostics.candidatesAccepted, 1);
+  // Without groundingSupports: null distinguishes unavailable from zero.
+  const withoutSupports = await researchCandidates({
+    provider: "gemini", model: "gemini-2.5-flash",
+    apiKey: "gemini-test-user-key", query,
+  }, { post: async () => ({
+    candidates: [{
+      finishReason: "STOP", content: { parts: [{ text: raw }] },
+      groundingMetadata: {
+        webSearchQueries: ["AI experts"],
+        groundingChunks: [{ web: { uri: source, title: "Expert" } }],
+      },
+    }],
+    usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 155 },
+  }) });
+  assert.equal(withoutSupports.usage.groundingDiagnostics.groundingSupports, null,
+    "null distinguishes unavailable metadata from verified zero");
 });
