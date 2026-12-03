@@ -53,3 +53,22 @@ export async function readGoogleSearchUsage(db, ownerId, now = new Date()) {
   if (rows.length > 10000) return null;
   return summarizeGoogleSearchUsage(rows, now);
 }
+
+export const GOOGLE_SEARCH_DAILY_LIMIT = 1500;
+export const GOOGLE_SEARCH_MONTHLY_LIMIT = 5000;
+
+// A conservative application reservation, NOT a provider-enforced query cap.
+// Unknown or interrupted calls retain their entire reservation.
+export const GOOGLE_SEARCH_RESERVATION_QUERIES = 100;
+export function googleSearchQuotaDecision({ dailyUsed, monthlyUsed }) {
+  if (![dailyUsed, monthlyUsed].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    return { allowed: false, code: "GOOGLE_SEARCH_USAGE_UNKNOWN" };
+  }
+  if (dailyUsed + GOOGLE_SEARCH_RESERVATION_QUERIES > GOOGLE_SEARCH_DAILY_LIMIT) {
+    return { allowed: false, code: "GOOGLE_SEARCH_DAILY_LIMIT" };
+  }
+  if (monthlyUsed + GOOGLE_SEARCH_RESERVATION_QUERIES > GOOGLE_SEARCH_MONTHLY_LIMIT) {
+    return { allowed: false, code: "GOOGLE_SEARCH_MONTHLY_LIMIT" };
+  }
+  return { allowed: true, code: null };
+}
