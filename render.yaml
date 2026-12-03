@@ -7,8 +7,9 @@ services:
     branch: main
     autoDeployTrigger: off
     buildCommand: npm ci --include=dev && npm run build
-    # Migration is idempotent. Free Render web services do not support preDeployCommand.
-    startCommand: npm run db:deploy && npm start
+    # Canonical migrations run separately under direct migration-owner authority (#210/#39).
+    # The web service receives restricted runtime credentials only.
+    startCommand: npm start
     healthCheckPath: /api/ready
     envVars:
       - key: NODE_ENV
