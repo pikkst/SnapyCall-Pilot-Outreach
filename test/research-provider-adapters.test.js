@@ -1644,3 +1644,46 @@ test("named-source compaction skips earlier compound-name collisions and retains
   }
   assert.equal(JSON.stringify(manifest), original, "Original manifest stays immutable");
 });
+
+
+test("named-source compaction retains adjacent contact labels crossing the prefix boundary", async () => {
+  const { fitGemini3RetrievalEvidence } = await import("../server/research-provider-adapters.js");
+  const { buildBoundedRetrievalManifest, normalizeBoundedRetrievalEvidence } =
+    await import("../server/research-evidence.js");
+  const sourceSubject = { name: "Synthetic Avery", category: "AI_AUTOMATION" };
+  for (const [suffix, expected] of [
+    [" — professional contact: public business inquiries.", true],
+    [" met another person. Email:", false],
+    [" — professional contactless services.", false],
+  ]) {
+    const record = {
+      sourceId: "boundary-contact",
+      url: "https://example.org/biography",
+      title: "Synthetic consultant",
+      excerpt: "X".repeat(575) + " " + sourceSubject.name + suffix + " " + "X".repeat(700),
+    };
+    const manifest = buildBoundedRetrievalManifest({
+      provider: "tavily", observedAt: "2026-11-18T00:00:00.000Z", records: [record],
+    });
+    const common = { query, limit: 3, manifest, sourceSubject, maxInputTokens: 16_384 };
+    const prepared = fitGemini3RetrievalEvidence(common);
+    const selected = prepared.manifest.records[0];
+    assert.ok(selected.excerpt.includes(sourceSubject.name));
+    if (expected) {
+      assert.ok(selected.excerpt.includes("Synthetic Avery — professional contact"));
+      assert.ok(!record.excerpt.slice(0, 600).includes("professional contact"));
+    } else {
+      assert.equal(selected.excerpt, record.excerpt.slice(0, 600));
+    }
+    assert.ok(record.excerpt.includes(selected.excerpt));
+    assert.ok(selected.excerpt.length <= 600);
+    assert.equal(selected.sourceId, record.sourceId);
+    assert.equal(selected.url, record.url);
+    assert.equal(manifest.records[0].excerpt, record.excerpt);
+    assert.equal(normalizeBoundedRetrievalEvidence({
+      text: '{"candidates":[]}', manifest: prepared.manifest, limit: 3,
+    }).manifestDigest, prepared.manifest.digest);
+    assert.ok(Buffer.byteLength(JSON.stringify(prepared.payload), "utf8") + 256 <= 16_384);
+    assert.deepEqual(fitGemini3RetrievalEvidence(common), prepared);
+  }
+});

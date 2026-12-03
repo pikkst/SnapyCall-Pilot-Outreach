@@ -630,11 +630,21 @@ function namedSourceMatcher(subject) {
 function compactNamedSourceText(text, maxChars, matcher) {
   if (!matcher || text.length <= maxChars) return text.slice(0, maxChars);
   const match = matcher.exec(text);
-  if (!match || match[0].length > maxChars || match.index + match[0].length <= maxChars) {
-    return text.slice(0, maxChars);
+  if (!match || match[0].length > maxChars) return text.slice(0, maxChars);
+  const nameEnd = match.index + match[0].length;
+  const legacyStart = nameEnd <= maxChars ? 0 : Math.max(0,
+    Math.min(text.length - maxChars,
+      match.index - Math.floor((maxChars - match[0].length) / 2)));
+  // Preserve a nearby explicit contact label as retrieval context, not proof.
+  // Never join disjoint spans or associate a mailbox with the target here.
+  // Keep the first exact name anchor and the legacy window if no label fits.
+  const label = /^(?:[ \t]*(?:[—–:;,.|()-][ \t]*)?)(?:professional contact|business inquiries|professional inquiries|e-?mail)\b/i
+    .exec(text.slice(nameEnd));
+  if (!label || match[0].length + label[0].length > maxChars) {
+    return text.slice(legacyStart, legacyStart + maxChars);
   }
-  const start = Math.max(0, Math.min(text.length - maxChars,
-    match.index - Math.floor((maxChars - match[0].length) / 2)));
+  const labelEnd = nameEnd + label[0].length;
+  const start = Math.max(legacyStart, labelEnd - maxChars);
   return text.slice(start, start + maxChars);
 }
 
