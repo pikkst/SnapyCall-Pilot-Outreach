@@ -736,9 +736,7 @@ export async function runOnePersonSourceJob(db, {
   // Reuse the discovery executor's exact provider-specific billing contract.
   // Gemini 3's approved tariff is Tavily Basic + text-only Gemini, NEVER
   // Google's differently billed grounding search on the same model.
-  const price = requireResearchPriceEnvelope({
-    provider: setting.provider, model: setting.model,
-  });
+  const price = requireResearchPriceEnvelope(setting);
   const plan = resolveCampaignResearchExecution({
     provider: setting.provider, model: setting.model, price, search,
     tavilyApiKey, tavilyEnabled, accountCapVerified,

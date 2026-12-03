@@ -746,7 +746,7 @@ async function ownerResearchBudgetReadiness(ownerId) {
   const [snapshot, setting] = await Promise.all([
     readOwnerBudgetSnapshot(prisma, ownerId),
     prisma.aiSetting.findUnique({
-      where: { ownerId }, select: { provider: true, model: true },
+      where: { ownerId }, select: { provider: true, model: true, retrievalMode: true },
     }),
   ]);
   // Project the exact saved provider/model through the same reviewed tariff
@@ -1088,9 +1088,7 @@ app.post("/api/discovery/ai-research", candidateReadScope, requireOrigin, resear
   // reserve/settle integration and verified prices land in #44.
   let priceEnvelope;
   try {
-    priceEnvelope = requireResearchPriceEnvelope({
-      provider: setting.provider, model: setting.model,
-    }, { nativeSearchOnly: true });
+    priceEnvelope = requireResearchPriceEnvelope(setting, { nativeSearchOnly: true });
   } catch (error) {
     if (error instanceof ResearchPricingUnavailable) {
       return res.status(503).json({
@@ -2203,7 +2201,7 @@ app.get("/api/research-campaigns/:id/approved-run",
     if (!run && env.AI_AGENT_AUTORUN_ENABLED === "true") {
       const setting = await prisma.aiSetting.findUnique({
         where: { ownerId: identity.id },
-        select: { provider: true, model: true },
+        select: { provider: true, model: true, retrievalMode: true },
       });
       if (setting) {
         try {
@@ -2535,8 +2533,8 @@ app.get("/api/ai-settings", aiOwnerAuthenticated, safe(async (req, res) => {
   const setting = await prisma.aiSetting.findUnique({ where: { ownerId: req.aiOwnerId } });
   res.json(setting ? {
     provider: setting.provider, model: setting.model,
-    keyConfigured: true, fingerprint: setting.keyFingerprint,
-  } : { provider: "gemini", model: "gemini-3-flash-preview", keyConfigured: false });
+    keyConfigured: true, fingerprint: setting.keyFingerprint, retrievalMode: setting.retrievalMode,
+  } : { provider: "gemini", model: "gemini-3-flash-preview", keyConfigured: false, retrievalMode: "AUTO" });
 }));
 app.put("/api/ai-settings", ...aiWrite, safe(async (req, res) => {
   const input = aiConfigSchema.parse(req.body);
@@ -2554,13 +2552,15 @@ app.put("/api/ai-settings", ...aiWrite, safe(async (req, res) => {
       where: { ownerId: req.aiOwnerId },
       create: {
         ownerId: req.aiOwnerId, provider: input.provider, model: input.model,
-        encryptedApiKey, keyFingerprint: fingerprint,
+        encryptedApiKey, keyFingerprint: fingerprint, retrievalMode: input.retrievalMode ?? "AUTO",
       },
-      update: { provider: input.provider, model: input.model, encryptedApiKey, keyFingerprint: fingerprint },
+      update: { provider: input.provider, model: input.model, encryptedApiKey, keyFingerprint: fingerprint,
+        ...(input.retrievalMode === undefined ? {} : { retrievalMode: input.retrievalMode }) },
     });
     await tx.auditEvent.create({ data: {
       actorId: req.aiOwnerId, action: "ai.settings.updated", entityId: req.aiOwnerId,
-      metadata: { provider: input.provider, model: input.model },
+      metadata: { provider: input.provider, model: input.model,
+        ...(input.retrievalMode === undefined ? {} : { retrievalMode: input.retrievalMode }) },
     } });
   });
   res.json({ saved: true, keyConfigured: true, fingerprint });

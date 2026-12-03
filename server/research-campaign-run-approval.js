@@ -48,7 +48,7 @@ export async function approveCampaignRun(db, {
     Object.entries(input).filter(([key]) => key !== "fullRun")) : input;
   const limits = validateCampaignRunApproval(discoveryInput);
   const setting = await db.aiSetting.findUnique({ where: { ownerId },
-    select: { provider: true, model: true } });
+    select: { provider: true, model: true, retrievalMode: true } });
   if (!setting) return { status: 409, code: "RESEARCH_AI_SETTINGS_REQUIRED" };
   // Policy is checked again at execution before every reservation.
   const price = requireResearchPriceEnvelope(setting);

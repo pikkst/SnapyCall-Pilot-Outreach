@@ -64,7 +64,7 @@ export async function createNextSourceCycle(db, {
       return { status: "BLOCKED", code: "SOURCE_CONTINUATION_NOT_AUTHORIZED" };
     }
     const setting = await tx.aiSetting.findUnique({
-      where: { ownerId }, select: { provider: true, model: true },
+      where: { ownerId }, select: { provider: true, model: true, retrievalMode: true },
     });
     const validation = validateContinuationProviderPrice(setting, full, first);
     if (validation.code) {

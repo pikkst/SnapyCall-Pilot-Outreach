@@ -98,9 +98,7 @@ export async function runOneCampaignTask(db, {
     try { assertWebResearchModel(setting.provider, setting.model); }
     catch { throw new ResearchWorkerPreflightError("RESEARCH_MODEL_UNSUPPORTED"); }
   }
-  const price = requireResearchPriceEnvelope({
-    provider: setting.provider, model: setting.model,
-  });
+  const price = requireResearchPriceEnvelope(setting);
   const plan = resolveCampaignResearchExecution({
     provider: setting.provider, model: setting.model, price, search,
     tavilyApiKey, tavilyEnabled, accountCapVerified,

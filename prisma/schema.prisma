@@ -52,6 +52,7 @@ model AiSetting {
   ownerId String @unique
   provider String
   model String
+  retrievalMode String @default("AUTO")
   encryptedApiKey String
   keyFingerprint String
   updatedAt DateTime @updatedAt

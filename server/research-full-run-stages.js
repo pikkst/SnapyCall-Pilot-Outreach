@@ -307,7 +307,7 @@ async function stopFullRunSourceOnZeroYieldLocked(tx, scope, { now }) {
   if (!activeCycle && ["COMPLETED", "PARTIAL_BUDGET"].includes(source.status)) {
     const setting = await tx.aiSetting.findUnique({
       where: { ownerId: scope.ownerId },
-      select: { provider: true, model: true },
+      select: { provider: true, model: true, retrievalMode: true },
     });
     const validated = validateContinuationProviderPrice(setting, full, source);
     if (validated.code) {
@@ -588,7 +588,7 @@ export async function tickFullRunStages(db, {
     if (!jobs) return move("PARTIAL", "NO_FURTHER_PERSON_SOURCES");
     const setting = await db.aiSetting.findUnique({
       where: { ownerId: scope.ownerId },
-      select: { provider: true, model: true },
+      select: { provider: true, model: true, retrievalMode: true },
     });
     if (!setting || setting.provider !== full.provider ||
         setting.model !== full.model) {
