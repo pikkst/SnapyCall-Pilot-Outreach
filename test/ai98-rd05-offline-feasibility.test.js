@@ -121,6 +121,11 @@ test("RD-05A existing approval refuses new nonterminal cohorts and can bind four
         if (sql.includes('FROM "ResearchCampaign"')) return [{ id: scope.campaignId, status }];
         throw new Error("Unexpected synthetic query");
       },
+      // Standalone synthetic source approval has no Full Run charter.
+      researchFullRun: { findUnique: async ({ where }) => {
+        assert.deepEqual(where, { campaignId: scope.campaignId });
+        return null;
+      } },
       researchPersonSourceApproval: {
         findUnique: async () => approval,
         create: async ({ data }) => {
@@ -152,6 +157,8 @@ test("RD-05A existing approval refuses new nonterminal cohorts and can bind four
     revoked = false;
     assert.equal((await approve()).code, "SOURCE_RUN_APPROVED");
     assert.equal(approval.maxWorstCaseCents, 90);
+    assert.equal(approval.allocationPolicyVersion, undefined);
+    assert.equal(approval.allocationPolicyDigest, undefined);
     assert.equal(approval.jobSnapshotHash, personSourceJobSnapshot(jobs));
     assert.equal(approval.priceVersion, "tavily-basic-gemini3-flash-preview-2026-12-01");
     assert.equal(writes, 2);
