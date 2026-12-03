@@ -1,6 +1,6 @@
-# AI98 #210 / #39 — disposable privilege and migration verification candidate
+# AI98 #210 / #39 — privilege verification and operational acceptance
 
-Baseline: accepted PR #209 HEAD 16394088fed0df8675613ac13a91fd9d0afefe3a. Stacked draft review targets the accepted Slice A branch, not main. This is a separate disposable test lane; no runtime source, canonical migration, shared configuration, credentials or provider dispatch change. Do not merge this draft automatically. No operational acceptance until actual exact-HEAD CI logs and CTO review.
+The disposable verification lane originated with accepted Slice A PR #209 and #211. G5/G6 staged release evidence is recorded in #210. After PR #212, the repository Blueprint and deployment documentation match the app-only startup and owner-only bootstrap contract. This document distinguishes completed fixture and staging evidence from outstanding operational acceptance. It is not authorization for a shared migration, role change, deployment or provider dispatch.
 
 ## Scope and reproducibility
 
@@ -8,9 +8,45 @@ Workflow .github/workflows/ai98-210-disposable-privileges.yml provisions a fresh
 
 The grants script is a candidate based on the issue's existing operation-level inventory; explicit per-relation CRUD and progress-column UPDATE, no wildcard future grants. It is not a canonical migration or authorized live ACL script. The probe authenticates independently and asserts actual session/current identity, no ownership/role-membership/DDL/replication bypass, all 34 public relation ACLs including each column, absent sequence inventory, no public-schema routine execution, no migration history/outbox access, SQLSTATE-specific denial and actual audit append/read in rollback-only transaction. Future-object grants are tested using rolled-back disposable table/sequence/function. Output includes effective ACL matrix and default ACLs. Full assessment of non-application-schema privileged functions, PUBLIC database/schema privileges in real Neon, role membership, inherited/default privileges and live mappings remains a separate release gate.
 
-The existing HTTP smoke uses a restricted-only child DATABASE_URL and DIRECT_URL while keeping parent fixture and explicit initial admin bootstrap under migration authority. Existing HTTP assertions are preserved, including membership revocation, OAuth credential disconnect, candidate lifecycle, tenant isolation, readback and reconciliation projections. Provider/sending flags retain existing disabled/mock protections. The transaction lane uses independent restricted Prisma clients and the existing canonical fixture/rollback assertions, final-slot race, reserve/settlement linkage and audit corruption/revocation checks; fixture/corruption/lease-aging operations remain owner-only. Existing normal test path is preserved. These three added restricted transaction tests are a first verification subset, not a claim that every existing canonical financial/research transaction case has been migrated to the restricted lane. Required follow-up: cover remaining continuation, quota/budget contention, stop/claim ordering, worker restart, Prisma nested upsert/raw SQL, uncertain settlement and all other canonical paths in the restricted lane; enumerate and fix legitimate ACL incompatibilities, without widening permissions to hide failures. Record actual SQLSTATE/log evidence, no personal data/secrets. No new runtime or ledger.
+The existing HTTP smoke uses a restricted-only child DATABASE_URL and DIRECT_URL while keeping parent fixture and explicit initial admin bootstrap under migration authority. Existing HTTP assertions are preserved, including membership revocation, OAuth credential disconnect, candidate lifecycle, tenant isolation, readback and reconciliation projections. Provider/sending flags retain existing disabled/mock protections. The transaction lane uses independent restricted Prisma clients and the existing canonical fixture/rollback assertions, final-slot race, reserve/settlement linkage and audit corruption/revocation checks; fixture/corruption/lease-aging operations remain owner-only. Existing normal test path is preserved. The current 47-test restricted lane is no longer the original three-test subset. The dual registration helpers in `test/ai98-zero-yield-postgres.integration.test.js` execute canonical runtime operations through independently authenticated restricted clients, with owner clients reserved for fixture setup, aging and deliberate corruption. Do not infer exhaustive operation coverage from a test count. Owner-only schema/guard mutation and upgrade fixtures retain their distinct purpose; a test that intentionally changes protected history as owner is not a grant requirement for the runtime.
 
-## Staging cutover candidate (not authorized)
+## Reconciled acceptance evidence (2026-12-03)
+
+Exact main `2ea40df776dc3d5760f4b576e16c8402a841a8a0` passed all five main-push workflows. [Restricted verification run 47043118447](https://github.com/pikkst/SnapyCall-Pilot-Outreach/actions/runs/47043118447) completed clean-start job 144036166106 and upgrade job 144036165676, each 47 passed, zero failed/skipped. Both jobs also applied canonical migrations as the independent owner, checked idempotent redeploy, exercised the deliberate Prisma advisory lock timeout (P1002), and ran the restricted HTTP smoke, RD-05C projection regression and post-execution ACL probe.
+
+| Restricted transaction cases | Coverage in each matrix job |
+| --- | ---: |
+| Quality stop, continuation and membership/claim ordering | 7 |
+| Atomic reservation rollback, interrupted claims, evidence/membership, owner budget and daily quota (legacy + enrolled) | 10 |
+| Incomplete manifest / continuation membership | 1 |
+| Actual worker process exit and restart (legacy + enrolled) | 2 |
+| Enrolled allocation, immutable continuation and quality-stop ordering | 5 |
+| Corrupt job, reservation, ledger, counters, audit linkage and cycle history | 16 |
+| Server-only enrollment boundary, proof and current provider/authorization gates | 3 |
+| Dedicated atomic reserve/settlement, final-slot race and revoked/corrupt-history checks | 3 |
+| **Total** | **47** |
+
+The counts above describe the selected CI lane, not 47 distinct application endpoints. Existing fixture-only owner corruption cases, schema-level guards, and broader owner test suites are separate evidence. For any proposed additional runtime path, identify its actual relation/column operations and exercise that path through the restricted login; do not broaden ACLs to satisfy fixture setup. Full live provider execution is not proven or permitted by these tests.
+
+| Operational gate | Evidence / remaining work |
+| --- | --- |
+| Independent migration owner/runtime identity, ownership and ACL separation | G5/G6 staging acceptance; rollback-only runtime privilege probes and independent LOGIN evidence |
+| Canonical direct staging migration, reader-first deployment, no enrollment | G5/G6 accepted; 41 applied migrations and unchanged historical reservation/ledger |
+| Application-only startup and repository parity | PR #212 merged; actual G6 live deployment preserved; Blueprint sync remains off |
+| Independent restricted application behavior | Disposable HTTP smoke and 47/47 transaction cases in both matrix paths; Founder initial authenticated UI smoke, not exhaustive live mutation verification |
+| Single serialized release executor | G5 controlled single-operator execution demonstrated; future per-target reservation protocol in [staging runbook](live-deployment.md) requires CTO/operator acceptance. No distributed scheduler or atomic cross-machine lock is claimed. |
+| P1002 cause and response | CI reproduces contention on a direct connection and natural release; original November incident cause remains unproven. Follow the runbook on any recurrence. |
+| Recovery | G5 recovery branch parity verified before migration; actual restore/cutover exercise not performed |
+| Secret/flag evidence | Credential rotation and dependency inventory are Founder-attested. Old-secret rejection and actual Render secret/flag values were not independently read back. |
+| Retention and erasure | Operator decision and implementation review remain required before activation; no deletion bypass or approved schedule yet. |
+
+## Retention and erasure decision boundary (pending operator approval)
+
+The pilot operator must approve purpose, lawful basis, responsible owner, data categories, retention trigger/duration, deletion or anonymization method, legal holds, backup expiry and verification evidence. Do not infer a retention period from an approval expiry, recovery branch TTL or the generic privacy notice. Record separate decisions for candidate evidence and contact data, draft/communication records, account/consent records, execution approvals and audit/financial records, and backups. Minimize retained personal data while preserving lawfully required accounting and security evidence; an unresolved reservation is not permission to retain all unrelated personal data indefinitely.
+
+Before any separately authorized maintenance, establish scope and legal authority, fence the affected campaign through the existing campaign lock, stop/drain execution, reconcile dependent reservations without replay/refund, and prove no executable approval depends on records selected for deletion. Do not disable canonical history guards or grant runtime delete access. If a valid erasure request conflicts with an immutable-history dependency, escalate to the operator and CTO for a specific reviewed maintenance contract; neither ad hoc owner SQL nor indefinite deferral is approved. Verify sanitized post-maintenance integrity and recovery implications. Document the approved schedule and operational responsibility before research activation. No maintenance execution or public privacy notice change is authorized by this document.
+
+## Staging cutover procedure (separate authorization required for each release)
 
 1. Gate: all disposable tests, exact-head CI, complete runtime inventory, full effective ACL and operation proof, independently reviewed retention/erasure process, safe backup/restore test, production/staging tracked branch, external hooks, worker flags, credential mapping (sanitized), no auto deployment or paid execution. Separate Founder approval for staging only. Issue #39 requires direct endpoint evidence and a single serialized release migrator per target, with no startup migrations.
 2. Establish staging recovery point, capture sanitized current role/ACL/identity/config and deployment SHA. Fence new claims and stop/drain all instances; reconcile outstanding reservations and uncertain billing through existing paths. No replay/refund; ensure no old readers can encounter new enrolled rows. Allocation remains disabled.
@@ -18,4 +54,4 @@ The existing HTTP smoke uses a restricted-only child DATABASE_URL and DIRECT_URL
 4. App-only startup npm start, restricted pooled runtime URL and restricted direct runtime URL if Prisma requires one. Verify no privileged connection/session remains from the app. Authenticated read-only and controlled fixture/smoke under approved staging scope, membership/credential lifecycle and reader compatibility, telemetry/health; no provider dispatch or sending. Keep allocation OFF and existing sending state unchanged.
 5. On failure, fence/stop workers and restore only a compatible approved restricted release and mapping. Retain safe inert additive schema. Never restore an owner credential to the web process or remove history guards. If restricted rollback cannot run safely, stay stopped and request controlled recovery. Rotate/revoke obsolete credentials only after successful validated cutover under separate approval. Record evidence and outstanding reconciliation. Production remains a separate decision.
 
-No operational release, shared migration, role mutation, deployment, paid experiment, sending change, Slice B implementation or AI98 completion is authorized.
+G5/G6 inert staging technical acceptance does not close #210 or #39. A new release, shared migration, role mutation, deployment, retention maintenance, paid experiment, sending change, Slice B implementation or AI98 completion requires separate approval.
