@@ -4,7 +4,7 @@ import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
 useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { tickFullRunStages, transitionFullRunStage,
-  stopFullRunSourceAtGoal, stopFullRunSourceOnZeroYield }
+  stopFullRunSourceAtGoal, stopFullRunSourceOnZeroYield, checkEnrolledSourceStopLocked }
   from "../server/research-full-run-stages.js";
 import { requireResearchPriceEnvelope }
   from "../server/research-price-policy.js";
@@ -475,5 +475,52 @@ test("zero-yield stop cannot mask incomplete billing, pending proof or revoked r
     const result = await stopFullRunSourceOnZeroYield(db, scope, { now });
     assert.notEqual(result.status, "PARTIAL");
     assert.deepEqual(updates, [], JSON.stringify(options));
+  }
+});
+
+
+test("enrolled locked stop gate distinguishes every existing quality WAITING outcome", async () => {
+  // Exercise the real stop helpers with the existing transaction fixture.
+  // This is a gate-classification test, not PostgreSQL or history evidence.
+  const cases = [
+    { options: { completed: 11 }, expected: null },
+    { options: { qualified: true }, expected: null },
+    { terminalReview: true, expected: null },
+    { options: { noBudget: true }, expected: null },
+    { options: { noQueued: true }, expected: null },
+    { options: { stale: true }, expected: null },
+    { options: { alreadyLinked: true }, expected: null },
+    { options: { pendingProof: true }, expected: "SOURCE_JOB_SETTLEMENT_PENDING" },
+    { options: { uncertain: true }, uncertainCount: 1,
+      expected: "SOURCE_JOB_BILLING_RECONCILIATION_REQUIRED" },
+    { approval: { status: "TARGET_REACHED" }, expected: "SOURCE_APPROVAL_NOT_READY" },
+    { approval: { expiresAt: new Date(now.getTime() - 1) },
+      expected: "SOURCE_AUTHORIZATION_EXPIRED" },
+    { approval: { status: "COMPLETED" }, setting: null,
+      expected: "APPROVED_PROVIDER_CHANGED" },
+    { approval: { status: "COMPLETED", worstCasePerCallCents: price.worstCaseCents + 1 },
+      setting: { provider: "gemini", model: "gemini-3-flash-preview" },
+      expected: "SOURCE_PRICE_CHANGED" },
+  ];
+  for (const scenario of cases) {
+    const { db, updates } = zeroYieldTransaction(scenario.options);
+    await db.$transaction(async tx => {
+      if (scenario.terminalReview) {
+        const rows = await tx.researchPersonSourceJob.findMany();
+        rows.push({ observationId: "cmabcdefghijklmnopqrsreview",
+          evidenceFingerprint: "a".repeat(64), reason: "PERSON_SOURCE_REQUIRED",
+          cycleIndex: 0, spendReservationId: null, status: "SOURCE_REVIEW_REQUIRED",
+          attempts: 1, proposedSourceUrl: "https://example.org/review" });
+      }
+      const full = await tx.researchFullRun.findUnique();
+      const approval = await tx.researchPersonSourceApproval.findUnique();
+      tx.researchFullRun.findUnique = async () => ({ ...full, targetQualifiedContacts: 100 });
+      tx.researchPersonSourceApproval.findUnique = async () => ({ ...approval, ...scenario.approval });
+      tx.researchPersonSourceJob.count = async () => scenario.uncertainCount ?? 0;
+      tx.aiSetting = { findUnique: async () => scenario.setting };
+      assert.equal(await checkEnrolledSourceStopLocked(tx, scope, now), scenario.expected,
+        JSON.stringify(scenario));
+      assert.deepEqual(updates, []);
+    });
   }
 });

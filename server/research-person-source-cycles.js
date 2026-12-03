@@ -4,6 +4,9 @@ import { lockActiveWorkspaceMembership } from "./workspace-access.js";
 import { personSourceJobSnapshot } from "./research-person-source-approval.js";
 import { personSourceFingerprint } from "./research-person-source-queue.js";
 import { requireResearchPriceEnvelope } from "./research-price-policy.js";
+import { readAllocationHistory, allocationMembership, allocationFields, allocationExecutionAuthorized,
+  lockedAllocationProviderMatches } from "./research-source-allocation-policy.js";
+import { checkEnrolledSourceStopLocked } from "./research-full-run-stages.js";
 
 // Shared continuation-eligibility contract for an unattempted job.
 export function eligibleUnattemptedContinuationSource(job, row) {
@@ -38,7 +41,7 @@ const ACTIVE = new Set(["APPROVED", "RUNNING"]);
 
 export async function createNextSourceCycle(db, {
   campaignId, workspaceId, ownerId,
-}, { now = new Date() } = {}) {
+}, { now = new Date(), allocationExecution } = {}) {
   return db.$transaction(async tx => {
     if (!await lockActiveWorkspaceMembership(tx, {
       workspaceId, userId: ownerId,
@@ -87,6 +90,16 @@ export async function createNextSourceCycle(db, {
     if (previous && !TERMINAL.has(previous.status)) {
       return { status: "BLOCKED", code: "SOURCE_CYCLE_RECONCILIATION_REQUIRED" };
     }
+    const history=await readAllocationHistory(tx,{campaignId,workspaceId,ownerId},{initial:first,full,cycles,now,price});
+    if(history.code)return {status:"BLOCKED",code:history.code};
+    if(history.enrolled){
+      if(!allocationExecutionAuthorized(allocationExecution,{campaignId,workspaceId,ownerId}))
+        return {status:"BLOCKED",code:"SOURCE_ALLOCATION_ACTIVATION_DISABLED"};
+      if(!await lockedAllocationProviderMatches(tx,ownerId,first))
+        return {status:"BLOCKED",code:"APPROVED_PROVIDER_CHANGED"};
+      const stop=await checkEnrolledSourceStopLocked(tx,{campaignId,workspaceId,ownerId},now);
+      if(stop)return {status:"BLOCKED",code:stop};
+    }
     // Unknown billed/expired work anywhere in the campaign prevents further
     // authorization, even if that work belongs to an older cycle.
     const unsettled = await tx.researchPersonSourceJob.count({
@@ -131,8 +144,8 @@ export async function createNextSourceCycle(db, {
       eligibleUnattemptedContinuationSource(job, byId.get(job.observationId)));
     if (!eligible.length) return { status: "EXHAUSTED",
       code: "NO_CURRENTLY_ELIGIBLE_SOURCE_JOBS" };
-    const selected = eligible.slice(0, Math.min(
-      SOURCE_CYCLE_SIZE, leftCalls, Math.floor(leftCents / price.worstCaseCents)));
+    const capacity=Math.min(SOURCE_CYCLE_SIZE,leftCalls,Math.floor(leftCents/price.worstCaseCents));
+    const selected=history.enrolled?allocationMembership(eligible,history.counts,capacity):eligible.slice(0,capacity);
     const cycleIndex = cycles.length + 1;
     const snapshot = personSourceJobSnapshot(selected);
     for (const job of selected) {
@@ -144,16 +157,16 @@ export async function createNextSourceCycle(db, {
       });
       if (changed.count !== 1) throw new Error("SOURCE_CYCLE_JOB_CAS_CONFLICT");
     }
-    const approval = await tx.researchPersonSourceCycle.create({
-      data: { campaignId, workspaceId, ownerId, cycleIndex,
+    const data = { campaignId, workspaceId, ownerId, cycleIndex,
         provider: setting.provider, model: setting.model,
         priceVersion: price.priceVersion,
         worstCasePerCallCents: price.worstCaseCents,
         maxCalls: selected.length,
         maxWorstCaseCents: selected.length * price.worstCaseCents,
         eligibleJobCount: selected.length,
-        jobSnapshotHash: snapshot, expiresAt: full.expiresAt },
-    });
+        jobSnapshotHash: snapshot, expiresAt: full.expiresAt };
+    const approval=await tx.researchPersonSourceCycle.create({data:{...data,
+      ...(history.enrolled?allocationFields("cycle",data,{initial:first.allocationPolicyDigest,charter:full.allocationPolicyDigest}):{})}});
     await tx.auditEvent.create({ data: {
       actorId: ownerId, entityId: campaignId,
       action: "research.person-source.continuation.approved",

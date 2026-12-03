@@ -116,75 +116,80 @@ export async function stopFullRunSourceAtGoal(db, scope) {
     if (campaigns.length !== 1) {
       return { status: "BLOCKED", code: "CAMPAIGN_NOT_FOUND" };
     }
-    const full = await tx.researchFullRun.findUnique({
-      where: { campaignId: scope.campaignId },
-    });
-    if (!full || full.status !== "SOURCE_RUNNING" ||
-        full.workspaceId !== scope.workspaceId ||
-        full.ownerId !== scope.ownerId) {
-      return { status: "UNCHANGED", code: "FULL_RUN_STAGE_ALREADY_CHANGED" };
-    }
-    const source = await tx.researchPersonSourceApproval.findUnique({
-      where: { campaignId: scope.campaignId },
-    });
-    if (!source || source.workspaceId !== scope.workspaceId ||
-        source.ownerId !== scope.ownerId ||
-        source.model !== full.model || source.provider !== full.provider ||
-        source.priceVersion !== full.priceVersion ||
-        !["APPROVED", "RUNNING", "COMPLETED", "PARTIAL_BUDGET",
-          "TARGET_REACHED"].includes(source.status)) {
-      return { status: "BLOCKED", code: "SOURCE_APPROVAL_NEEDS_REVIEW" };
-    }
-    const uncertain = await tx.researchPersonSourceJob.count({
-      where: { campaignId: scope.campaignId, OR: [
-        { status: "PAUSED" },
-        { status: "RUNNING", leaseUntil: { lte: new Date() } },
-      ] },
-    });
-    if (uncertain) {
-      return { status: "BLOCKED",
-        code: "SOURCE_JOB_BILLING_RECONCILIATION_REQUIRED" };
-    }
-    const progress = await qualifiedFullRunProgress(tx, scope);
-    if (!progress.reliable) return { status: "BLOCKED", code: progress.code };
-    if (progress.qualifiedEvidence < full.targetQualifiedContacts) {
-      return { status: "WAITING", code: "QUALIFIED_TARGET_NOT_REACHED" };
-    }
-    if (["APPROVED", "RUNNING"].includes(source.status)) {
-      const stopped = await tx.researchPersonSourceApproval.updateMany({
-        where: { id: source.id, campaignId: scope.campaignId,
-          workspaceId: scope.workspaceId, ownerId: scope.ownerId,
-          status: { in: ["APPROVED", "RUNNING"] } },
-        data: { status: "TARGET_REACHED" },
-      });
-      if (stopped.count !== 1) throw new Error("SOURCE_STOP_CAS_CONFLICT");
-    }
-    // Stop active continuation-cycle dispatch in the same campaign lock.
-    await tx.researchPersonSourceCycle.updateMany({
-      where: { campaignId: scope.campaignId,
+    return stopFullRunSourceAtGoalLocked(tx, scope);
+  });
+}
+
+// Internal transaction helper: membership and campaign row are already locked.
+async function stopFullRunSourceAtGoalLocked(tx, scope) {
+  const full = await tx.researchFullRun.findUnique({
+    where: { campaignId: scope.campaignId },
+  });
+  if (!full || full.status !== "SOURCE_RUNNING" ||
+      full.workspaceId !== scope.workspaceId ||
+      full.ownerId !== scope.ownerId) {
+    return { status: "UNCHANGED", code: "FULL_RUN_STAGE_ALREADY_CHANGED" };
+  }
+  const source = await tx.researchPersonSourceApproval.findUnique({
+    where: { campaignId: scope.campaignId },
+  });
+  if (!source || source.workspaceId !== scope.workspaceId ||
+      source.ownerId !== scope.ownerId ||
+      source.model !== full.model || source.provider !== full.provider ||
+      source.priceVersion !== full.priceVersion ||
+      !["APPROVED", "RUNNING", "COMPLETED", "PARTIAL_BUDGET",
+        "TARGET_REACHED"].includes(source.status)) {
+    return { status: "BLOCKED", code: "SOURCE_APPROVAL_NEEDS_REVIEW" };
+  }
+  const uncertain = await tx.researchPersonSourceJob.count({
+    where: { campaignId: scope.campaignId, OR: [
+      { status: "PAUSED" },
+      { status: "RUNNING", leaseUntil: { lte: new Date() } },
+    ] },
+  });
+  if (uncertain) {
+    return { status: "BLOCKED",
+      code: "SOURCE_JOB_BILLING_RECONCILIATION_REQUIRED" };
+  }
+  const progress = await qualifiedFullRunProgress(tx, scope);
+  if (!progress.reliable) return { status: "BLOCKED", code: progress.code };
+  if (progress.qualifiedEvidence < full.targetQualifiedContacts) {
+    return { status: "WAITING", code: "QUALIFIED_TARGET_NOT_REACHED" };
+  }
+  if (["APPROVED", "RUNNING"].includes(source.status)) {
+    const stopped = await tx.researchPersonSourceApproval.updateMany({
+      where: { id: source.id, campaignId: scope.campaignId,
         workspaceId: scope.workspaceId, ownerId: scope.ownerId,
         status: { in: ["APPROVED", "RUNNING"] } },
       data: { status: "TARGET_REACHED" },
     });
-    const finished = await tx.researchFullRun.updateMany({
-      where: { id: full.id, campaignId: scope.campaignId,
-        workspaceId: scope.workspaceId, ownerId: scope.ownerId,
-        status: "SOURCE_RUNNING" },
-      data: { status: "READY_FOR_REVIEW",
-        lastCode: "QUALIFIED_TARGET_REACHED" },
-    });
-    if (finished.count !== 1) throw new Error("FULL_RUN_STOP_CAS_CONFLICT");
-    await tx.auditEvent.create({ data: {
-      actorId: scope.ownerId, entityId: scope.campaignId,
-      action: "research.full-run.qualified-target.reached",
-      metadata: { workspaceId: scope.workspaceId,
-        qualifiedEvidence: progress.qualifiedEvidence,
-        sourceNewPaidClaimsStopped: true,
-        contactAccepted: false, sendingEnabled: false },
-    } });
-    return { status: "READY_FOR_REVIEW", code: "QUALIFIED_TARGET_REACHED",
-      qualifiedEvidence: progress.qualifiedEvidence };
+    if (stopped.count !== 1) throw new Error("SOURCE_STOP_CAS_CONFLICT");
+  }
+  // Stop active continuation-cycle dispatch in the same campaign lock.
+  await tx.researchPersonSourceCycle.updateMany({
+    where: { campaignId: scope.campaignId,
+      workspaceId: scope.workspaceId, ownerId: scope.ownerId,
+      status: { in: ["APPROVED", "RUNNING"] } },
+    data: { status: "TARGET_REACHED" },
   });
+  const finished = await tx.researchFullRun.updateMany({
+    where: { id: full.id, campaignId: scope.campaignId,
+      workspaceId: scope.workspaceId, ownerId: scope.ownerId,
+      status: "SOURCE_RUNNING" },
+    data: { status: "READY_FOR_REVIEW",
+      lastCode: "QUALIFIED_TARGET_REACHED" },
+  });
+  if (finished.count !== 1) throw new Error("FULL_RUN_STOP_CAS_CONFLICT");
+  await tx.auditEvent.create({ data: {
+    actorId: scope.ownerId, entityId: scope.campaignId,
+    action: "research.full-run.qualified-target.reached",
+    metadata: { workspaceId: scope.workspaceId,
+      qualifiedEvidence: progress.qualifiedEvidence,
+      sourceNewPaidClaimsStopped: true,
+      contactAccepted: false, sendingEnabled: false },
+  } });
+  return { status: "READY_FOR_REVIEW", code: "QUALIFIED_TARGET_REACHED",
+    qualifiedEvidence: progress.qualifiedEvidence };
 }
 
 // Conservative zero-yield stop: end only future paid claims, never a
@@ -216,196 +221,225 @@ export async function stopFullRunSourceOnZeroYield(db, scope, {
     if (campaigns.length !== 1) {
       return { status: "BLOCKED", code: "CAMPAIGN_NOT_FOUND" };
     }
-    const full = await tx.researchFullRun.findUnique({
-      where: { campaignId: scope.campaignId },
+    return stopFullRunSourceOnZeroYieldLocked(tx, scope, { now });
+  });
+}
+
+// Internal transaction helper: membership and campaign row are already locked.
+async function stopFullRunSourceOnZeroYieldLocked(tx, scope, { now }) {
+  const full = await tx.researchFullRun.findUnique({
+    where: { campaignId: scope.campaignId },
+  });
+  if (!full || full.status !== "SOURCE_RUNNING" ||
+      full.workspaceId !== scope.workspaceId ||
+      full.ownerId !== scope.ownerId) {
+    return { status: "UNCHANGED", code: "FULL_RUN_STAGE_ALREADY_CHANGED" };
+  }
+  const source = await tx.researchPersonSourceApproval.findUnique({
+    where: { campaignId: scope.campaignId },
+  });
+  if (!source || source.workspaceId !== scope.workspaceId ||
+      source.ownerId !== scope.ownerId ||
+      source.model !== full.model || source.provider !== full.provider ||
+      source.priceVersion !== full.priceVersion ||
+      !["APPROVED", "RUNNING", "COMPLETED", "PARTIAL_BUDGET"].includes(source.status)) {
+    return { status: "WAITING", code: "SOURCE_APPROVAL_NOT_READY" };
+  }
+  if (!(full.expiresAt instanceof Date) || full.expiresAt <= now ||
+      !(source.expiresAt instanceof Date) || source.expiresAt <= now) {
+    return { status: "WAITING", code: "SOURCE_AUTHORIZATION_EXPIRED" };
+  }
+  const jobs = await tx.researchPersonSourceJob.findMany({
+    where: { campaignId: scope.campaignId },
+    select: { observationId: true, evidenceFingerprint: true, reason: true,
+      cycleIndex: true, spendReservationId: true,
+      status: true, attempts: true, proposedSourceUrl: true,
+      lastErrorCode: true },
+    take: MAX_OBSERVATIONS + 1,
+  });
+  if (jobs.length > MAX_OBSERVATIONS) {
+    return { status: "BLOCKED", code: "SOURCE_JOB_SNAPSHOT_LIMIT" };
+  }
+  if (jobs.some(job => ["RUNNING", "PAUSED"].includes(job.status) ||
+      (job.status === "COMPLETED" && job.proposedSourceUrl))) {
+    return { status: "WAITING", code: "SOURCE_JOB_SETTLEMENT_PENDING" };
+  }
+  const settled = jobs.filter(job =>
+    job.status === "COMPLETED" && job.attempts === 1 &&
+    job.proposedSourceUrl == null &&
+    ZERO_YIELD_FINAL_CODES.has(job.lastErrorCode)).length;
+  if (settled < ZERO_YIELD_MIN_SETTLED) {
+    return { status: "WAITING", code: "SOURCE_ZERO_YIELD_SAMPLE_INSUFFICIENT" };
+  }
+  const progress = await qualifiedFullRunProgress(tx, scope);
+  if (!progress.reliable) return { status: "BLOCKED", code: progress.code };
+  if (progress.qualifiedEvidence !== 0) {
+    return { status: "WAITING", code: "SOURCE_HAS_QUALIFIED_EVIDENCE" };
+  }
+  // Existing pending/manual-review proof must not be silently discarded.
+  if (jobs.some(job => !["QUEUED", "COMPLETED"].includes(job.status))) {
+    return { status: "WAITING", code: "SOURCE_REVIEW_OR_RECONCILIATION_PENDING" };
+  }
+  // Evaluate the actual continuation contract, not merely QUEUED state.
+  // Snapshot drift, stale identity and already-linked contacts cannot
+  // justify claiming this stopped a future paid search.
+  const queued = jobs.filter(job => job.status === "QUEUED" &&
+    job.attempts === 0 && job.spendReservationId == null);
+  const cycles = await tx.researchPersonSourceCycle.findMany({
+    where: { campaignId: scope.campaignId },
+    orderBy: { cycleIndex: "asc" },
+    take: MAX_SOURCE_CYCLES + 1,
+  });
+  if (cycles.length > MAX_SOURCE_CYCLES ||
+      cycles.some((cycle, index) => cycle.cycleIndex !== index + 1 ||
+        cycle.workspaceId !== scope.workspaceId ||
+        cycle.ownerId !== scope.ownerId)) {
+    return { status: "BLOCKED", code: "SOURCE_CYCLE_HISTORY_INVALID" };
+  }
+  const activeCycles = cycles.filter(cycle =>
+    ["APPROVED", "RUNNING"].includes(cycle.status));
+  if (activeCycles.length > 1) {
+    return { status: "BLOCKED", code: "SOURCE_CYCLE_CONCURRENCY_INVALID" };
+  }
+  const activeCycle = activeCycles[0] ?? null;
+  // New continuation cycles must pass the very same saved model and tariff
+  // validation as createNextSourceCycle before an early stop is justified.
+  if (!activeCycle && ["COMPLETED", "PARTIAL_BUDGET"].includes(source.status)) {
+    const setting = await tx.aiSetting.findUnique({
+      where: { ownerId: scope.ownerId },
+      select: { provider: true, model: true },
     });
-    if (!full || full.status !== "SOURCE_RUNNING" ||
-        full.workspaceId !== scope.workspaceId ||
-        full.ownerId !== scope.ownerId) {
-      return { status: "UNCHANGED", code: "FULL_RUN_STAGE_ALREADY_CHANGED" };
+    const validated = validateContinuationProviderPrice(setting, full, source);
+    if (validated.code) {
+      return { status: "WAITING", code: validated.code };
     }
-    const source = await tx.researchPersonSourceApproval.findUnique({
-      where: { campaignId: scope.campaignId },
-    });
-    if (!source || source.workspaceId !== scope.workspaceId ||
-        source.ownerId !== scope.ownerId ||
-        source.model !== full.model || source.provider !== full.provider ||
-        source.priceVersion !== full.priceVersion ||
-        !["APPROVED", "RUNNING", "COMPLETED", "PARTIAL_BUDGET"].includes(source.status)) {
-      return { status: "WAITING", code: "SOURCE_APPROVAL_NOT_READY" };
-    }
-    if (!(full.expiresAt instanceof Date) || full.expiresAt <= now ||
-        !(source.expiresAt instanceof Date) || source.expiresAt <= now) {
-      return { status: "WAITING", code: "SOURCE_AUTHORIZATION_EXPIRED" };
-    }
-    const jobs = await tx.researchPersonSourceJob.findMany({
-      where: { campaignId: scope.campaignId },
-      select: { observationId: true, evidenceFingerprint: true, reason: true,
-        cycleIndex: true, spendReservationId: true,
-        status: true, attempts: true, proposedSourceUrl: true,
-        lastErrorCode: true },
-      take: MAX_OBSERVATIONS + 1,
-    });
-    if (jobs.length > MAX_OBSERVATIONS) {
-      return { status: "BLOCKED", code: "SOURCE_JOB_SNAPSHOT_LIMIT" };
-    }
-    if (jobs.some(job => ["RUNNING", "PAUSED"].includes(job.status) ||
-        (job.status === "COMPLETED" && job.proposedSourceUrl))) {
-      return { status: "WAITING", code: "SOURCE_JOB_SETTLEMENT_PENDING" };
-    }
-    const settled = jobs.filter(job =>
-      job.status === "COMPLETED" && job.attempts === 1 &&
-      job.proposedSourceUrl == null &&
-      ZERO_YIELD_FINAL_CODES.has(job.lastErrorCode)).length;
-    if (settled < ZERO_YIELD_MIN_SETTLED) {
-      return { status: "WAITING", code: "SOURCE_ZERO_YIELD_SAMPLE_INSUFFICIENT" };
-    }
-    const progress = await qualifiedFullRunProgress(tx, scope);
-    if (!progress.reliable) return { status: "BLOCKED", code: progress.code };
-    if (progress.qualifiedEvidence !== 0) {
-      return { status: "WAITING", code: "SOURCE_HAS_QUALIFIED_EVIDENCE" };
-    }
-    // Existing pending/manual-review proof must not be silently discarded.
-    if (jobs.some(job => !["QUEUED", "COMPLETED"].includes(job.status))) {
-      return { status: "WAITING", code: "SOURCE_REVIEW_OR_RECONCILIATION_PENDING" };
-    }
-    // Evaluate the actual continuation contract, not merely QUEUED state.
-    // Snapshot drift, stale identity and already-linked contacts cannot
-    // justify claiming this stopped a future paid search.
-    const queued = jobs.filter(job => job.status === "QUEUED" &&
-      job.attempts === 0 && job.spendReservationId == null);
-    const cycles = await tx.researchPersonSourceCycle.findMany({
-      where: { campaignId: scope.campaignId },
-      orderBy: { cycleIndex: "asc" },
-      take: MAX_SOURCE_CYCLES + 1,
-    });
-    if (cycles.length > MAX_SOURCE_CYCLES ||
-        cycles.some((cycle, index) => cycle.cycleIndex !== index + 1 ||
-          cycle.workspaceId !== scope.workspaceId ||
-          cycle.ownerId !== scope.ownerId)) {
+    if (cycles.some(cycle =>
+      cycle.provider !== full.provider || cycle.model !== full.model ||
+      cycle.priceVersion !== full.priceVersion ||
+      cycle.worstCasePerCallCents !== validated.price.worstCaseCents)) {
       return { status: "BLOCKED", code: "SOURCE_CYCLE_HISTORY_INVALID" };
     }
-    const activeCycles = cycles.filter(cycle =>
-      ["APPROVED", "RUNNING"].includes(cycle.status));
-    if (activeCycles.length > 1) {
-      return { status: "BLOCKED", code: "SOURCE_CYCLE_CONCURRENCY_INVALID" };
+  }
+  // A malformed or drifted approved manifest is not executable work.
+  // Use the same immutable hash checked by the paid source claim.
+  const snapshotMatches = (rows, approved) => {
+    if (rows.length !== approved.eligibleJobCount) return false;
+    try {
+      return personSourceJobSnapshot(rows.map(job => ({
+        ...job, status: "QUEUED",
+      }))) === approved.jobSnapshotHash;
+    } catch { return false; }
+  };
+  if (["APPROVED", "RUNNING"].includes(source.status) &&
+      !snapshotMatches(jobs, source)) {
+    return { status: "BLOCKED", code: "SOURCE_JOB_SNAPSHOT_CHANGED" };
+  }
+  if (activeCycle && !snapshotMatches(
+    jobs.filter(job => job.cycleIndex === activeCycle.cycleIndex),
+    activeCycle)) {
+    return { status: "BLOCKED", code: "SOURCE_CYCLE_MANIFEST_CHANGED" };
+  }
+  const remainingCalls = full.maxSourceCalls -
+    source.startedCalls -
+    cycles.reduce((total, cycle) => total + cycle.startedCalls, 0);
+  const remainingCents = full.maxSourceWorstCaseCents -
+    source.committedWorstCaseCents -
+    cycles.reduce((total, cycle) =>
+      total + cycle.committedWorstCaseCents, 0);
+  if (remainingCalls < 1 ||
+      remainingCents < source.worstCasePerCallCents) {
+    return { status: "WAITING", code: "SOURCE_APPROVED_BUDGET_EXHAUSTED" };
+  }
+  const live = queued.length ? await tx.researchCampaignObservation.findMany({
+    where: { campaignId: scope.campaignId,
+      id: { in: queued.map(job => job.observationId) } },
+    select: { id: true, name: true, category: true, citationUrl: true,
+      groundingStatus: true, groundingResolvedUrl: true,
+      groundingProvenance: true, emailTriageStatus: true,
+      candidateId: true, personSourceUrl: true },
+    take: MAX_OBSERVATIONS + 1,
+  }) : [];
+  const byId = new Map(live.map(row => [row.id, row]));
+  const canClaim = queued.some(job => {
+    const row = byId.get(job.observationId);
+    if (!row) return false;
+    if (activeCycle && job.cycleIndex === activeCycle.cycleIndex) {
+      return activeCycle.startedCalls < activeCycle.maxCalls &&
+        activeCycle.committedWorstCaseCents +
+          activeCycle.worstCasePerCallCents <= activeCycle.maxWorstCaseCents &&
+        activeCycle.expiresAt > now &&
+        personSourceFingerprint(row) === job.evidenceFingerprint &&
+        row.candidateId == null && row.personSourceUrl == null &&
+        ["UNCHECKED", "BLOCKED", "NO_EMAIL"].includes(row.emailTriageStatus);
     }
-    const activeCycle = activeCycles[0] ?? null;
-    // New continuation cycles must pass the very same saved model and tariff
-    // validation as createNextSourceCycle before an early stop is justified.
-    if (!activeCycle && ["COMPLETED", "PARTIAL_BUDGET"].includes(source.status)) {
-      const setting = await tx.aiSetting.findUnique({
-        where: { ownerId: scope.ownerId },
-        select: { provider: true, model: true },
-      });
-      const validated = validateContinuationProviderPrice(setting, full, source);
-      if (validated.code) {
-        return { status: "WAITING", code: validated.code };
-      }
-      if (cycles.some(cycle =>
-        cycle.provider !== full.provider || cycle.model !== full.model ||
-        cycle.priceVersion !== full.priceVersion ||
-        cycle.worstCasePerCallCents !== validated.price.worstCaseCents)) {
-        return { status: "BLOCKED", code: "SOURCE_CYCLE_HISTORY_INVALID" };
-      }
-    }
-    // A malformed or drifted approved manifest is not executable work.
-    // Use the same immutable hash checked by the paid source claim.
-    const snapshotMatches = (rows, approved) => {
-      if (rows.length !== approved.eligibleJobCount) return false;
-      try {
-        return personSourceJobSnapshot(rows.map(job => ({
-          ...job, status: "QUEUED",
-        }))) === approved.jobSnapshotHash;
-      } catch { return false; }
-    };
     if (["APPROVED", "RUNNING"].includes(source.status) &&
-        !snapshotMatches(jobs, source)) {
-      return { status: "BLOCKED", code: "SOURCE_JOB_SNAPSHOT_CHANGED" };
+        job.cycleIndex === 0) {
+      return source.startedCalls < source.maxCalls &&
+        source.committedWorstCaseCents +
+          source.worstCasePerCallCents <= source.maxWorstCaseCents &&
+        eligibleUnattemptedContinuationSource(job, row);
     }
-    if (activeCycle && !snapshotMatches(
-      jobs.filter(job => job.cycleIndex === activeCycle.cycleIndex),
-      activeCycle)) {
-      return { status: "BLOCKED", code: "SOURCE_CYCLE_MANIFEST_CHANGED" };
-    }
-    const remainingCalls = full.maxSourceCalls -
-      source.startedCalls -
-      cycles.reduce((total, cycle) => total + cycle.startedCalls, 0);
-    const remainingCents = full.maxSourceWorstCaseCents -
-      source.committedWorstCaseCents -
-      cycles.reduce((total, cycle) =>
-        total + cycle.committedWorstCaseCents, 0);
-    if (remainingCalls < 1 ||
-        remainingCents < source.worstCasePerCallCents) {
-      return { status: "WAITING", code: "SOURCE_APPROVED_BUDGET_EXHAUSTED" };
-    }
-    const live = queued.length ? await tx.researchCampaignObservation.findMany({
-      where: { campaignId: scope.campaignId,
-        id: { in: queued.map(job => job.observationId) } },
-      select: { id: true, name: true, category: true, citationUrl: true,
-        groundingStatus: true, groundingResolvedUrl: true,
-        groundingProvenance: true, emailTriageStatus: true,
-        candidateId: true, personSourceUrl: true },
-      take: MAX_OBSERVATIONS + 1,
-    }) : [];
-    const byId = new Map(live.map(row => [row.id, row]));
-    const canClaim = queued.some(job => {
-      const row = byId.get(job.observationId);
-      if (!row) return false;
-      if (activeCycle && job.cycleIndex === activeCycle.cycleIndex) {
-        return activeCycle.startedCalls < activeCycle.maxCalls &&
-          activeCycle.committedWorstCaseCents +
-            activeCycle.worstCasePerCallCents <= activeCycle.maxWorstCaseCents &&
-          activeCycle.expiresAt > now &&
-          personSourceFingerprint(row) === job.evidenceFingerprint &&
-          row.candidateId == null && row.personSourceUrl == null &&
-          ["UNCHECKED", "BLOCKED", "NO_EMAIL"].includes(row.emailTriageStatus);
-      }
-      if (["APPROVED", "RUNNING"].includes(source.status) &&
-          job.cycleIndex === 0) {
-        return source.startedCalls < source.maxCalls &&
-          source.committedWorstCaseCents +
-            source.worstCasePerCallCents <= source.maxWorstCaseCents &&
-          eligibleUnattemptedContinuationSource(job, row);
-      }
-      return !activeCycle && ["COMPLETED", "PARTIAL_BUDGET"].includes(
-        source.status) && cycles.length < MAX_SOURCE_CYCLES &&
-        cycles.every(cycle => ["COMPLETED", "PARTIAL_BUDGET"].includes(
-          cycle.status)) && eligibleUnattemptedContinuationSource(job, row);
-    });
-    if (!canClaim) {
-      return { status: "WAITING", code: "NO_CURRENTLY_ELIGIBLE_SOURCE_JOBS" };
-    }
-    await tx.researchPersonSourceApproval.updateMany({
-      where: { id: source.id, campaignId: scope.campaignId,
-        workspaceId: scope.workspaceId, ownerId: scope.ownerId,
-        status: { in: ["APPROVED", "RUNNING"] } },
-      data: { status: "QUALITY_STOP" },
-    });
-    await tx.researchPersonSourceCycle.updateMany({
-      where: { campaignId: scope.campaignId,
-        workspaceId: scope.workspaceId, ownerId: scope.ownerId,
-        status: { in: ["APPROVED", "RUNNING"] } },
-      data: { status: "QUALITY_STOP" },
-    });
-    const updated = await tx.researchFullRun.updateMany({
-      where: { id: full.id, campaignId: scope.campaignId,
-        workspaceId: scope.workspaceId, ownerId: scope.ownerId,
-        status: "SOURCE_RUNNING" },
-      data: { status: "PARTIAL", lastCode: "SOURCE_ZERO_YIELD_EARLY_STOP" },
-    });
-    if (updated.count !== 1) throw new Error("SOURCE_ZERO_YIELD_STOP_CAS_CONFLICT");
-    await tx.auditEvent.create({ data: {
-      actorId: scope.ownerId, entityId: scope.campaignId,
-      action: "research.full-run.zero-yield.stopped",
-      metadata: { workspaceId: scope.workspaceId, settledZeroYieldJobs: settled,
-        remainingQueuedJobs: jobs.filter(job => job.status === "QUEUED").length,
-        futurePaidClaimsStopped: true, automaticBillableReplay: false,
-        contactCreated: false, sendingEnabled: false },
-    } });
-    return { status: "PARTIAL", code: "SOURCE_ZERO_YIELD_EARLY_STOP",
-      settledZeroYieldJobs: settled };
+    return !activeCycle && ["COMPLETED", "PARTIAL_BUDGET"].includes(
+      source.status) && cycles.length < MAX_SOURCE_CYCLES &&
+      cycles.every(cycle => ["COMPLETED", "PARTIAL_BUDGET"].includes(
+        cycle.status)) && eligibleUnattemptedContinuationSource(job, row);
   });
+  if (!canClaim) {
+    return { status: "WAITING", code: "NO_CURRENTLY_ELIGIBLE_SOURCE_JOBS" };
+  }
+  await tx.researchPersonSourceApproval.updateMany({
+    where: { id: source.id, campaignId: scope.campaignId,
+      workspaceId: scope.workspaceId, ownerId: scope.ownerId,
+      status: { in: ["APPROVED", "RUNNING"] } },
+    data: { status: "QUALITY_STOP" },
+  });
+  await tx.researchPersonSourceCycle.updateMany({
+    where: { campaignId: scope.campaignId,
+      workspaceId: scope.workspaceId, ownerId: scope.ownerId,
+      status: { in: ["APPROVED", "RUNNING"] } },
+    data: { status: "QUALITY_STOP" },
+  });
+  const updated = await tx.researchFullRun.updateMany({
+    where: { id: full.id, campaignId: scope.campaignId,
+      workspaceId: scope.workspaceId, ownerId: scope.ownerId,
+      status: "SOURCE_RUNNING" },
+    data: { status: "PARTIAL", lastCode: "SOURCE_ZERO_YIELD_EARLY_STOP" },
+  });
+  if (updated.count !== 1) throw new Error("SOURCE_ZERO_YIELD_STOP_CAS_CONFLICT");
+  await tx.auditEvent.create({ data: {
+    actorId: scope.ownerId, entityId: scope.campaignId,
+    action: "research.full-run.zero-yield.stopped",
+    metadata: { workspaceId: scope.workspaceId, settledZeroYieldJobs: settled,
+      remainingQueuedJobs: jobs.filter(job => job.status === "QUEUED").length,
+      futurePaidClaimsStopped: true, automaticBillableReplay: false,
+      contactCreated: false, sendingEnabled: false },
+  } });
+  return { status: "PARTIAL", code: "SOURCE_ZERO_YIELD_EARLY_STOP",
+    settledZeroYieldJobs: settled };
+}
+
+
+// Reuse existing stop decisions under the same lock as the enrolled claim or
+// continuation; do not allow an exploration target to override a stop.
+export async function checkEnrolledSourceStopLocked(tx,scope,now) {
+  const goal=await stopFullRunSourceAtGoalLocked(tx,scope);
+  if(goal.status!=="WAITING" || goal.code!=="QUALIFIED_TARGET_NOT_REACHED")return goal.code;
+  const quality=await stopFullRunSourceOnZeroYieldLocked(tx,scope,{now});
+  // WAITING describes the quality-stop decision, not dispatch authority.
+  // Only these known non-stops may proceed to the remaining enrolled gates.
+  // Budget and eligibility are checked by the active claim/continuation;
+  // the history gate already rejects unsettled and pending-proof states.
+  // VERIFIED/UNAVAILABLE/NOT_ATTRIBUTABLE/REVIEW_REQUIRED are legitimate
+  // terminal inspection outcomes, not permission to erase pending proof.
+  const nonStops = new Set([
+    "SOURCE_ZERO_YIELD_SAMPLE_INSUFFICIENT",
+    "SOURCE_HAS_QUALIFIED_EVIDENCE",
+    "SOURCE_REVIEW_OR_RECONCILIATION_PENDING",
+    "SOURCE_APPROVED_BUDGET_EXHAUSTED",
+    "NO_CURRENTLY_ELIGIBLE_SOURCE_JOBS",
+  ]);
+  if (quality.status === "WAITING" && nonStops.has(quality.code)) return null;
+  return quality.code ?? "SOURCE_STOP_RECONCILIATION_REQUIRED";
 }
 
 export async function tickFullRunStages(db, {

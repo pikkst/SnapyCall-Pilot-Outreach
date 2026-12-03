@@ -41,6 +41,7 @@ function fixture({ revoked = false, status = "PARTIAL", currentJobs = jobs,
         return [{ id: campaignId, status }];
       throw new Error("Unexpected SQL");
     },
+    researchFullRun: { findUnique: async () => null },
     researchPersonSourceApproval: {
       findUnique: async () => existingApproval,
       create: async ({ data }) => {

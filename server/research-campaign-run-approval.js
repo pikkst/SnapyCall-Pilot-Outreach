@@ -4,6 +4,7 @@ import { lockActiveWorkspaceMembership } from "./workspace-access.js";
 import { requireResearchPriceEnvelope } from "./research-price-policy.js";
 import { validateFullRunScope } from "./research-full-run-contract.js";
 import { readResearchDailyCapacity } from "./research-quota.js";
+import { explicitAllocationEnrollment, allocationFields, allocationState } from "./research-source-allocation-policy.js";
 
 const CUID = /^c[a-z0-9]{10,40}$/;
 const APPROVAL_LIFETIME_MS = 24 * 60 * 60 * 1000;
@@ -33,7 +34,7 @@ export function validateCampaignRunApproval(value) {
 
 export async function approveCampaignRun(db, {
   campaignId, workspaceId, ownerId, input,
-}) {
+}, { allocationEnrollment } = {}) {
   if (![campaignId, workspaceId, ownerId].every(id =>
       typeof id === "string" && CUID.test(id))) {
     throw new TypeError("Valid campaign owner scope required");
@@ -41,6 +42,8 @@ export async function approveCampaignRun(db, {
   // A new full-run charter is one optional scope on the existing approval
   // API. Legacy discovery approvals remain strict and unchanged.
   const fullRequested = input && Object.prototype.hasOwnProperty.call(input, "fullRun");
+  const enrolled=explicitAllocationEnrollment(allocationEnrollment,{campaignId,workspaceId,ownerId});
+  if(enrolled && !fullRequested)throw new TypeError("Full-run charter enrollment required");
   const discoveryInput = fullRequested ? Object.fromEntries(
     Object.entries(input).filter(([key]) => key !== "fullRun")) : input;
   const limits = validateCampaignRunApproval(discoveryInput);
@@ -68,7 +71,8 @@ export async function approveCampaignRun(db, {
     const prior = await tx.researchCampaignRun.findUnique({ where: { campaignId } });
     if (prior && fullRun) {
       const full = await tx.researchFullRun.findUnique({ where: { campaignId } });
-      const identical = full && full.workspaceId === workspaceId &&
+      const identical = full && allocationState(full,"charter")!=="INVALID" &&
+        (!enrolled || allocationState(full,"charter")==="ENROLLED") && full.workspaceId === workspaceId &&
         full.ownerId === ownerId &&
         full.provider === setting.provider && full.model === setting.model &&
         full.priceVersion === price.priceVersion &&
@@ -124,6 +128,10 @@ export async function approveCampaignRun(db, {
           requestedCalls, dailyQuota };
       }
     }
+    if(enrolled && (await tx.researchPersonSourceApproval.count({where:{campaignId}}) ||
+      await tx.researchPersonSourceCycle.count({where:{campaignId}}) ||
+      await tx.researchPersonSourceJob.count({where:{campaignId}})))
+      return {status:409,code:"SOURCE_ALLOCATION_HISTORY_INVALID"};
     const created = await tx.researchCampaignRun.create({ data: {
       campaignId, workspaceId, ownerId,
       provider: setting.provider, model: setting.model,
@@ -140,7 +148,7 @@ export async function approveCampaignRun(db, {
           campaign.targetCount < 20 || campaign.targetCount > 200) {
         throw new TypeError("Valid saved campaign target required");
       }
-      createdFullRun = await tx.researchFullRun.create({ data: {
+      const data = {
         campaignId, workspaceId, ownerId,
         provider: setting.provider, model: setting.model,
         priceVersion: price.priceVersion,
@@ -153,7 +161,9 @@ export async function approveCampaignRun(db, {
         maxTotalWorstCaseCents: fullRun.maxTotalWorstCaseCents,
         publicInspectionAuthorized: true,
         expiresAt: created.expiresAt,
-      } });
+      };
+      createdFullRun=await tx.researchFullRun.create({data:{...data,
+        ...(enrolled?allocationFields("charter",data):{})}});
     }
     await tx.auditEvent.create({ data: {
       actorId: ownerId, action: "research.campaign.run.approved",
