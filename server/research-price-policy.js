@@ -161,16 +161,20 @@ export const researchPricePolicyRegistry = Object.freeze({
 
 // Native Gemini 3 grounding is a distinct policy candidate. The daily project
 // quota is not a request-local bound and the free allowance is shared.
-// Keep this candidate non-dispatchable until an upstream exposure bound is verified.
+// Founder-authorized application-quota experiment. The $5 reservation is
+// conservative application accounting, NOT an upstream maximum invoice.
+// This explicit exception does not authorize any other model or tariff.
 export const gemini3NativeGooglePolicy = Object.freeze({
   provider: "gemini", model: "gemini-3-flash-preview",
-  retrievalProvider: "google", enforcementReady: false,
+  retrievalProvider: "google", enforcementReady: true,
+  externalSpendHardCapped: false,
   priceVersion: "gemini3-native-google-search-2026-12-03",
   billingContractVersion: "gemini3-google-search-query-v1",
   validFrom: "2026-12-03T00:00:00Z", expiresAt: "2027-01-01T00:00:00Z",
-  worstCaseCents: null,
-  pricing: Object.freeze({ billingUnit: "search_requests", searchCentsPerThousand: 1400 }),
-  usageLimits: null,
+  worstCaseCents: 500,
+  pricing: Object.freeze({ billingUnit: "search_requests", searchCentsPerThousand: 1400,
+    inputCentsPerMillion: 50, outputCentsPerMillion: 300 }),
+  usageLimits: Object.freeze({ maxInputTokens: 1_000_000, maxOutputTokens: 3200, maxSearchRequests: 100 }),
 });
 
 // Compute a strictly conservative ceiling for the only currently modeled
@@ -256,7 +260,8 @@ export function requireResearchPriceEnvelope({ provider, model, retrievalMode = 
       policy.worstCaseCents < calculateResearchPricePolicyCeilingCents(policy) ||
       typeof policy.priceVersion !== "string" || !policy.priceVersion ||
       !Number.isFinite(Date.parse(policy.expiresAt)) ||
-      Date.parse(policy.expiresAt) <= now) {
+      Date.parse(policy.expiresAt) <= now ||
+      (policy.validFrom !== undefined && Date.parse(policy.validFrom) > now)) {
     throw new ResearchPricingUnavailable();
   }
   // Preserve the existing Date-valued envelope contract without returning

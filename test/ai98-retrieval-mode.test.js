@@ -12,7 +12,7 @@ test("retrieval preferences preserve legacy policy and reject unsupported dispat
     for (const retrievalMode of ["AUTO", "TAVILY"]) {
       assert.equal(requireResearchPriceEnvelope({ ...setting, retrievalMode }).priceVersion, legacy.priceVersion);
     }
-    for (const retrievalMode of ["GOOGLE", "DISABLED", "INVALID"]) {
+    for (const retrievalMode of ["DISABLED", "INVALID"]) {
       assert.throws(() => requireResearchPriceEnvelope({ ...setting, retrievalMode }), ResearchPricingUnavailable);
       assert.equal(researchPriceReadiness({ setting: { ...setting, retrievalMode }, enabled: true, remainingCents: 10000 }).enforcedForPaidSearch, false);
     }
@@ -28,11 +28,20 @@ test("settings input permits independent selection without requiring a replaceme
   assert.throws(() => aiConfigSchema.parse({ ...setting, retrievalMode: "INVALID" }));
 });
 
-// Candidate registration must not change the existing approved Tavily tariff.
-test("native Gemini 3 policy remains distinct and cannot authorize dispatch", async () => {
+test("explicit Google mode selects a distinct Founder-authorized quota experiment", async () => {
   const { gemini3NativeGooglePolicy } = await import("../server/research-price-policy.js");
-  assert.equal(gemini3NativeGooglePolicy.retrievalProvider, "google");
-  assert.equal(gemini3NativeGooglePolicy.enforcementReady, false);
-  assert.equal(gemini3NativeGooglePolicy.worstCaseCents, null);
-  assert.throws(() => requireResearchPriceEnvelope({ provider: "gemini", model: "gemini-3-flash-preview", retrievalMode: "GOOGLE" }), ResearchPricingUnavailable);
+  const originalNow = Date.now;
+  Date.now = () => Date.parse("2026-12-03T12:00:00Z");
+  try {
+    const setting = { provider: "gemini", model: "gemini-3-flash-preview" };
+    const google = requireResearchPriceEnvelope({ ...setting, retrievalMode: "GOOGLE" });
+    assert.equal(google.retrievalProvider, "google");
+    assert.equal(google.externalSpendHardCapped, false);
+    assert.equal(google.worstCaseCents, 500);
+    assert.equal(google.priceVersion, gemini3NativeGooglePolicy.priceVersion);
+    assert.notEqual(google.priceVersion, requireResearchPriceEnvelope(setting).priceVersion);
+    assert.equal(requireResearchPriceEnvelope({ ...setting, retrievalMode: "GOOGLE" }, {nativeSearchOnly:true}).priceVersion, google.priceVersion);
+    assert.equal(researchPriceReadiness({setting:{...setting,retrievalMode:"GOOGLE"},enabled:true,remainingCents:499}).enforcedForPaidSearch,false);
+    assert.equal(researchPriceReadiness({setting:{...setting,retrievalMode:"GOOGLE"},enabled:true,remainingCents:500}).enforcedForPaidSearch,true);
+  } finally { Date.now = originalNow; }
 });
