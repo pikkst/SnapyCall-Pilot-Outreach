@@ -3953,7 +3953,7 @@ function App() {
                 </select>
               </label>
               <p className="muted">Saving a selection does not launch research. Unsupported combinations remain blocked by the server.</p>
-              {personalAi.retrievalMode === "GOOGLE" && <p role="status">Google Search uses the shared application limits of 1,500 searches per UTC day and 5,000 per UTC month. The app reserves $5 per native request conservatively; this is not a provider invoice or a hard upstream spending cap.</p>}
+              {personalAi.retrievalMode === "GOOGLE" && <p role="status">Google Search uses the shared application limits of 1,500 searches per UTC day and 5,000 per UTC month. Search is accounted against the application allowance; Gemini token accounting is separate. External project usage and provider overage are not hard-capped by this application.</p>}
               <p className="muted">Google Search usage (application-observed, UTC): {personalAi.googleSearchUsage ?
                 `${personalAi.googleSearchUsage.dailyQueries} today / ${personalAi.googleSearchUsage.monthlyQueries} this month; unknown responses: ${personalAi.googleSearchUsage.dailyUnknown} today / ${personalAi.googleSearchUsage.monthlyUnknown} this month` : "Unavailable"}. Not the Google project quota.</p>
               {personalAi.provider === "gemini" && personalAi.model === "gemini-2.5-flash" &&
@@ -4410,7 +4410,7 @@ function App() {
                 </select>
               </label>
               <p className="muted">Saving a selection does not launch research. Unsupported combinations remain blocked by the server.</p>
-              {setting.retrievalMode === "GOOGLE" && <p role="status">Google Search uses the shared application limits of 1,500 searches per UTC day and 5,000 per UTC month. The app reserves $5 per native request conservatively; this is not a provider invoice or a hard upstream spending cap.</p>}
+              {setting.retrievalMode === "GOOGLE" && <p role="status">Google Search uses the shared application limits of 1,500 searches per UTC day and 5,000 per UTC month. Search is accounted against the application allowance; Gemini token accounting is separate. External project usage and provider overage are not hard-capped by this application.</p>}
               <p className="muted">Google Search usage (application-observed, UTC): {setting.googleSearchUsage ?
                 `${setting.googleSearchUsage.dailyQueries} today / ${setting.googleSearchUsage.monthlyQueries} this month; unknown responses: ${setting.googleSearchUsage.dailyUnknown} today / ${setting.googleSearchUsage.monthlyUnknown} this month` : "Unavailable"}. Not the Google project quota.</p>
           <label>API key<input type="password" autoComplete="new-password" placeholder={setting.keyConfigured ? "Key saved • leave blank to keep" : "Paste provider API key"} value={apiKey} onChange={e => setApiKey(e.target.value)} /></label>

@@ -75,8 +75,13 @@ export function googleSearchQuotaDecision({ dailyUsed, monthlyUsed }) {
 
 // Serialize app-wide reservations across workers using a transaction-scoped
 // PostgreSQL advisory lock. No provider request runs inside this transaction.
-export async function reserveGoogleSearchQuota(tx, { ownerId, reservationId, now = new Date() }) {
+export async function reserveGoogleSearchQuota(tx, { ownerId, reservationId }) {
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(215, 98)::text`;
+  const clock = await tx.$queryRaw`SELECT clock_timestamp() AS "now"`;
+  const now = clock[0]?.now;
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+    return { allowed: false, code: "GOOGLE_SEARCH_USAGE_UNKNOWN" };
+  }
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const rows = await tx.auditEvent.findMany({
     where: { action: { in: ["research.google-search.reserved", "research.google-search.usage", "ai.gemini3-one-shot.finished"] },
@@ -109,7 +114,7 @@ export async function reserveGoogleSearchQuota(tx, { ownerId, reservationId, now
   if (!decision.allowed) return decision;
   await tx.auditEvent.create({ data: {
     actorId: ownerId, entityId: reservationId, action: "research.google-search.reserved",
-    metadata: { searchQueries: GOOGLE_SEARCH_RESERVATION_QUERIES },
+    createdAt: now, metadata: { searchQueries: GOOGLE_SEARCH_RESERVATION_QUERIES },
   } });
   return decision;
 }

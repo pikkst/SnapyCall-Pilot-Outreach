@@ -102,11 +102,17 @@ export async function searchWithOpenAI({ query, limit, model, apiKey }, post, si
 
 export async function searchWithGemini({ query, limit, model, apiKey }, post, signal) {
   assertWebResearchModel("gemini", model);
+  // Bound local prompt bytes before native Gemini 3 dispatch. Provider-added
+  // grounding context is not under application control.
+  const prompt = instructions(query, limit);
+  if (model === "gemini-3-flash-preview" && Buffer.byteLength(prompt, "utf8") > 16000) {
+    throw new TypeError("Native Gemini prompt exceeds application input budget");
+  }
   const result = await post("https://generativelanguage.googleapis.com/v1beta/models/" +
     encodeURIComponent(model) + ":generateContent",
     { "x-goog-api-key": apiKey },
     {
-      contents: [{ parts: [{ text: instructions(query, limit) }] }],
+      contents: [{ parts: [{ text: prompt }] }],
       tools: [{ google_search: {} }],
       // 2.5 and 3 use different thinking APIs. Sending thinkingBudget:0
       // to Gemini 3 can cause rejected/empty responses. Gemini 3 Flash

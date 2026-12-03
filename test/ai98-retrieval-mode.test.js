@@ -37,11 +37,11 @@ test("explicit Google mode selects a distinct Founder-authorized quota experimen
     const google = requireResearchPriceEnvelope({ ...setting, retrievalMode: "GOOGLE" });
     assert.equal(google.retrievalProvider, "google");
     assert.equal(google.externalSpendHardCapped, false);
-    assert.equal(google.worstCaseCents, 500);
+    assert.equal(google.worstCaseCents, 2);
     assert.equal(google.priceVersion, gemini3NativeGooglePolicy.priceVersion);
     assert.notEqual(google.priceVersion, requireResearchPriceEnvelope(setting).priceVersion);
     assert.equal(requireResearchPriceEnvelope({ ...setting, retrievalMode: "GOOGLE" }, {nativeSearchOnly:true}).priceVersion, google.priceVersion);
-    assert.equal(researchPriceReadiness({setting:{...setting,retrievalMode:"GOOGLE"},enabled:true,remainingCents:499}).enforcedForPaidSearch,false);
-    assert.equal(researchPriceReadiness({setting:{...setting,retrievalMode:"GOOGLE"},enabled:true,remainingCents:500}).enforcedForPaidSearch,true);
+    assert.equal(researchPriceReadiness({setting:{...setting,retrievalMode:"GOOGLE"},enabled:true,remainingCents:1}).enforcedForPaidSearch,false);
+    assert.equal(researchPriceReadiness({setting:{...setting,retrievalMode:"GOOGLE"},enabled:true,remainingCents:2}).enforcedForPaidSearch,true);
   } finally { Date.now = originalNow; }
 });

@@ -17,7 +17,7 @@ test("quota reservation uses shared ledger, not owner-local usage", async () => 
   }));
   let locks = 0, writes = 0;
   const tx = {
-    $queryRaw: async () => { locks++; },
+    $queryRaw: async (sql) => { if (sql[0].includes("clock_timestamp")) return [{now}]; locks++; },
     auditEvent: {
       findMany: async ({where}) => { assert.equal(where.actorId, undefined); return rows; },
       create: async () => { writes++; },
@@ -44,7 +44,7 @@ test("completed receipt replaces pending reservation regardless of row ordering"
   const receipt = { action: "research.google-search.usage", entityId: "done", createdAt: now, metadata: {searchQueries:0} };
   for (const pair of [[reserved, receipt], [receipt, reserved]]) {
     let writes = 0;
-    const tx = { $queryRaw: async () => {}, auditEvent: {
+    const tx = { $queryRaw: async (sql) => sql[0].includes("clock_timestamp") ? [{now}] : [], auditEvent: {
       findMany: async () => [...pending, ...pair], create: async () => { writes++; },
     }};
     assert.equal((await reserveGoogleSearchQuota(tx, {ownerId:"owner", reservationId:"new", now})).allowed,true);

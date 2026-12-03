@@ -1,6 +1,7 @@
 // Optional always-on worker for previously approved source-resolution stages.
 // No provider calls are scheduled without the immutable owner-scoped approval,
 // exact price, daily quota and monthly budget checks inside the executor.
+import { GoogleSearchQuotaExceeded } from "./google-search-usage.js";
 import { lockActiveWorkspaceMembership }
   from "./workspace-access.js";
 import { runOnePersonSourceJob }
@@ -184,6 +185,9 @@ export async function tickPersonSourcePipeline(db, {
     }
     return { status: paid.status, code: paid.code ?? null };
   } catch (error) {
+    if (error instanceof GoogleSearchQuotaExceeded) {
+      return { status: "BLOCKED", code: error.code };
+    }
     // Pacing and preflight failures do not grant permission to retry a
     // possibly billable provider call. A claimed job is already fenced.
     return { status: "BLOCKED",
