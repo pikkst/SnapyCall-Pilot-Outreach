@@ -2957,6 +2957,19 @@ function App() {
                             manual reconciliation. The remaining queued tasks
                             are NOT running. Do not reattempt this paid request.
                           </p>}
+                        {campaignRunApproval?.fullRun &&
+                          ["EMAIL_TRIAGE", "SOURCE_PREPARE", "SOURCE_RUNNING"].includes(
+                            campaignRunApproval.fullRun.status) &&
+                          campaignProgress.qualityFailureStreak >= 3 &&
+                          campaignProgress.status === "PARTIAL" &&
+                          <p role="status" className="muted">
+                            Discovery was stopped by the quality gate after{" "}
+                            {campaignProgress.qualityFailureStreak} consecutive
+                            responses with no verifiable candidates. Existing
+                            cited candidates are being inspected for independently
+                            verifiable professional emails. No new paid discovery
+                            calls were authorized.
+                          </p>}
                         {campaignProgress.invalidOutputTasks > 0 &&
                           <p role="status" className="muted">
                             {campaignProgress.invalidOutputTasks} completed AI search task(s)

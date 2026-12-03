@@ -4,7 +4,8 @@ import { useReviewedResearchClock } from "./helpers/reviewed-research-clock.js";
 useReviewedResearchClock();
 import assert from "node:assert/strict";
 import { tickFullRunStages, transitionFullRunStage,
-  stopFullRunSourceAtGoal, stopFullRunSourceOnZeroYield, checkEnrolledSourceStopLocked }
+  stopFullRunSourceAtGoal, stopFullRunSourceOnZeroYield, checkEnrolledSourceStopLocked,
+  recoverDiscoveryQualityStop }
   from "../server/research-full-run-stages.js";
 import { requireResearchPriceEnvelope }
   from "../server/research-price-policy.js";
@@ -523,4 +524,182 @@ test("enrolled locked stop gate distinguishes every existing quality WAITING out
       assert.deepEqual(updates, []);
     });
   }
+});
+
+// --- P1-01 quality-stop recovery: full-run controller integration ---
+
+test("QUALITY_STOP with observations recovers to PARTIAL and advances to EMAIL_TRIAGE", async () => {
+  const f = fixture({ status: "QUALITY_STOP", observations: 8 });
+  f.input.recoverQualityStop = async (_db, _scope) => ({
+    status: "RECOVERED", code: "DISCOVERY_QUALITY_STOP_RECOVERED", observations: 8,
+  });
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "EMAIL_TRIAGE");
+  assert.deepEqual(f.actions, ["triage", "stage:EMAIL_TRIAGE"]);
+});
+
+test("QUALITY_STOP with zero observations moves to PARTIAL with empty code", async () => {
+  const f = fixture({ status: "QUALITY_STOP", observations: 0 });
+  f.input.recoverQualityStop = async () => ({
+    status: "EMPTY", code: "DISCOVERY_QUALITY_STOP_NO_EVIDENCE",
+  });
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "PARTIAL");
+  assert.equal(result.code, "DISCOVERY_QUALITY_STOP_NO_EVIDENCE");
+});
+
+test("QUALITY_STOP with unsettled tasks stays NEEDS_REVIEW", async () => {
+  const f = fixture({ status: "QUALITY_STOP" });
+  f.input.recoverQualityStop = async () => ({
+    status: "BLOCKED", code: "DISCOVERY_BILLING_RECONCILIATION_REQUIRED",
+  });
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "NEEDS_REVIEW");
+  assert.equal(result.code, "DISCOVERY_BILLING_RECONCILIATION_REQUIRED");
+  assert.deepEqual(f.actions, ["stage:NEEDS_REVIEW"]);
+});
+
+test("QUALITY_STOP with expired full-run approval stops before recovery attempt", async () => {
+  const f = fixture({ status: "QUALITY_STOP", expires: true });
+  let recoveryCalled = false;
+  f.input.recoverQualityStop = async () => { recoveryCalled = true; };
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "NEEDS_REVIEW");
+  assert.equal(result.code, "FULL_RUN_APPROVAL_EXPIRED_OR_UNAUTHORIZED");
+  assert.equal(recoveryCalled, false,
+    "expired approval blocks before quality-stop recovery");
+});
+
+test("QUALITY_STOP outside DISCOVERY stage stays NEEDS_REVIEW without recovery attempt", async () => {
+  const f = fixture({ stage: "EMAIL_TRIAGE", status: "QUALITY_STOP" });
+  let recoveryCalled = false;
+  f.input.recoverQualityStop = async () => { recoveryCalled = true; };
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "NEEDS_REVIEW");
+  assert.equal(result.code, "DISCOVERY_REQUIRES_REVIEW");
+  assert.equal(recoveryCalled, false, "recovery must not be attempted outside DISCOVERY");
+});
+
+// --- P1-02 hard-stop preservation ---
+
+test("PAUSED_REVIEW always blocks regardless of observations", async () => {
+  const f = fixture({ status: "PAUSED_REVIEW", observations: 50 });
+  let recoveryCalled = false;
+  f.input.recoverQualityStop = async () => { recoveryCalled = true; };
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "NEEDS_REVIEW");
+  assert.equal(result.code, "DISCOVERY_REQUIRES_REVIEW");
+  assert.equal(recoveryCalled, false, "recovery must never apply to PAUSED_REVIEW");
+  assert.deepEqual(f.actions, ["stage:NEEDS_REVIEW"]);
+});
+
+// --- recoverDiscoveryQualityStop standalone tests ---
+
+function recoveryDb({
+  member = true, campaignStatus = "QUALITY_STOP",
+  fullStatus = "DISCOVERY", fullExpired = false,
+  unsettled = 0, observations = 5,
+  transitionSuccess = true,
+} = {}) {
+  const events = [];
+  return {
+    db: { $transaction: async fn => fn({
+      $queryRaw: async parts => {
+        const sql = parts.join("?");
+        if (sql.includes('FROM "PartnerMembership"'))
+          return member ? [{ revokedAt: null }] : [];
+        if (sql.includes('FROM "ResearchCampaign"'))
+          return [{ id: scope.campaignId, status: campaignStatus }];
+        throw new Error("Unexpected SQL: " + sql);
+      },
+      researchFullRun: { findUnique: async () => ({
+        ...scope, status: fullStatus,
+        expiresAt: new Date(now.getTime() + (fullExpired ? -1000 : 600000)),
+      }) },
+      researchCampaignTask: { count: async () => unsettled },
+      researchCampaignObservation: { count: async () => observations },
+      researchCampaign: { updateMany: async () => ({
+        count: transitionSuccess ? 1 : 0 }) },
+      auditEvent: { create: async ({ data }) => {
+        events.push(data.action);
+        assert.equal(data.metadata.newDiscoveryAuthorized, false);
+        assert.equal(data.metadata.automaticProviderRetry, false);
+        assert.equal(data.metadata.contactCreated, false);
+        assert.equal(data.metadata.sendingEnabled, false);
+      } },
+    }) },
+    events,
+  };
+}
+
+test("recovery succeeds with valid scope and observations", async () => {
+  const { db, events } = recoveryDb();
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "RECOVERED");
+  assert.equal(result.observations, 5);
+  assert.deepEqual(events, ["research.campaign.quality-stop.recovered"]);
+});
+
+test("recovery blocked by revoked workspace membership", async () => {
+  const { db, events } = recoveryDb({ member: false });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.code, "WORKSPACE_ACCESS_REVOKED");
+  assert.deepEqual(events, []);
+});
+
+test("recovery blocked when campaign is not QUALITY_STOP", async () => {
+  const { db, events } = recoveryDb({ campaignStatus: "RUNNING" });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "UNCHANGED");
+  assert.equal(result.code, "CAMPAIGN_NOT_QUALITY_STOPPED");
+  assert.deepEqual(events, []);
+});
+
+test("recovery blocked when full-run is not in DISCOVERY", async () => {
+  const { db, events } = recoveryDb({ fullStatus: "EMAIL_TRIAGE" });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.code, "FULL_RUN_NOT_IN_DISCOVERY");
+  assert.deepEqual(events, []);
+});
+
+test("recovery blocked by expired full-run approval", async () => {
+  const { db, events } = recoveryDb({ fullExpired: true });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.code, "FULL_RUN_APPROVAL_EXPIRED");
+  assert.deepEqual(events, []);
+});
+
+test("recovery blocked by unsettled tasks requiring billing reconciliation", async () => {
+  const { db, events } = recoveryDb({ unsettled: 2 });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.code, "DISCOVERY_BILLING_RECONCILIATION_REQUIRED");
+  assert.deepEqual(events, []);
+});
+
+test("recovery with zero observations returns EMPTY", async () => {
+  const { db, events } = recoveryDb({ observations: 0 });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "EMPTY");
+  assert.equal(result.code, "DISCOVERY_QUALITY_STOP_NO_EVIDENCE");
+  assert.deepEqual(events, []);
+});
+
+test("recovery blocked by CAS race on campaign transition", async () => {
+  const { db, events } = recoveryDb({ transitionSuccess: false });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.code, "CAMPAIGN_QUALITY_STOP_TRANSITION_RACE");
+  assert.deepEqual(events, []);
+});
+
+test("recovery rejects invalid clock", async () => {
+  const { db } = recoveryDb();
+  await assert.rejects(
+    () => recoverDiscoveryQualityStop(db, scope, { now: "not-a-date" }),
+    { name: "TypeError" },
+  );
 });

@@ -442,6 +442,87 @@ export async function checkEnrolledSourceStopLocked(tx,scope,now) {
   return quality.code ?? "SOURCE_STOP_RECONCILIATION_REQUIRED";
 }
 
+// Atomically transition a full-run QUALITY_STOP discovery into PARTIAL
+// when usable observations exist and all discovery tasks are settled.
+// No new discovery calls are authorized. Standalone quality-stop behavior
+// is preserved — this only applies when a full-run controller invokes it.
+export async function recoverDiscoveryQualityStop(db, scope, {
+  now = new Date(),
+} = {}) {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+    throw new TypeError("Valid quality-stop recovery clock required");
+  }
+  return db.$transaction(async tx => {
+    if (!await lockActiveWorkspaceMembership(tx, {
+      workspaceId: scope.workspaceId, userId: scope.ownerId,
+    })) return { status: "BLOCKED", code: "WORKSPACE_ACCESS_REVOKED" };
+    const campaigns = await tx.$queryRaw`
+      SELECT "id","status" FROM "ResearchCampaign"
+      WHERE "id" = ${scope.campaignId}
+        AND "workspaceId" = ${scope.workspaceId}
+        AND "ownerId" = ${scope.ownerId} FOR UPDATE`;
+    if (campaigns.length !== 1) {
+      return { status: "BLOCKED", code: "CAMPAIGN_NOT_FOUND" };
+    }
+    if (campaigns[0].status !== "QUALITY_STOP") {
+      return { status: "UNCHANGED", code: "CAMPAIGN_NOT_QUALITY_STOPPED" };
+    }
+    const full = await tx.researchFullRun.findUnique({
+      where: { campaignId: scope.campaignId },
+    });
+    if (!full || full.status !== "DISCOVERY" ||
+        full.workspaceId !== scope.workspaceId ||
+        full.ownerId !== scope.ownerId) {
+      return { status: "BLOCKED", code: "FULL_RUN_NOT_IN_DISCOVERY" };
+    }
+    if (!(full.expiresAt instanceof Date) || full.expiresAt <= now) {
+      return { status: "BLOCKED", code: "FULL_RUN_APPROVAL_EXPIRED" };
+    }
+    const unsettled = await tx.researchCampaignTask.count({
+      where: { campaignId: scope.campaignId,
+        status: { in: ["RUNNING", "PAUSED", "FAILED"] } },
+    });
+    if (unsettled > 0) {
+      return { status: "BLOCKED",
+        code: "DISCOVERY_BILLING_RECONCILIATION_REQUIRED" };
+    }
+    const observations = await tx.researchCampaignObservation.count({
+      where: { campaignId: scope.campaignId },
+    });
+    if (observations === 0) {
+      return { status: "EMPTY",
+        code: "DISCOVERY_QUALITY_STOP_NO_EVIDENCE" };
+    }
+    if (observations > MAX_OBSERVATIONS) {
+      return { status: "BLOCKED", code: "OBSERVATION_SNAPSHOT_LIMIT" };
+    }
+    const transition = await tx.researchCampaign.updateMany({
+      where: { id: scope.campaignId, workspaceId: scope.workspaceId,
+        ownerId: scope.ownerId, status: "QUALITY_STOP" },
+      data: { status: "PARTIAL" },
+    });
+    if (transition.count !== 1) {
+      return { status: "BLOCKED",
+        code: "CAMPAIGN_QUALITY_STOP_TRANSITION_RACE" };
+    }
+    await tx.auditEvent.create({ data: {
+      actorId: scope.ownerId, entityId: scope.campaignId,
+      action: "research.campaign.quality-stop.recovered",
+      metadata: {
+        workspaceId: scope.workspaceId,
+        priorStatus: "QUALITY_STOP", newStatus: "PARTIAL",
+        observations, fullRunStage: "DISCOVERY",
+        reason: "FULL_RUN_DISCOVERY_QUALITY_STOP_WITH_EVIDENCE",
+        newDiscoveryAuthorized: false,
+        automaticProviderRetry: false,
+        contactCreated: false, sendingEnabled: false,
+      },
+    } });
+    return { status: "RECOVERED",
+      code: "DISCOVERY_QUALITY_STOP_RECOVERED", observations };
+  });
+}
+
 export async function tickFullRunStages(db, {
   approveTriage = approveEmailTriage,
   enqueue = enqueuePersonSourceJobs,
@@ -451,13 +532,14 @@ export async function tickFullRunStages(db, {
   stopAtGoal = stopFullRunSourceAtGoal,
   stopZeroYield = stopFullRunSourceOnZeroYield,
   createSourceCycle = createNextSourceCycle,
+  recoverQualityStop = recoverDiscoveryQualityStop,
   now = () => new Date(),
 } = {}) {
   const clock = now();
   if (!(clock instanceof Date) || !Number.isFinite(clock.getTime()) ||
       [approveTriage, enqueue, approveSource, transition,
-        progress, stopAtGoal, stopZeroYield, createSourceCycle].some(fn =>
-          typeof fn !== "function")) {
+        progress, stopAtGoal, stopZeroYield, createSourceCycle,
+        recoverQualityStop].some(fn => typeof fn !== "function")) {
     throw new TypeError("Trusted full-run stage controller required");
   }
   const full = await db.researchFullRun.findFirst({
@@ -479,10 +561,25 @@ export async function tickFullRunStages(db, {
     select: { id: true, status: true, emailTriageStatus: true },
   });
   if (!campaign) return move("NEEDS_REVIEW", "CAMPAIGN_NOT_FOUND");
-  if (["QUALITY_STOP", "PAUSED_REVIEW"].includes(campaign.status)) {
+  if (campaign.status === "PAUSED_REVIEW") {
     return move("NEEDS_REVIEW", "DISCOVERY_REQUIRES_REVIEW");
   }
-  if (!TERMINAL_CAMPAIGN.has(campaign.status)) {
+  let qualityStopRecovered = false;
+  if (campaign.status === "QUALITY_STOP") {
+    if (full.status !== "DISCOVERY") {
+      return move("NEEDS_REVIEW", "DISCOVERY_REQUIRES_REVIEW");
+    }
+    const recovery = await recoverQualityStop(db, scope, { now: clock });
+    if (recovery.status === "EMPTY") {
+      return move("PARTIAL", recovery.code);
+    }
+    if (recovery.status !== "RECOVERED") {
+      return move("NEEDS_REVIEW",
+        recovery.code ?? "DISCOVERY_REQUIRES_REVIEW");
+    }
+    qualityStopRecovered = true;
+  }
+  if (!qualityStopRecovered && !TERMINAL_CAMPAIGN.has(campaign.status)) {
     // A paused/expired discovery run is a reconciliation stop, not a healthy
     // in-progress stage. Never mask uncertain provider billing as activity.
     if (full.status === "DISCOVERY") {
