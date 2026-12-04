@@ -1551,8 +1551,8 @@ dualLegacyTest("Google Search quota serializes independent connections and fence
 
 import { recoverDiscoveryQualityStop, transitionFullRunStage }
   from "../server/research-full-run-stages.js";
-import { approveEmailTriage, claimEmailTriageObservation }
-  from "../server/research-email-triage-worker.js";
+import { approveEmailTriage, claimEmailTriageObservation,
+  finishEmailTriageObservation } from "../server/research-email-triage-worker.js";
 
 // The controller only polls these stages; mirrored here so the test asserts
 // the contract rather than importing private controller state.
@@ -1628,13 +1628,16 @@ async function qualityStopFixture(db, {
     } });
   }
   for (let i = 0; i < observations; i++) {
+    // Distinct direct citation per person: a repeated URL is a shared
+    // source, which the readiness contract excludes from inspection.
+    const citationUrl = "https://example.org/people/synthetic-" + i;
     await db.researchCampaignObservation.create({ data: {
       campaignId: campaign.id, taskId: settledTask.id,
       evidenceKey: createHash("sha256").update(JSON.stringify(
         ["synthetic person " + i, "AI_AUTOMATION",
-          "https://example.org/team"])).digest("hex"),
+          citationUrl])).digest("hex"),
       name: "Synthetic Person " + i, category: "AI_AUTOMATION",
-      citationUrl: "https://example.org/team",
+      citationUrl,
       rationale: "Synthetic fixture for quality-stop recovery test",
       status: "UNVERIFIED",
     } });
@@ -1959,6 +1962,115 @@ dualLegacyTest("real PostgreSQL: a NEEDS_REVIEW transition interleaved with reco
     }
   } finally {
     await other.$disconnect();
+  }
+});
+
+// An inspection lease already in flight must not hold the campaign open. The
+// reconciliation stop pauses regardless, which stops every NEW claim, while
+// the leased row keeps its own expiry/reconciliation contract untouched.
+dualLegacyTest("real PostgreSQL: a NEEDS_REVIEW stop fences an in-flight inspection lease without resetting it", async (db, owner, freshClient) => {
+  const reviewer = freshClient();
+  const competitor = freshClient();
+  let release;
+  let reviewing;
+  let competing;
+  try {
+    const scope = await qualityStopFixture(owner, { runtime: db,
+      observations: 2 });
+    const triageScope = { campaignId: scope.campaignId,
+      workspaceId: scope.workspaceId, ownerId: scope.ownerId };
+    const now = new Date();
+    assert.equal((await recoverDiscoveryQualityStop(db, scope, { now })).status,
+      "RECOVERED");
+    const approval = await approveEmailTriage(db, { ...triageScope,
+      maxPages: 100, confirmPublicInspection: true,
+      confirmSkipUninspectable: true,
+    }, { now: () => now, requireFullRunStage: "DISCOVERY" });
+    assert.equal(approval.code, "EMAIL_TRIAGE_APPROVED");
+
+    // (1) One existing CHECKING lease.
+    const claim = await claimEmailTriageObservation(db, triageScope,
+      { now: () => now });
+    assert.equal(claim.status, "CLAIMED");
+    const leased = await db.researchCampaignObservation.findUnique({
+      where: { id: claim.observationId } });
+    assert.equal(leased.emailTriageStatus, "CHECKING");
+    assert.equal(leased.emailTriageLeaseToken, claim.token);
+
+    // (2) Concurrent NEEDS_REVIEW transition. Its transaction is held open
+    // after it has taken the campaign row lock and written the pause, so a
+    // claim started now must contend for that same lock and observe the
+    // committed state. The interleaving is forced, not scheduling luck.
+    let signalLocked;
+    const stopHasLocks = new Promise(resolve => { signalLocked = resolve; });
+    const commitGate = new Promise(resolve => { release = resolve; });
+    const held = { $transaction: (fn, options) => reviewer.$transaction(
+      async tx => {
+        const result = await fn(tx);
+        signalLocked(result);
+        await commitGate;
+        return result;
+      }, { ...options, timeout: 15_000 }) };
+    reviewing = transitionFullRunStage(held, scope, {
+      from: "DISCOVERY", to: "NEEDS_REVIEW",
+      code: "DISCOVERY_REQUIRES_REVIEW", now });
+    await Promise.race([stopHasLocks,
+      reviewing.then(() => { throw Error("STOP_LOCK_BARRIER_NOT_REACHED"); })]);
+    competing = claimEmailTriageObservation(competitor, triageScope,
+      { now: () => now });
+    release();
+    const reviewed = await reviewing;
+    assert.equal(reviewed.status, "NEEDS_REVIEW");
+
+    // (3) Campaign persisted as PAUSED. Gated on the CHECKING count this
+    // stays RUNNING, which is the authorization hole: the pipeline is in
+    // NEEDS_REVIEW yet still holds live public-inspection authority.
+    const campaign = await db.researchCampaign.findUnique({
+      where: { id: scope.campaignId } });
+    assert.equal(campaign.emailTriageStatus, "PAUSED",
+      "a NEEDS_REVIEW pipeline may not keep inspection authority");
+    assert.equal((await db.researchFullRun.findUnique({
+      where: { campaignId: scope.campaignId } })).status, "NEEDS_REVIEW");
+    assert.equal(reviewed.inspectionPaused, 1);
+
+    // (4) No new inspection claim can succeed, including the one that was
+    // already contending for the lock when the pause committed.
+    assert.equal((await competing).status, "NOT_RUNNING");
+    assert.equal((await claimEmailTriageObservation(db, triageScope,
+      { now: () => now })).status, "NOT_RUNNING");
+    assert.equal(await db.researchCampaignObservation.count({
+      where: { campaignId: scope.campaignId,
+        emailTriageStatus: "UNCHECKED" } }), 1,
+    "the uninspected page is left untouched, not claimed or blocked");
+
+    // (5) The existing inspection cannot be completed after the pause.
+    const finished = await finishEmailTriageObservation(db, claim,
+      { code: "ADDRESS_AMBIGUOUS_OR_NOT_PUBLISHED" }, { now: () => now });
+    assert.equal(finished.status, "STOPPED_OR_REVOKED");
+
+    // (6) The lease is retained verbatim for reconciliation: no automatic
+    // replay, no silent reset, no result recorded.
+    const after = await db.researchCampaignObservation.findUnique({
+      where: { id: claim.observationId } });
+    assert.equal(after.emailTriageStatus, "CHECKING");
+    assert.equal(after.emailTriageLeaseToken, claim.token);
+    assert.deepEqual(after.emailTriageLeaseUntil, leased.emailTriageLeaseUntil);
+    assert.ok(after.emailTriageLeaseUntil > now,
+      "the fence neither expires nor resets the lease: only its own expiry "
+      + "and the existing LEASE_REVIEW_REQUIRED path resolve it");
+    assert.equal(after.emailTriageCode, null);
+    assert.equal(after.emailTriageEmail, null);
+    assert.equal(after.emailTriageDigest, null);
+    assert.equal(after.emailTriageAt, null);
+    assert.equal(await db.auditEvent.count({
+      where: { entityId: claim.observationId,
+        action: "research.campaign.email-triage.inspected" } }), 0,
+    "no inspection outcome is recorded for a fenced lease");
+    await assertApprovalEnvelopeUnchanged(db, scope);
+  } finally {
+    release?.();
+    await Promise.allSettled([reviewing, competing]);
+    await Promise.all([reviewer.$disconnect(), competitor.$disconnect()]);
   }
 });
 

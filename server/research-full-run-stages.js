@@ -63,28 +63,30 @@ export async function transitionFullRunStage(db, scope, {
       return { status: "UNCHANGED", code: "FULL_RUN_STAGE_RACE" };
     }
     // A reconciliation stop must also revoke a public-inspection approval
-    // that a concurrent tick granted from a stale stage but whose pages have
-    // not been fetched yet. tickEmailTriage only selects RUNNING campaigns,
-    // so pausing here stops it. Reuses the fencing stopApprovedCampaignRun
-    // performs, under the same campaign row lock. An in-flight lease is left
-    // alone: it is settled by the existing lease contract, never orphaned.
+    // that a concurrent tick granted from a stale stage. tickEmailTriage and
+    // claimEmailTriageObservation only act on a RUNNING campaign, so pausing
+    // here stops every further page fetch. Reuses the fencing
+    // stopApprovedCampaignRun performs, under the same campaign row lock.
+    //
+    // Pause unconditionally, whatever is in flight: gating this on a CHECKING
+    // count would leave the campaign RUNNING and let the next claim start a
+    // new fetch as soon as that lease settled. An inspection already leased
+    // is NOT cancelled: its CHECKING row, lease token and leaseUntil are
+    // untouched, so finishEmailTriageObservation still refuses the commit
+    // (STOPPED_OR_REVOKED) and the existing expiry/reconciliation path
+    // (LEASE_REVIEW_REQUIRED) remains the only way it resolves. No replay.
+    //
     // Scoped to the reconciliation stop: every other transition keeps its
     // existing return shape and audit metadata unchanged.
     const reviewStop = to === "NEEDS_REVIEW";
     let inspectionPaused = 0;
     if (reviewStop) {
-      const inFlight = await tx.researchCampaignObservation.count({
-        where: { campaignId: scope.campaignId,
-          emailTriageStatus: "CHECKING" },
+      const fenced = await tx.researchCampaign.updateMany({
+        where: { id: scope.campaignId, workspaceId: scope.workspaceId,
+          ownerId: scope.ownerId, emailTriageStatus: "RUNNING" },
+        data: { emailTriageStatus: "PAUSED" },
       });
-      if (inFlight === 0) {
-        const fenced = await tx.researchCampaign.updateMany({
-          where: { id: scope.campaignId, workspaceId: scope.workspaceId,
-            ownerId: scope.ownerId, emailTriageStatus: "RUNNING" },
-          data: { emailTriageStatus: "PAUSED" },
-        });
-        inspectionPaused = fenced.count;
-      }
+      inspectionPaused = fenced.count;
     }
     await tx.auditEvent.create({ data: {
       actorId: scope.ownerId, entityId: scope.campaignId,

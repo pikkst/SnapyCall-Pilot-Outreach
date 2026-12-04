@@ -234,8 +234,7 @@ test("revoked membership cannot transition a saved full-run stage", async () => 
 
 // A NEEDS_REVIEW reconciliation stop must also revoke a public-inspection
 // approval a concurrent tick granted from a stale stage.
-function transitionDb({ to = "NEEDS_REVIEW", triageStatus = "RUNNING",
-  checking = 0 } = {}) {
+function transitionDb({ triageStatus = "RUNNING" } = {}) {
   const writes = [];
   const db = { $transaction: async fn => fn({
     $queryRaw: async chunks => {
@@ -252,7 +251,11 @@ function transitionDb({ to = "NEEDS_REVIEW", triageStatus = "RUNNING",
         return { count: 1 };
       },
     },
-    researchCampaignObservation: { count: async () => checking },
+    // The fence must not consult an in-flight count: pausing is
+    // unconditional, so reading this would be a gate that reopens the race.
+    researchCampaignObservation: { count: async () => {
+      throw new Error("INSPECTION_FENCE_MUST_NOT_GATE_ON_IN_FLIGHT_COUNT");
+    } },
     researchCampaign: { updateMany: async ({ where, data }) => {
       assert.equal(where.emailTriageStatus, "RUNNING");
       writes.push("inspection:" + data.emailTriageStatus);
@@ -262,7 +265,7 @@ function transitionDb({ to = "NEEDS_REVIEW", triageStatus = "RUNNING",
       writes.push("audit:" + data.metadata.inspectionPaused);
     } },
   }) };
-  return { db, writes, to };
+  return { db, writes };
 }
 
 test("a NEEDS_REVIEW stop revokes an inspection approval granted from stale state", async () => {
@@ -276,14 +279,16 @@ test("a NEEDS_REVIEW stop revokes an inspection approval granted from stale stat
     ["stage:NEEDS_REVIEW", "inspection:PAUSED", "audit:1"]);
 });
 
-test("a NEEDS_REVIEW stop leaves an in-flight inspection lease to its own contract", async () => {
-  const { db, writes } = transitionDb({ checking: 1 });
+// An in-flight lease must not hold the campaign open. The lease itself is
+// untouched; only new claims are stopped.
+test("a NEEDS_REVIEW stop pauses regardless of any in-flight inspection", async () => {
+  const { db, writes } = transitionDb();
   const result = await transitionFullRunStage(db, scope, {
     from: "DISCOVERY", to: "NEEDS_REVIEW", code: "DISCOVERY_REQUIRES_REVIEW", now,
   });
-  assert.equal(result.inspectionPaused, 0);
-  assert.deepEqual(writes, ["stage:NEEDS_REVIEW", "audit:0"],
-    "an active lease is never orphaned by this fence");
+  assert.equal(result.inspectionPaused, 1);
+  assert.deepEqual(writes,
+    ["stage:NEEDS_REVIEW", "inspection:PAUSED", "audit:1"]);
 });
 
 test("a NEEDS_REVIEW stop with no inspection approval pauses nothing", async () => {
