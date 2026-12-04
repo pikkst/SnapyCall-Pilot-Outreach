@@ -947,3 +947,83 @@ one. That is a gate before the first accepted registry-sourced contact, not befo
 decision on the seven open items in §13. Phase 3a may not start before that acceptance.
 **Not requested and not authorized by this document:** the RIK contract application, any Companies
 House application registration, the registry transport, and any live registry access.
+
+
+---
+
+## 16. CTO review and Phase 2R acceptance — 2026-12-04
+
+**Decision: PHASE 2R ACCEPTED. PHASE 3A OFFLINE IMPLEMENTATION AUTHORIZED WITH THE CONTRACT CORRECTIONS BELOW.**
+
+The review was performed against PR #217 exact HEAD `4d965191b5de94b73d25be2033a9fe4819db25c0`. The three documentation CI workflows (domain, public-staging, validate) completed successfully. No runtime, schema, test or migration changes were present in Phase 2R.
+
+### 16.1 Seven open items — CTO disposition
+
+| # | Open item | CTO disposition |
+|---|---|---|
+| 1 | Companies House API data licence | **OPEN / UK ADAPTER BLOCKED.** Read the official data-products and personal-information charter guidance as documentation research only. No UK adapter capability may be marked production-usable until API data reuse rights, including officer personal data, are established. |
+| 2 | Meaning of Estonian person-level `email` | **UNKNOWN / NOT ELIGIBLE.** Keep the field present-but-uninterpretable; it must not satisfy named-person email evidence. No live query is authorized to resolve it. |
+| 3 | BRIS machine interface | **NOT SUPPORTED FOR IMPLEMENTATION** on current evidence. Record that no machine interface is documented; do not claim none can exist universally. Reopen only on new official technical evidence. |
+| 4 | Estonian beneficial-owner open-data status | **OUT OF SCOPE.** Do not collect, model or implement beneficial ownership in Phase 3a. |
+| 5 | Estonia charges above 50,000 answers/day | **UNKNOWN / HARD CEILING.** Do not design on the assumption that higher volume is available or free. A future adapter must fail closed at the documented ceiling unless a new official authorization establishes otherwise. |
+| 6 | Exact EE REST / UK field nullability and types | **OPEN / NO LIVE SPEC FETCH.** Phase 3a may use only documented fields and synthetic fixtures with explicit optionality. Do not invent nullability. Retrieval of machine specs from API hosts requires separate authorization. |
+| 7 | Lawful basis for B2B marketing reuse of registry personal data | **LEGAL GATE / NO PERSONAL-DATA INGESTION OR CONTACT ACCEPTANCE.** Public availability, CC BY 4.0 or a registry access agreement does not itself establish a GDPR lawful basis or permission for direct marketing. Obtain jurisdiction-specific legal review before collecting, enriching, scoring, retaining or using real registry-sourced personal data for outreach. This gate applies before processing/ingestion, not merely before a contact is accepted or an email is sent. |
+
+The Phase 2R report's phrase "exactly two lawful automated paths" is narrowed for engineering purposes: the two scalable paths relevant to our proposed integration are Estonia open-data bulk access and contracted registry API/XML access. The operator terms also enumerate the autocomplete and written-authorization exceptions; these are not to be repurposed as general bulk or discovery interfaces. Do not represent the two integration paths as an exhaustive list of every legal exception in the operator terms.
+
+### 16.2 Accepted contracts with required corrections
+
+**Accepted:** field-level provenance, explicit field status, jurisdiction-qualified registry identity, cross-register collision review, independent legal/commercial role evidence, mailbox separation, and provider-neutral capability-driven adapters.
+
+Before or during Phase 3a, make these corrections in the type contract and tests:
+
+1. **Capability state is not observation state.** `RegistryCapability.fields` must not use `FieldStatus` values such as `VERIFIED_VALUE` or `VERIFIED_EMPTY`. Introduce a separate capability enum (for example `SUPPORTED`, `NOT_SUPPORTED`, `CONDITIONAL`, `UNKNOWN`) and keep per-record `FieldStatus` exclusively for observations.
+2. **Identity hashing must be unambiguous.** Define the exact canonical byte representation of the identity tuple before hashing (prefer a canonical JSON tuple or length-prefixed UTF-8 fields), version it, and add fixed test vectors. Delimiter concatenation without escaping/length boundaries is prohibited.
+3. **Person-search capability must match the request contract.** `RegistryCapability.search.byPersonName` currently has no corresponding person-name field in `RegistrySearchCriteria`. Either add a typed field and specify the semantics, or remove that capability from this organization-search adapter contract. Do not leave an advertised capability that cannot be invoked.
+4. **Preserve prior observations.** The invariant that non-`VERIFIED_VALUE` states expose no current value is accepted as fail-closed. However, a `STALE` or `UNAVAILABLE` refresh must not erase the last successfully observed value/evidence from history. Model current observation and last-known historical observation separately, or provide an append-only observation envelope. Add tests proving a failed refresh cannot destroy prior evidence.
+5. **Evidence digest canonicalization.** Specify the canonical serialization, included fields, version/domain separator and null/empty distinction for field and record digests. Add deterministic test vectors; never hash ambiguous string concatenations.
+6. **Access lease trust boundary.** `registerLeaseToken` is not authorization merely because it appears in `RegistryCallContext`. The eventual transport/service must issue, validate, fence and release the lease server-side, keyed by register plus contract identity. Phase 3a only defines the type/contract; it must not implement live leasing.
+7. **Synthetic-only fixtures.** Use synthetic organizations and synthetic people only. No real registry records, personal identifiers, real personal emails or downloaded open-data samples may enter tests or fixtures in Phase 3a.
+
+The legal-representative and commercial-decision-maker contracts remain separate independent evidence dimensions. A registry role must never be promoted into a commercial role, and an official-site title must never be promoted into legal authority.
+
+### 16.3 Phase 3a authorization
+
+Authorized scope:
+
+- Field status and field provenance primitives.
+- Capability catalogue types and synthetic capability records.
+- Registry identity normalization and fixed test vectors.
+- Normalized registry record and legal representative contracts.
+- Cross-register mapping classification and collision outcomes.
+- Organization JSON-LD extraction from offline synthetic HTML/JSON-LD fixtures.
+- Registry-versus-official-website evidence classification.
+- Legal-role versus commercial-role separation.
+- Mailbox classes and deterministic evidence gates, with synthetic fixtures.
+- Unit tests for positive, negative, malformed, ambiguous, stale and unavailable cases.
+- Documentation of explicit unsupported jurisdictions and fields.
+
+Strictly not authorized:
+
+- Any live registry/API/portal request or API-host specification retrieval.
+- Scraping, bulk download or real-world data fixtures.
+- Registry transport implementation.
+- Account, licence or contract registration/acceptance.
+- Database schema, migrations, persistence or API endpoints.
+- Candidate changes or human-acceptance lifecycle changes.
+- Provider calls, paid execution, email verification against real people, campaign execution or sending.
+- Merge, deployment, staging activation or production release.
+
+### 16.4 Required handoff
+
+Submit a separate implementation PR with:
+
+- Exact baseline and HEAD.
+- File-by-file scope.
+- Type-level contracts and canonicalization test vectors.
+- Synthetic fixtures only, with fixture provenance stated.
+- Tests for every invariant in §16.2.
+- Confirmation that `server/` runtime dispatch, `prisma/`, migrations, Candidate, B2C flows and provider execution remain untouched.
+- Exact-HEAD CI evidence.
+
+**Phase 3a is authorized. Phase 3b persistence/API, registry transport, live access, legal approval, provider execution, staging, merge and deployment remain HOLD.**
