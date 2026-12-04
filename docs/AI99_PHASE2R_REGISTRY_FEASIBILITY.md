@@ -940,13 +940,19 @@ one. That is a gate before the first accepted registry-sourced contact, not befo
 
 ## 15. Handoff
 
-**Repository HEAD for this work:** see the pull request; this document is the only addition.
-**Changed files:** `docs/AI99_PHASE2R_REGISTRY_FEASIBILITY.md` (new). No other file touched.
-**Tests run:** none — documentation-only change, nothing applicable.
-**Next approval required:** CTO acceptance of these findings and of the §7-§10 contracts, plus a
-decision on the seven open items in §13. Phase 3a may not start before that acceptance.
-**Not requested and not authorized by this document:** the RIK contract application, any Companies
-House application registration, the registry transport, and any live registry access.
+**Original Phase 2R handoff HEAD:** `4d965191b5de94b73d25be2033a9fe4819db25c0`.
+**Original Phase 2R changes:** this feasibility report was added; the architecture proposal and
+decision record were also updated in the same PR.
+**CTO review:** see §16. Phase 2R is accepted; Phase 3a deterministic offline implementation is
+authorized with the mandatory contract corrections in §16.2.
+**Current PR HEAD after CTO documentation amendments:** see PR #217. The ADR's former domain-first
+D-3 and open decision list have been reconciled with registry-first identity.
+**Tests:** the original Phase 2R exact HEAD passed all three documentation CI workflows. The
+subsequent CTO documentation amendments require their own fresh exact-HEAD CI; no result is
+claimed here.
+**Still not authorized:** RIK contract application, Companies House registration, registry
+transport, live registry access, personal-data ingestion for outreach, persistence/API, paid
+provider execution, merge or deployment.
 
 
 ---
