@@ -535,3 +535,145 @@ modules and an additive migration had been drafted. On receipt of the scope conf
 CTO review before runtime implementation, that work was **removed from the repository and is not
 part of any pull request**. The repository contains no B2B runtime code, no schema change and no
 migration. This proposal and the audit record are documentation only.
+
+
+---
+
+## 12. CTO amendment — registry-first global organization discovery
+
+**Decision status: ACCEPTED by CTO on 2026-12-04.** This section is authoritative and supersedes conflicting proposals in §§1.2, 1.4, 1.5, 2, 5, 6.1, 8 and 10. The business scope remains organization discovery and outreach to those organizations' decision-makers. Individual directory members are not leads.
+
+### 12.1 Accepted product decisions
+
+| Dimension | Accepted decision |
+| --- | --- |
+| Registry strategy | **Registry-first.** Official public registers are the primary source of organization identity and registered representatives wherever a suitable register and lawful access path exist. |
+| Geographic architecture | **Global adapters.** A jurisdiction-aware adapter interface; coverage is explicitly recorded per jurisdiction and register. |
+| Initial reference implementation | **Estonia first**, using official register sources after a source-access and terms feasibility audit. |
+| People in scope | Both **legal representatives** and **commercial/operational decision-makers**. |
+| Directory boundary | A directory/portal is an organizational prospect. Its listed experts or members are not individual leads and must not be bulk extracted. |
+| Email | Registry-sourced organization contact details are not automatically personal decision-maker email evidence. A named person's email needs its own explicit attribution evidence. |
+
+Registry-first is a source-priority rule, not a claim that one global registry API exists or that every country exposes the same fields. Where no suitable register or lawful access path exists, the adapter must report coverage/access limitations. Search-engine or provider results may identify a candidate organization, but cannot independently promote it to registry-verified status.
+
+### 12.2 Organization identity contract — registry identity first
+
+The primary identity key is no longer a normalized website host.
+
+Use a jurisdiction-qualified registry identity:
+
+**organizationRegistryKey = SHA256(["b2b-registry-identity-v1", jurisdiction, registerCode, entityType, normalizedRegistryIdentifier])**
+
+Requirements:
+
+- Preserve the exact source identifier and its normalized form.
+- Preserve jurisdiction, register code, entity type, source record URL or stable source locator, observation timestamp and evidence digest.
+- A registry identifier is unique only within its issuing register and jurisdiction; never assume global uniqueness.
+- Names, trading names and website domains are attributes/evidence, not primary identity keys.
+- A domain can be absent, shared, changed or host multiple legal entities. Domain similarity must never merge registry identities.
+- Conflicting registry identifiers or cross-register mappings are REVIEW_REQUIRED, not silently merged.
+- For organizations that are not represented in a suitable official register, retain a distinct UNREGISTERED_OR_REGISTRY_UNAVAILABLE / review outcome. Do not silently downgrade an uncorroborated web result to registry-verified.
+
+The former host-derived identity proposal is retained only as a secondary website association and collision signal. It is not the authoritative organization identity.
+
+### 12.3 Registry adapter contract
+
+Introduce a provider-neutral, jurisdiction-aware registry adapter interface. It must expose capabilities rather than pretending all registries return the same data:
+
+- jurisdiction and register code;
+- supported entity types;
+- supported discovery/search operation;
+- stable registry identifier and entity type;
+- organization name and legal status where available;
+- official registered address and activity/classification where available;
+- legal representatives and representation-rights data where available;
+- source record locator, source timestamp and retrieval provenance;
+- field-level availability, access restrictions and known coverage limitations.
+
+Each field must carry source provenance and observed-at information. Missing, withheld, stale, unavailable and verified-empty values must remain distinct. The adapter must not manufacture a person, role, email or representation right from absent fields.
+
+Do not assume that an official register provides a named person's email. Classify email evidence independently:
+
+- registry-provided organization mailbox → organization contact only;
+- explicitly person-attributed registry email → candidate named email, still subject to the named-person evidence gate and applicable use restrictions;
+- email found on an organization's verified official website → independently sourced person-email evidence only when the page explicitly associates that email with that person;
+- inferred or generated email → rejected.
+
+### 12.4 People and authority contract
+
+Persist two independent relationship/role dimensions:
+
+1. LEGAL_REPRESENTATIVE — sourced from the official register, with the exact registered role and representation-rights wording, effective dates where supplied, source record and observed time.
+2. COMMERCIAL_DECISION_MAKER / OPERATIONAL_DECISION_MAKER — sourced from the organization's own verified official host with exact title and affiliation evidence.
+
+A person may hold both classifications, but one does not imply the other. A registered board member is not automatically the buyer or commercial decision-maker. A commercial title is not proof of legal authority.
+
+Beneficial ownership data is not required for the MVP. Do not collect it by default; add it only after a separately justified purpose, lawful basis, source-access review and explicit scope approval.
+
+### 12.5 Discovery and corroboration order
+
+1. Registry adapter searches or retrieves organizations within its supported jurisdiction and permitted query surface.
+2. Registry identity is normalized and persisted with source provenance.
+3. Official website association is independently corroborated where available; the website is not the identity key.
+4. Legal representatives and representation rights are extracted only from register fields/documents that explicitly support them.
+5. Commercial/operational decision-makers are discovered from the organization's own verified host. Third-party directory/member pages remain excluded as person sources.
+6. Provider search may help discover candidate registry records or official pages, but a provider citation alone cannot establish registry identity, legal representation, person affiliation or named email ownership.
+7. Registry and official-site conflicts are surfaced for review; do not resolve by model confidence.
+
+### 12.6 Global coverage and legal/access controls
+
+Global adapter architecture does not imply global data coverage. Maintain a versioned registry capability catalogue with, at minimum:
+
+- jurisdiction;
+- register identifier and entity types;
+- official access method (API, bulk/open data, portal/manual, unavailable);
+- authentication and contractual prerequisites;
+- permitted purposes and reuse restrictions;
+- rate limits and data freshness;
+- personal-data fields exposed;
+- retention/deletion obligations;
+- adapter implementation and policy version;
+- last verified access/terms review.
+
+No scraping, automated browser access, API integration, bulk download or provider dispatch is authorized merely because a register is publicly viewable. Each adapter requires a source-specific terms, licensing, privacy and technical feasibility review before live access. Public visibility is not blanket permission for reuse or marketing.
+
+### 12.7 Budget and quota decision
+
+- One shared owner monetary ledger and existing spend reservation/settlement/reconciliation remain mandatory.
+- B2B and B2C metrics remain independent.
+- Provider daily usage is counted against a shared owner/workspace ceiling, with separate B2B and B2C counters.
+- Any B2B sub-allocation is bounded by the shared ceiling; the sum of allocations cannot exceed it.
+- B2B receives its own immutable approval envelope and price/billing contract version before any provider dispatch.
+- This amendment does not authorize paid provider execution.
+
+### 12.8 Revised phase plan and immediate engineering assignment
+
+**Phase 2R — registry feasibility and source contract audit (next task; read-only):**
+
+1. Inventory official register sources for Estonia and the global adapter architecture. Start with the Estonian Business Register and identify official access channels, API/bulk-data availability, authentication/contract prerequisites, terms, pricing, rate limits, exposed representative fields and update semantics.
+2. Produce a jurisdiction capability matrix. Include at least Estonia, EU cross-border/BRIS, UK Companies House and US SEC EDGAR, but clearly distinguish company-register coverage from listed-company disclosure databases; do not present SEC EDGAR as a universal US business register.
+3. Verify which sources actually expose legal representatives, representation rights, entity identifiers, organization emails and named personal emails. Mark unavailable or legally restricted fields explicitly.
+4. Propose the TypeScript registry adapter interface and normalized source-record contract. No production implementation or live provider calls.
+5. Define registry identity, cross-register collision, legal-representative and commercial-decision-maker contracts, including field-level provenance and temporal validity.
+6. Update the architecture proposal and ADR with source-backed findings, exact official documentation URLs, access restrictions and unresolved gaps.
+
+**Phase 2R restrictions:** read-only source research and offline design only. No account registration, contract acceptance, API key creation, scraping, bulk download, live registry API requests, paid calls, database changes, runtime code, merge, deployment or campaign execution.
+
+**Phase 3a — deterministic offline contracts:** may begin only after CTO acceptance of Phase 2R. It will include registry identity normalization, capability/record schemas, Organization JSON-LD extraction, registry/website evidence classification, legal-role and commercial-role separation, and mailbox classes with offline fixtures only.
+
+**Phase 3b — persistence and API:** separate CTO authorization and PR, with additive migrations, tenant isolation, database uniqueness, idempotency and recovery.
+
+Phases for qualification, decision-maker discovery, email verification, metrics, isolated acceptance and staging follow the accepted dependency order. Staging remains subject to explicit Founder authorization.
+
+### 12.9 Superseded open decisions
+
+The following decisions are now closed:
+
+- R-1: directory boundary accepted; third-party directory members are never person leads.
+- Organization type vocabulary: versioned server-owned vocabulary accepted.
+- Organization JSON-LD: include in Phase 3a.
+- Quota: shared owner/workspace ceiling and shared wallet, separate engine counters and bounded allocations.
+- Candidate integration: deferred until the human-acceptance lifecycle audit; do not change Candidate now.
+- Phase 3a: requires Phase 2R source feasibility and architecture acceptance first.
+
+**Current authorization:** Phase 2R read-only registry feasibility audit is authorized. No runtime, schema, live source access or spend authorization is granted.
