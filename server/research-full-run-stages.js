@@ -62,14 +62,40 @@ export async function transitionFullRunStage(db, scope, {
     if (updated.count !== 1) {
       return { status: "UNCHANGED", code: "FULL_RUN_STAGE_RACE" };
     }
+    // A reconciliation stop must also revoke a public-inspection approval
+    // that a concurrent tick granted from a stale stage but whose pages have
+    // not been fetched yet. tickEmailTriage only selects RUNNING campaigns,
+    // so pausing here stops it. Reuses the fencing stopApprovedCampaignRun
+    // performs, under the same campaign row lock. An in-flight lease is left
+    // alone: it is settled by the existing lease contract, never orphaned.
+    // Scoped to the reconciliation stop: every other transition keeps its
+    // existing return shape and audit metadata unchanged.
+    const reviewStop = to === "NEEDS_REVIEW";
+    let inspectionPaused = 0;
+    if (reviewStop) {
+      const inFlight = await tx.researchCampaignObservation.count({
+        where: { campaignId: scope.campaignId,
+          emailTriageStatus: "CHECKING" },
+      });
+      if (inFlight === 0) {
+        const fenced = await tx.researchCampaign.updateMany({
+          where: { id: scope.campaignId, workspaceId: scope.workspaceId,
+            ownerId: scope.ownerId, emailTriageStatus: "RUNNING" },
+          data: { emailTriageStatus: "PAUSED" },
+        });
+        inspectionPaused = fenced.count;
+      }
+    }
     await tx.auditEvent.create({ data: {
       actorId: scope.ownerId, entityId: scope.campaignId,
       action: "research.full-run.stage.changed",
       metadata: { workspaceId: scope.workspaceId,
         priorStage: from, stage: to, code,
+        ...(reviewStop ? { inspectionPaused } : {}),
         paidReplay: false, contactCreated: false, sendingEnabled: false },
     } });
-    return { status: to, code };
+    return { status: to, code,
+      ...(reviewStop ? { inspectionPaused } : {}) };
   });
 }
 
@@ -723,13 +749,20 @@ export async function tickFullRunStages(db, {
       return move("NEEDS_REVIEW", "PUBLIC_INSPECTION_PAGE_CAP");
     }
     // The original approval authorized bounded independent public profile
-    // reads. Reuse the existing strict source-readiness contract.
+    // reads. Reuse the existing strict source-readiness contract. full.status
+    // was read before this tick's other transactions, so the approval must
+    // re-prove the stage under the campaign lock rather than trust it.
     const result = await approveTriage(db, {
       ...scope, maxPages: full.maxEmailInspectionPages,
       confirmPublicInspection: true, confirmSkipUninspectable: true,
-    });
+    }, { requireFullRunStage: "DISCOVERY" });
     if (result.code === "EMAIL_TRIAGE_APPROVED") {
       return move("EMAIL_TRIAGE", result.code);
+    }
+    // The charter already left DISCOVERY under a competing transition. That
+    // transition owns the stage; this tick must not move it or re-approve.
+    if (result.code === "FULL_RUN_STAGE_CHANGED") {
+      return { status: "UNCHANGED", code: "FULL_RUN_STAGE_ALREADY_CHANGED" };
     }
     // An all-opaque campaign must go through source resolution, not have
     // individual sources falsely classified as verified or email-free.

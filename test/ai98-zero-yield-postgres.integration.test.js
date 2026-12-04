@@ -1551,6 +1551,8 @@ dualLegacyTest("Google Search quota serializes independent connections and fence
 
 import { recoverDiscoveryQualityStop, transitionFullRunStage }
   from "../server/research-full-run-stages.js";
+import { approveEmailTriage, claimEmailTriageObservation }
+  from "../server/research-email-triage-worker.js";
 
 // The controller only polls these stages; mirrored here so the test asserts
 // the contract rather than importing private controller state.
@@ -1874,6 +1876,89 @@ dualLegacyTest("real PostgreSQL: only a proven quality-stop discovery run may ad
     assert.equal(run.status, "COMPLETED");
     assert.equal(run.lastCode, "DISCOVERY_FINALIZED_FOR_DOWNSTREAM");
     await assertApprovalEnvelopeUnchanged(db, scope);
+  }
+});
+
+// A full-run tick reads the charter stage BEFORE it approves email triage, so
+// a competing NEEDS_REVIEW transition can land in between. Force both commit
+// orders of that interleaving and prove public-page inspection cannot start
+// either way. claimEmailTriageObservation is the exact campaign-scoped gate
+// tickEmailTriage uses, and it fetches nothing.
+dualLegacyTest("real PostgreSQL: a NEEDS_REVIEW transition interleaved with recovery can never start email triage", async (db, owner, freshClient) => {
+  const other = freshClient();
+  try {
+    for (const approvalFirst of [false, true]) {
+      const scope = await qualityStopFixture(owner, { runtime: db });
+      const now = new Date();
+      const triage = client => approveEmailTriage(client, {
+        campaignId: scope.campaignId, workspaceId: scope.workspaceId,
+        ownerId: scope.ownerId, maxPages: 100,
+        confirmPublicInspection: true, confirmSkipUninspectable: true,
+      }, { now: () => now, requireFullRunStage: "DISCOVERY" });
+      const review = client => transitionFullRunStage(client, scope, {
+        from: "DISCOVERY", to: "NEEDS_REVIEW",
+        code: "DISCOVERY_REQUIRES_REVIEW", now });
+
+      // Step 1: recovery commits, leaving the charter still in DISCOVERY.
+      const recovered = await recoverDiscoveryQualityStop(db, scope, { now });
+      assert.equal(recovered.status, "RECOVERED");
+      assert.equal((await db.researchFullRun.findUnique({
+        where: { campaignId: scope.campaignId } })).status, "DISCOVERY");
+
+      let approval;
+      let reviewed;
+      if (approvalFirst) {
+        // Step 2: the stale tick wins and authorizes inspection.
+        approval = await triage(db);
+        assert.equal(approval.code, "EMAIL_TRIAGE_APPROVED");
+        assert.equal((await db.researchCampaign.findUnique({
+          where: { id: scope.campaignId } })).emailTriageStatus, "RUNNING");
+        // Step 3: the competing reconciliation stop must revoke it. Without
+        // the fence the campaign stays RUNNING and the worker starts
+        // fetching public pages for a NEEDS_REVIEW pipeline.
+        reviewed = await review(other);
+        assert.equal(reviewed.status, "NEEDS_REVIEW");
+        assert.equal((await db.researchCampaign.findUnique({
+          where: { id: scope.campaignId } })).emailTriageStatus, "PAUSED",
+        "the granted inspection approval is revoked");
+        assert.equal(reviewed.inspectionPaused, 1);
+      } else {
+        // Step 2: the competing reconciliation stop commits first.
+        reviewed = await review(other);
+        assert.equal(reviewed.status, "NEEDS_REVIEW");
+        // Step 3: the stale tick must be refused from the locked state.
+        // Without the charter re-check this returns EMAIL_TRIAGE_APPROVED
+        // and a NEEDS_REVIEW pipeline gains public-inspection authority.
+        approval = await triage(db);
+        assert.equal(approval.code, "FULL_RUN_STAGE_CHANGED");
+        assert.equal(approval.status, 409);
+      }
+
+      // Whichever order committed, inspection cannot begin.
+      const campaign = await db.researchCampaign.findUnique({
+        where: { id: scope.campaignId } });
+      assert.equal(campaign.status, "PARTIAL");
+      assert.equal(campaign.emailTriageStatus,
+        approvalFirst ? "PAUSED" : "IDLE");
+      assert.equal((await db.researchFullRun.findUnique({
+        where: { campaignId: scope.campaignId } })).status, "NEEDS_REVIEW");
+      const claim = await claimEmailTriageObservation(db, {
+        campaignId: scope.campaignId, workspaceId: scope.workspaceId,
+        ownerId: scope.ownerId }, { now: () => now });
+      assert.equal(claim.status, "NOT_RUNNING",
+        "no public page can be claimed for inspection");
+      assert.equal(await db.researchCampaignObservation.count({
+        where: { campaignId: scope.campaignId,
+          emailTriageStatus: { not: "UNCHECKED" } } }), 0,
+      "no observation was inspected or pre-blocked");
+      assert.equal(await db.auditEvent.count({
+        where: { entityId: scope.campaignId,
+          action: "research.campaign.email-triage.approved" } }),
+      approvalFirst ? 1 : 0);
+      await assertApprovalEnvelopeUnchanged(db, scope);
+    }
+  } finally {
+    await other.$disconnect();
   }
 });
 

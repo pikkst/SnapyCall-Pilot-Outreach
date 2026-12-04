@@ -83,11 +83,13 @@ function fixture({ stage = "DISCOVERY", status = "PARTIAL",
       actions.push("stage:" + args.to);
       return { status: args.to, code: args.code };
     },
-    approveTriage: async (_, args) => {
+    approveTriage: async (_, args, options) => {
       actions.push("triage");
       assert.equal(args.confirmPublicInspection, true);
       assert.equal(args.confirmSkipUninspectable, true);
       assert.equal(args.maxPages, 250);
+      // The controller must require the charter to still be in DISCOVERY.
+      assert.equal(options?.requireFullRunStage, "DISCOVERY");
       return { code: "EMAIL_TRIAGE_APPROVED" };
     },
     enqueue: async (_, args) => {
@@ -119,6 +121,23 @@ test("one up-front approval transitions to bounded public email inspection", asy
   const result = await tickFullRunStages(f.db, f.input);
   assert.equal(result.status, "EMAIL_TRIAGE");
   assert.deepEqual(f.actions, ["triage", "stage:EMAIL_TRIAGE"]);
+});
+
+// A competing worker moved the charter out of DISCOVERY after this tick read
+// it. The approval refuses from the locked state; the tick must then neither
+// move the stage nor treat the refusal as a reconciliation outcome.
+test("a charter that left DISCOVERY mid-tick blocks inspection without a stage move", async () => {
+  const f = fixture();
+  f.input.approveTriage = async (_, args, options) => {
+    assert.equal(options?.requireFullRunStage, "DISCOVERY");
+    f.actions.push("triage");
+    return { status: 409, code: "FULL_RUN_STAGE_CHANGED" };
+  };
+  const result = await tickFullRunStages(f.db, f.input);
+  assert.equal(result.status, "UNCHANGED");
+  assert.equal(result.code, "FULL_RUN_STAGE_ALREADY_CHANGED");
+  assert.deepEqual(f.actions, ["triage"],
+    "the competing transition owns the stage");
 });
 
 test("all opaque citations go directly to distinct person-source queue", async () => {
@@ -211,6 +230,84 @@ test("revoked membership cannot transition a saved full-run stage", async () => 
   });
   assert.equal(result.code, "WORKSPACE_ACCESS_REVOKED");
   assert.equal(didWrite, false);
+});
+
+// A NEEDS_REVIEW reconciliation stop must also revoke a public-inspection
+// approval a concurrent tick granted from a stale stage.
+function transitionDb({ to = "NEEDS_REVIEW", triageStatus = "RUNNING",
+  checking = 0 } = {}) {
+  const writes = [];
+  const db = { $transaction: async fn => fn({
+    $queryRaw: async chunks => {
+      const sql = chunks.join("?");
+      if (sql.includes('FROM "PartnerMembership"')) return [{ revokedAt: null }];
+      if (sql.includes('FROM "ResearchCampaign"')) return [{ id: scope.campaignId }];
+      throw new Error("Unexpected SQL: " + sql);
+    },
+    researchFullRun: {
+      findUnique: async () => ({ id: "full-1", ...scope, status: "DISCOVERY",
+        expiresAt: new Date(now.getTime() + 600000) }),
+      updateMany: async ({ data }) => {
+        writes.push("stage:" + data.status);
+        return { count: 1 };
+      },
+    },
+    researchCampaignObservation: { count: async () => checking },
+    researchCampaign: { updateMany: async ({ where, data }) => {
+      assert.equal(where.emailTriageStatus, "RUNNING");
+      writes.push("inspection:" + data.emailTriageStatus);
+      return { count: triageStatus === "RUNNING" ? 1 : 0 };
+    } },
+    auditEvent: { create: async ({ data }) => {
+      writes.push("audit:" + data.metadata.inspectionPaused);
+    } },
+  }) };
+  return { db, writes, to };
+}
+
+test("a NEEDS_REVIEW stop revokes an inspection approval granted from stale state", async () => {
+  const { db, writes } = transitionDb();
+  const result = await transitionFullRunStage(db, scope, {
+    from: "DISCOVERY", to: "NEEDS_REVIEW", code: "DISCOVERY_REQUIRES_REVIEW", now,
+  });
+  assert.equal(result.status, "NEEDS_REVIEW");
+  assert.equal(result.inspectionPaused, 1);
+  assert.deepEqual(writes,
+    ["stage:NEEDS_REVIEW", "inspection:PAUSED", "audit:1"]);
+});
+
+test("a NEEDS_REVIEW stop leaves an in-flight inspection lease to its own contract", async () => {
+  const { db, writes } = transitionDb({ checking: 1 });
+  const result = await transitionFullRunStage(db, scope, {
+    from: "DISCOVERY", to: "NEEDS_REVIEW", code: "DISCOVERY_REQUIRES_REVIEW", now,
+  });
+  assert.equal(result.inspectionPaused, 0);
+  assert.deepEqual(writes, ["stage:NEEDS_REVIEW", "audit:0"],
+    "an active lease is never orphaned by this fence");
+});
+
+test("a NEEDS_REVIEW stop with no inspection approval pauses nothing", async () => {
+  const { db, writes } = transitionDb({ triageStatus: "IDLE" });
+  const result = await transitionFullRunStage(db, scope, {
+    from: "DISCOVERY", to: "NEEDS_REVIEW", code: "DISCOVERY_REQUIRES_REVIEW", now,
+  });
+  assert.equal(result.inspectionPaused, 0);
+  assert.deepEqual(writes,
+    ["stage:NEEDS_REVIEW", "inspection:PAUSED", "audit:0"]);
+});
+
+// Only the reconciliation stop gains the fence. Every other transition keeps
+// its existing return shape and audit metadata, byte for byte.
+test("a forward stage transition never pauses public inspection", async () => {
+  for (const to of ["EMAIL_TRIAGE", "SOURCE_PREPARE", "SOURCE_RUNNING",
+    "READY_FOR_REVIEW", "PARTIAL"]) {
+    const { db, writes } = transitionDb();
+    const result = await transitionFullRunStage(db, scope, {
+      from: "DISCOVERY", to, code: "ADVANCE", now,
+    });
+    assert.deepEqual(result, { status: to, code: "ADVANCE" }, to);
+    assert.deepEqual(writes, ["stage:" + to, "audit:undefined"], to);
+  }
 });
 
 test("goal commit blocks further paid source claims in same locked transaction", async () => {

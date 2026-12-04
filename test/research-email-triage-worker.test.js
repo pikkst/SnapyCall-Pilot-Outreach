@@ -17,7 +17,7 @@ function fixture({ status = "RUNNING", discovery = "COMPLETED",
   observed = 5, checking = 0, inspected = 0, expired = false,
   revoked = false, stale = false, prior = false,
   sourceUrl = "https://experts.example.org/ada", sourceUrls = null,
-  sourceEntries = null } = {}) {
+  sourceEntries = null, fullStatus = "DISCOVERY", fullRun = true } = {}) {
   const events = [];
   const tx = {
     $queryRaw: async (parts) => {
@@ -39,6 +39,14 @@ function fixture({ status = "RUNNING", discovery = "COMPLETED",
     researchCampaign: {
       update: async ({ data }) => { events.push("campaign-" + data.emailTriageStatus);
         return data; },
+    },
+    researchFullRun: {
+      findUnique: async () => {
+        events.push("full-run-read");
+        return fullRun
+          ? { status: fullStatus, workspaceId, ownerId }
+          : null;
+      },
     },
     researchCampaignObservation: {
       findMany: async () => sourceEntries ?? (sourceUrls ??
@@ -81,6 +89,59 @@ test("approval is explicit, bounded and uses no provider", async () => {
   assert.equal(result.providerCallsAuthorized, false);
   assert.ok(events.includes("campaign-RUNNING"));
   assert.ok(events.includes("research.campaign.email-triage.approved"));
+});
+
+// A full-run controller reads the charter stage before this transaction, so
+// the approval must re-prove it under the campaign row lock.
+test("full-run initiated approval re-proves the charter stage under the lock", async () => {
+  const { db, events } = fixture({ status: "IDLE", fullStatus: "DISCOVERY" });
+  const result = await approveEmailTriage(db, {
+    ...scope, maxPages: 5, confirmPublicInspection: true,
+  }, { now: () => now, requireFullRunStage: "DISCOVERY" });
+  assert.equal(result.code, "EMAIL_TRIAGE_APPROVED");
+  assert.ok(events.includes("full-run-read"));
+  assert.ok(events.includes("campaign-RUNNING"));
+});
+
+for (const fullStatus of ["NEEDS_REVIEW", "STOPPED", "PARTIAL",
+  "EMAIL_TRIAGE", "SOURCE_RUNNING", "READY_FOR_REVIEW"]) {
+  test(`full-run initiated approval refuses a ${fullStatus} charter`, async () => {
+    const { db, events } = fixture({ status: "IDLE", fullStatus });
+    const result = await approveEmailTriage(db, {
+      ...scope, maxPages: 5, confirmPublicInspection: true,
+    }, { now: () => now, requireFullRunStage: "DISCOVERY" });
+    assert.equal(result.status, 409);
+    assert.equal(result.code, "FULL_RUN_STAGE_CHANGED");
+    assert.equal(events.includes("campaign-RUNNING"), false,
+      "no public inspection is authorized");
+    assert.equal(events.some(e => e.startsWith("research.")), false,
+      "no approval audit event");
+  });
+}
+
+test("full-run initiated approval refuses a missing charter", async () => {
+  const { db, events } = fixture({ status: "IDLE", fullRun: false });
+  const result = await approveEmailTriage(db, {
+    ...scope, maxPages: 5, confirmPublicInspection: true,
+  }, { now: () => now, requireFullRunStage: "DISCOVERY" });
+  assert.equal(result.code, "FULL_RUN_NOT_FOUND");
+  assert.equal(events.includes("campaign-RUNNING"), false);
+});
+
+test("owner initiated approval keeps its existing contract and reads no charter", async () => {
+  const { db, events } = fixture({ status: "IDLE", fullStatus: "NEEDS_REVIEW" });
+  const result = await approveEmailTriage(db, {
+    ...scope, maxPages: 5, confirmPublicInspection: true,
+  }, { now: () => now });
+  assert.equal(result.code, "EMAIL_TRIAGE_APPROVED");
+  assert.equal(events.includes("full-run-read"), false);
+});
+
+test("a non-string full-run stage requirement is rejected", async () => {
+  const { db } = fixture({ status: "IDLE" });
+  await assert.rejects(() => approveEmailTriage(db, {
+    ...scope, maxPages: 5, confirmPublicInspection: true,
+  }, { now: () => now, requireFullRunStage: true }), { name: "TypeError" });
 });
 
 test("no auth, nonterminal campaign and repeated approval are rejected", async () => {

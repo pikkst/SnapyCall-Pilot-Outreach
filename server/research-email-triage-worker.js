@@ -68,15 +68,20 @@ export function emailTriageSourceReadiness(campaignStatus, sources) {
   });
 }
 
+// requireFullRunStage is supplied only by the full-run stage controller.
+// An owner-initiated approval keeps its existing contract unchanged.
 export async function approveEmailTriage(db, {
   campaignId, workspaceId, ownerId, maxPages, confirmPublicInspection,
   confirmSkipUninspectable = false,
-}, { now = () => new Date() } = {}) {
+}, { now = () => new Date(), requireFullRunStage = null } = {}) {
   validateScope({ campaignId, workspaceId, ownerId });
   if (!Number.isInteger(maxPages) || maxPages < 1 ||
       maxPages > MAX_PAGES || confirmPublicInspection !== true ||
       typeof confirmSkipUninspectable !== "boolean") {
     throw new TypeError("An explicit bounded public-inspection approval is required");
+  }
+  if (requireFullRunStage !== null && typeof requireFullRunStage !== "string") {
+    throw new TypeError("A full-run stage requirement must be a stage name");
   }
   const clock = now();
   if (!(clock instanceof Date) || !Number.isFinite(clock.getTime())) {
@@ -100,6 +105,24 @@ export async function approveEmailTriage(db, {
     // Discovery itself cannot create a contact or silently authorize this.
     if (!["COMPLETED", "PARTIAL"].includes(campaign.status)) {
       return { status: 409, code: "DISCOVERY_NOT_TERMINAL" };
+    }
+    // A full-run controller reads the stage BEFORE this transaction, so a
+    // competing worker may have moved the charter to NEEDS_REVIEW (or any
+    // other stage) in between. Re-read it under the campaign row lock that
+    // every stage transition also takes: a reconciliation stop must never
+    // gain a fresh public-inspection authorization from stale state.
+    if (requireFullRunStage !== null) {
+      const full = await tx.researchFullRun.findUnique({
+        where: { campaignId }, select: { status: true,
+          workspaceId: true, ownerId: true },
+      });
+      if (!full || full.workspaceId !== workspaceId ||
+          full.ownerId !== ownerId) {
+        return { status: 409, code: "FULL_RUN_NOT_FOUND" };
+      }
+      if (full.status !== requireFullRunStage) {
+        return { status: 409, code: "FULL_RUN_STAGE_CHANGED" };
+      }
     }
     const count = await tx.researchCampaignObservation.count({
       where: { campaignId },
