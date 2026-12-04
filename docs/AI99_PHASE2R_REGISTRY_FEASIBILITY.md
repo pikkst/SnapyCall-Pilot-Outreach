@@ -1033,3 +1033,143 @@ Submit a separate implementation PR with:
 - Exact-HEAD CI evidence.
 
 **Phase 3a is authorized. Phase 3b persistence/API, registry transport, live access, legal approval, provider execution, staging, merge and deployment remain HOLD.**
+
+
+---
+
+## 17. CTO amendment — USA primary market, all 50 states with progressive coverage
+
+**Decision accepted: 2026-12-04.** This section supersedes any earlier Estonia-first implementation priority in this report and its Phase 3a plan. Registry-first and global-adapter principles remain unchanged.
+
+### 17.1 Market and coverage decision
+
+- Primary commercial market: **United States**.
+- Required target coverage: **all 50 states**, delivered progressively.
+- The architecture must support state-specific registries and state-specific source capability, terms, access, pricing, rate limits, data fields and freshness.
+- This is not a requirement to launch 50 live adapters simultaneously.
+- DC and territories are not included in the initial 50-state acceptance target; model them as future jurisdictions without treating them as one of the 50 states.
+- Estonia becomes a secondary reference jurisdiction, not the first commercial-market adapter.
+- EU/UK remain later expansion targets; UK remains blocked by the unresolved data-licensing issue recorded in §16.
+
+### 17.2 US registry model
+
+There is no single state-level company register that provides authoritative coverage for all US entities. The system must model each issuing state agency/register independently.
+
+A registry identity is qualified by:
+
+`jurisdictionState + issuingRegisterCode + entityType + normalizedStateEntityIdentifier`
+
+Do not use EIN as the universal primary key. EIN is not guaranteed to be present in public state records, is not a substitute for the state entity identifier, and must not be inferred or collected from restricted/non-public sources.
+
+A legal entity may:
+- be formed in one state;
+- register as a foreign entity in one or more other states;
+- change status or name;
+- have multiple state registry records representing the same underlying legal entity.
+
+Therefore:
+- preserve each state registry identity independently;
+- model foreign qualification/registration as a separate registry record and an evidenced relationship;
+- never merge records solely by name, address, registered agent, website, EIN-like string or model confidence;
+- cross-state mapping requires explicit evidence and remains reviewable;
+- preserve source-specific status and effective dates.
+
+### 17.3 Role semantics
+
+State registry fields are heterogeneous. The adapter must preserve the exact source role and its source wording.
+
+Keep separate:
+- `REGISTERED_AGENT` — statutory service-of-process contact; not a director, owner or commercial buyer by implication;
+- `INCORPORATOR_OR_ORGANIZER` — formation filing role; not current management by implication;
+- `OFFICER` / `DIRECTOR` / `MANAGER` / `MEMBER` — only when explicitly supplied by the source, preserving source-specific meaning and effective dates;
+- `LEGAL_REPRESENTATIVE` — only when the jurisdiction's source explicitly supports this legal characterization; do not normalize every officer/agent into this role;
+- `COMMERCIAL_DECISION_MAKER` / `OPERATIONAL_DECISION_MAKER` — independently evidenced from the organization's own verified official sources.
+
+A person listed as registered agent, incorporator or organizer must never automatically become a qualified decision-maker.
+
+### 17.4 Fifty-state registry feasibility matrix
+
+Create and maintain a versioned matrix with one row per state (50 rows). For each state, identify and verify from official state sources:
+
+1. Issuing agency and official business-entity search URL.
+2. Entity types covered and excluded.
+3. Search methods and record retrieval methods.
+4. Public fields: entity ID, legal name, entity type, status, formation date, addresses.
+5. Person/role fields: registered agent, incorporator/organizer, officers, directors, managers, members, governors or equivalent.
+6. Whether filing images/documents are available and whether fees apply.
+7. Official bulk/open-data/API availability and exact access route.
+8. Authentication, registration, contract or subscription prerequisites.
+9. Published pricing, rate limits, concurrency limits and terms.
+10. Automated access restrictions, bot controls and prohibited uses.
+11. Update cadence, source timestamps and historical coverage.
+12. Personal-data exposure and reuse restrictions.
+13. Evidence URL, date checked, confidence and unresolved questions.
+
+Use third-party state-by-state inventories only as research indexes. Every material capability, price, term and access claim must be verified against the relevant official agency source before it is marked VERIFIED. Where the official source does not establish a fact, record UNKNOWN.
+
+### 17.5 Progressive coverage and adapter rollout
+
+Do not choose adapter rollout order from convenience or a generic ranking. Produce a documented prioritization proposal using:
+- target-customer demand and likely organization distribution;
+- official source data completeness for the roles needed;
+- lawful automated access and licence terms;
+- marginal integration and operating cost;
+- freshness and stability;
+- ability to obtain organization identity and useful management roles;
+- cross-state foreign-qualification complexity.
+
+Phase 3a must define the capability catalogue and contracts so all 50 state jurisdictions can be represented from day one. The first implemented state adapter is selected only after the 50-state feasibility matrix identifies a source with verified, lawful, testable access. Subsequent states are added incrementally behind the same adapter contract.
+
+Do not claim 50-state live coverage because all 50 states have a row in the capability catalogue. Distinguish:
+- `NOT_ASSESSED`
+- `DOCUMENTATION_VERIFIED`
+- `ACCESS_RESTRICTED`
+- `CONTRACT_REQUIRED`
+- `IMPLEMENTABLE`
+- `IMPLEMENTED`
+- `LIVE_VERIFIED`
+- `NOT_SUPPORTED`
+
+### 17.6 Supplementary US sources
+
+SEC EDGAR is a supplementary disclosure source for reporting entities, not a universal business registry and not a substitute for state formation/qualification records. It may be represented as a separate source family with its own entity identifiers and provenance.
+
+Do not use SEC CIK as a state registry identifier. Cross-source mappings require explicit evidence.
+
+Commercial registry aggregators are not authoritative primary sources for this phase. They may be considered later only through a separately approved source, licensing, accuracy and cost review.
+
+### 17.7 Revised Phase 3a implementation scope
+
+Phase 3a remains deterministic, offline and synthetic-fixture-only. Reorder it as follows:
+
+1. Jurisdiction primitives: US state code, issuing agency/register code, entity type and source capability state.
+2. Canonical state registry identity with unambiguous serialization and fixed test vectors.
+3. Registry capability catalogue supporting all 50 states and multiple source capability profiles.
+4. Normalized organization/registry record with field-level provenance, source-specific role labels and temporal validity.
+5. Cross-state foreign-qualification and identity-mapping contracts; collision outcomes remain reviewable.
+6. Role contracts separating registered agent, incorporator/organizer, source-defined officers/directors/managers/members, legal representative and commercial/operational decision-maker.
+7. Organization JSON-LD extraction from synthetic fixtures as a secondary website-evidence source.
+8. Mailbox classification and named-person email evidence gates using synthetic fixtures.
+9. Tests for 50-state capability catalogue completeness, unknown/unverified capabilities, cross-state collisions, foreign qualification, role confusion, stale evidence preservation and all prior §16.2 invariants.
+
+Do not implement 50 live adapters in Phase 3a. Do not fetch real registry records or use real personal data.
+
+### 17.8 Revised feasibility workplan
+
+The next source-feasibility work after Phase 3a must cover all 50 states, not only four illustrative states. The audit is documentation-only unless a separate authorization changes that boundary.
+
+The matrix must include all 50 states and be evidence-backed with official URLs. At minimum, identify which states offer:
+- official bulk/open data;
+- documented API or data subscription;
+- individual portal-only lookup;
+- paid document retrieval;
+- no verified automated access path;
+- unclear or contract-dependent access.
+
+Record state-specific exceptions and distinguish data availability from lawful automated reuse. Do not scrape portals or test live endpoints under this authorization.
+
+### 17.9 Explicit unchanged restrictions
+
+No live registry requests, scraping, bulk downloads, account or contract registration, API key creation, personal-data ingestion, registry transport, database/persistence/API, migrations, Candidate changes, provider execution, paid requests, campaigns, sending, staging, merge or deployment are authorized by this market-priority amendment.
+
+The Phase 3a offline implementation authorization remains in force with the US-first scope above. Any live state adapter or real personal-data processing requires separate CTO/Founder approval and legal/access review.
