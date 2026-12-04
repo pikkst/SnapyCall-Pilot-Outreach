@@ -23,7 +23,7 @@ import {
   UK_COMPANIES_HOUSE_REST,
 } from "../server/b2b/registry-capability-catalogue.ts";
 import { absentField, verifiedValue } from "../server/b2b/registry-field.ts";
-import { buildLegalRepresentativeRecord } from "../server/b2b/registry-record.ts";
+import { buildRegistryPersonRecord } from "../server/b2b/registry-record.ts";
 import { isSha256Hex } from "../server/b2b/registry-canonical.ts";
 import {
   EE_IDENTITY,
@@ -93,35 +93,48 @@ test("AI99 #3a slice7: legal evidence keeps the registered role verbatim", () =>
 
 test("AI99 #3a slice7: a register without rights wording is recorded, not filled in", () => {
   const fields = { ...fixtureRepresentative() };
-  delete fields.representativeVersion;
+  delete fields.personVersion;
   delete fields.evidenceDigest;
-  const noRights = buildLegalRepresentativeRecord({
+  const noRights = buildRegistryPersonRecord({
     ...fields,
     representationRights: absentField("representationRights", "NOT_SUPPORTED",
       fixtureProvenance("representationRights")),
   });
-  const { evidence } = legalEvidence({
-    representative: noRights,
-    capability: UK_COMPANIES_HOUSE_REST,
-  });
-  // The UK register publishes no rights wording; that is recorded as the
-  // channel's status rather than as an absence of restrictions.
+  const { evidence } = legalEvidence({ representative: noRights });
+  // A channel that publishes no rights wording is recorded as that status
+  // rather than as an absence of restrictions.
   assert.equal(evidence.representationRightsStatus, "NOT_SUPPORTED");
   assert.equal(evidence.representationRightsText, null);
 });
 
+test("AI99 #3a slice7: a role code is read in its own register's vocabulary only", () => {
+  // The fixture role code "JUHL" is Estonian. Presented against the UK
+  // register it classifies as UNKNOWN_ROLE, because role semantics belong to
+  // the register that published them and are never inherited by spelling.
+  assert.equal(
+    legalEvidence({ capability: UK_COMPANIES_HOUSE_REST }).reason,
+    "ROLE_NEVER_IMPLIES_AUTHORITY",
+  );
+  // The same code against its own register is accepted, and the derived
+  // category is carried alongside the verbatim code, never instead of it.
+  const { evidence } = legalEvidence();
+  assert.equal(evidence.registeredRoleCode, "JUHL");
+  assert.equal(evidence.roleCategory, "LEGAL_REPRESENTATIVE");
+  assert.ok(isSha256Hex(evidence.roleDigest));
+});
+
 test("AI99 #3a slice7: legal evidence needs an identified person and an exact role", () => {
   const fields = { ...fixtureRepresentative() };
-  delete fields.representativeVersion;
+  delete fields.personVersion;
   delete fields.evidenceDigest;
 
-  const nameless = buildLegalRepresentativeRecord({
+  const nameless = buildRegistryPersonRecord({
     ...fields,
     fullName: absentField("fullName", "UNAVAILABLE", fixtureProvenance("fullName")),
   });
   assert.equal(legalEvidence({ representative: nameless }).reason, "NO_IDENTIFIED_PERSON");
 
-  const roleless = buildLegalRepresentativeRecord({
+  const roleless = buildRegistryPersonRecord({
     ...fields,
     registeredRoleCode: absentField("registeredRoleCode", "UNAVAILABLE",
       fixtureProvenance("registeredRoleCode")),

@@ -74,11 +74,11 @@ test("AI99 #3a slice6: a complete synthetic payload parses into a verified recor
   assert.equal(record.retrieval.capabilityVersion, "ee-ariregister-open-data-capability-v1");
   assert.equal(record.retrieval.channel, "OPEN_DATA_BULK");
 
-  const representatives = currentItemsOr(record.legalRepresentatives, null);
+  const representatives = currentItemsOr(record.registeredPersons, null);
   assert.equal(representatives.length, 1);
   assert.equal(valueOr(representatives[0].fullName, null), "Fixture Esindaja");
   assert.equal(valueOr(representatives[0].registeredRoleCode, null), "JUHL");
-  assert.equal(record.legalRepresentatives.current.completeAsserted, true);
+  assert.equal(record.registeredPersons.current.completeAsserted, true);
 });
 
 test("AI99 #3a slice6: an absent key is UNAVAILABLE and a null key is VERIFIED_EMPTY", () => {
@@ -106,7 +106,7 @@ test("AI99 #3a slice6: a field the channel does not carry is NOT_SUPPORTED, what
   const { record } = parsed(payload({
     kaardile_kantud_isikud: [{ ...PERSON_ROW, email: "fixture.person@example.invalid" }],
   }));
-  const representative = currentItemsOr(record.legalRepresentatives, null)[0];
+  const representative = currentItemsOr(record.registeredPersons, null)[0];
   assert.equal(representative.registryPersonEmail.status, "NOT_SUPPORTED");
   assert.equal(representative.registryPersonEmail.value, null);
   // The personal identification number is withheld, with its restriction.
@@ -119,7 +119,7 @@ test("AI99 #3a slice6: a field the channel does not carry is NOT_SUPPORTED, what
   const sneaky = parsed(payload({
     kaardile_kantud_isikud: [{ ...PERSON_ROW, isikukood_registrikood: "00000000000" }],
   }));
-  const sneakyPerson = currentItemsOr(sneaky.record.legalRepresentatives, null)[0];
+  const sneakyPerson = currentItemsOr(sneaky.record.registeredPersons, null)[0];
   assert.equal(sneakyPerson.nationalIdentityCode.status, "WITHHELD");
   assert.equal(sneakyPerson.nationalIdentityCode.value, null);
 });
@@ -151,46 +151,46 @@ test("AI99 #3a slice6: an unusable person row drops completeness instead of lyin
       { eesnimi: null, nimi_arinimi: null, isiku_roll: "JUHL" },
     ],
   }));
-  const representatives = currentItemsOr(record.legalRepresentatives, null);
+  const representatives = currentItemsOr(record.registeredPersons, null);
   assert.equal(representatives.length, 1);
   // The register's card had two rows, so we cannot assert the set is complete.
-  assert.equal(record.legalRepresentatives.current.completeAsserted, false);
-  assert.deepEqual(rejectedFields, [{ field: "legalRepresentatives", code: "ROW_UNUSABLE" }]);
+  assert.equal(record.registeredPersons.current.completeAsserted, false);
+  assert.deepEqual(rejectedFields, [{ field: "registeredPersons", code: "ROW_UNUSABLE" }]);
 
   // A row with a name but no registered role is not representation evidence.
   const roleless = parsed(payload({
     kaardile_kantud_isikud: [{ eesnimi: "Fixture", nimi_arinimi: "Esindaja" }],
   }));
-  assert.equal(roleless.record.legalRepresentatives.current.status, "UNAVAILABLE");
-  assert.equal(currentItemsOr(roleless.record.legalRepresentatives, "FALLBACK"), "FALLBACK");
+  assert.equal(roleless.record.registeredPersons.current.status, "UNAVAILABLE");
+  assert.equal(currentItemsOr(roleless.record.registeredPersons, "FALLBACK"), "FALLBACK");
 });
 
 test("AI99 #3a slice6: an empty card is VERIFIED_EMPTY, a missing card is not", () => {
   const empty = parsed(payload({ kaardile_kantud_isikud: [] }));
-  assert.equal(empty.record.legalRepresentatives.current.status, "VERIFIED_EMPTY");
-  assert.deepEqual(currentItemsOr(empty.record.legalRepresentatives, null), []);
+  assert.equal(empty.record.registeredPersons.current.status, "VERIFIED_EMPTY");
+  assert.deepEqual(currentItemsOr(empty.record.registeredPersons, null), []);
 
   const raw = payload();
   delete raw.kaardile_kantud_isikud;
   const absent = parsed(raw);
-  assert.equal(absent.record.legalRepresentatives.current.status, "UNAVAILABLE");
-  assert.equal(currentItemsOr(absent.record.legalRepresentatives, "FALLBACK"), "FALLBACK");
+  assert.equal(absent.record.registeredPersons.current.status, "UNAVAILABLE");
+  assert.equal(currentItemsOr(absent.record.registeredPersons, "FALLBACK"), "FALLBACK");
 
   const notAList = parsed(payload({ kaardile_kantud_isikud: { eesnimi: "Fixture" } }));
-  assert.equal(notAList.record.legalRepresentatives.current.status, "UNAVAILABLE");
-  assert.deepEqual(notAList.rejectedFields, [{ field: "legalRepresentatives", code: "VALUE_UNUSABLE" }]);
+  assert.equal(notAList.record.registeredPersons.current.status, "UNAVAILABLE");
+  assert.deepEqual(notAList.rejectedFields, [{ field: "registeredPersons", code: "VALUE_UNUSABLE" }]);
 });
 
 test("AI99 #3a slice6: too many person rows are refused, not truncated", () => {
   const rows = new Array(MAX_PERSON_ROWS + 1).fill(null).map(() => ({ ...PERSON_ROW }));
   const { record, rejectedFields } = parsed(payload({ kaardile_kantud_isikud: rows }));
-  assert.equal(record.legalRepresentatives.current.status, "UNAVAILABLE");
-  assert.deepEqual(rejectedFields, [{ field: "legalRepresentatives", code: "TOO_MANY_ROWS" }]);
+  assert.equal(record.registeredPersons.current.status, "UNAVAILABLE");
+  assert.deepEqual(rejectedFields, [{ field: "registeredPersons", code: "TOO_MANY_ROWS" }]);
   // At the bound it parses, so the limit is a bound and not an off-by-one.
   const atBound = parsed(payload({
     kaardile_kantud_isikud: new Array(MAX_PERSON_ROWS).fill(null).map(() => ({ ...PERSON_ROW })),
   }));
-  assert.equal(currentItemsOr(atBound.record.legalRepresentatives, null).length, MAX_PERSON_ROWS);
+  assert.equal(currentItemsOr(atBound.record.registeredPersons, null).length, MAX_PERSON_ROWS);
 });
 
 test("AI99 #3a slice6: representation rights are kept verbatim and never structured by guess", () => {
@@ -201,7 +201,7 @@ test("AI99 #3a slice6: representation rights are kept verbatim and never structu
       esindusoiguse_eritingimused: "Transactions above a fixture threshold need two signatures.",
     }],
   }));
-  const rights = valueOr(currentItemsOr(record.legalRepresentatives, null)[0].representationRights, null);
+  const rights = valueOr(currentItemsOr(record.registeredPersons, null)[0].representationRights, null);
   assert.equal(rights.normalRuleText, "All board members represent the organization jointly.");
   assert.equal(rights.specialConditionsText, "Transactions above a fixture threshold need two signatures.");
   // "Jointly" in free text is not turned into a structured false flag.
@@ -215,7 +215,7 @@ test("AI99 #3a slice6: representation rights are kept verbatim and never structu
       isiku_roll_tekstina: "Board member",
     }],
   }));
-  const quiet = currentItemsOr(silent.record.legalRepresentatives, null)[0];
+  const quiet = currentItemsOr(silent.record.registeredPersons, null)[0];
   assert.equal(quiet.representationRights.status, "UNAVAILABLE");
   assert.equal(quiet.representationRights.value, null);
 });
@@ -288,7 +288,7 @@ test("AI99 #3a slice6: limitations of a parsed record are reported, not hidden",
   assert.equal(limitations.get("declaredWebsite"), "UNAVAILABLE");
   // And the ones the register answered are not limitations.
   assert.equal(limitations.has("organizationName"), false);
-  assert.equal(limitations.has("legalRepresentatives"), false);
+  assert.equal(limitations.has("registeredPersons"), false);
 });
 
 test("AI99 #3a slice6: two parses of one payload agree, and a changed payload does not", () => {

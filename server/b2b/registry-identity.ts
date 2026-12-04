@@ -1,62 +1,98 @@
-// Slice 2 — canonical registry identity normalization.
+// Canonical registry identity normalization — US-first revision.
 //
-// Accepted architecture §12.2: the primary organization identity is a
-// jurisdiction-qualified registry identity, not a website host. A registry
-// identifier is unique only within its issuing register and jurisdiction.
+// Accepted architecture §17.2 / proposal §13.2: a US registry identity is
 //
-// Normalization is per register, and every rule below is traceable to the
-// operator documentation read in Phase 2R. Where the documentation does not pin
-// a rule, this module FAILS CLOSED rather than guessing a format:
+//   state + issuing register/agency code + entity type + state-issued identifier
 //
-//   EE_ARIREGISTER        digits only; leading zeros stripped, because the
-//                         official REST path parameter `registryCode` is typed
-//                         as an integer, so "00012345" and "12345" denote the
-//                         same entity. Length is NOT pinned: the documentation
-//                         read does not state one, so a bounded 4-12 digits is
-//                         accepted and no length is invented.
-//   UK_COMPANIES_HOUSE    uppercase, exactly 8 alphanumeric characters, which is
-//                         the form the register itself returns in
-//                         `company_number`. A shorter input is REJECTED rather
-//                         than zero-padded: the documentation read does not
-//                         state a padding rule, and inventing one could map two
-//                         different inputs onto one identity.
-//   US_SEC_EDGAR          digits only, left-padded to 10, because the official
-//                         submissions path is documented as
-//                         `CIK##########.json` — a 10-digit zero-padded CIK.
-//   EU_BRIS               NOT SUPPORTED for identity: no machine interface is
-//                         documented, so no identifier can be retrieved from it.
+// which is the same four-part tuple the earlier revision used, with the
+// jurisdiction now carrying the subdivision ("US-CA"). Country-only
+// jurisdictions are untouched, so every Estonian and UK identity digest is
+// byte-identical to the previous revision; the fixed vectors for them are
+// unchanged and are asserted in the tests.
 //
-// Changing any rule above requires a new normalizationPolicyVersion, so a
-// silent rule change is detectable in persisted records later.
+// DELIBERATE BREAKING CHANGE, recorded rather than silent:
+//   `US_SEC_EDGAR` is no longer an identity-bearing register. A SEC CIK is a
+//   disclosure-filer identifier, not a state-issued business registry
+//   identifier, so the previous US identity semantics were wrong. EDGAR now
+//   lives in the supplementary-disclosure namespace below, with its own digest
+//   domain, and `normalizeRegistryIdentity` refuses it. Any CIK-derived
+//   organizationRegistryKey produced by the previous revision is void; nothing
+//   persisted it, because this layer has no persistence.
+//   The normalization policy version is bumped to v2 to mark this.
+//
+// EIN is likewise not an identity: it is a federal tax identifier, is not
+// guaranteed to appear in public state records, and must never be used as a
+// primary key or as a cross-state merge key.
+//
+// Per-register normalization rules are only as strong as the documentation
+// behind them. For the 50 state registers NO official identifier format has
+// been verified yet, so normalization is deliberately minimal: case and
+// surrounding whitespace only. In particular leading zeros are NOT stripped and
+// separators are NOT removed, because we do not know whether they are
+// significant in any given state. Two inputs that differ in punctuation stay
+// two identities, which a human can reconcile; silently merging them could not
+// be undone.
 //
 // This module performs no I/O and holds no state.
 import { canonicalDigest, comparableText } from "./registry-canonical.ts";
+import {
+  type UsStateCode,
+  US_STATE_REGISTER_CODES,
+  isJurisdictionCode,
+  isUsStateCode,
+  usStateJurisdictionCode,
+  usStateOfRegisterCode,
+} from "./registry-jurisdiction.ts";
 
 /** The exact version label of the accepted identity tuple, used as the digest domain. */
 export const REGISTRY_IDENTITY_DOMAIN = "b2b-registry-identity-v1";
-export const IDENTITY_NORMALIZATION_POLICY_VERSION = "b2b-registry-normalization-v1";
+/** v2: US state registers added; SEC EDGAR removed from identity. See the header. */
+export const IDENTITY_NORMALIZATION_POLICY_VERSION = "b2b-registry-normalization-v2";
 
-export const SUPPORTED_REGISTER_CODES = Object.freeze([
+/** National registers that can issue an organization identity. */
+export const NATIONAL_REGISTER_CODES = Object.freeze([
   "EE_ARIREGISTER",
   "UK_COMPANIES_HOUSE",
-  "US_SEC_EDGAR",
 ] as const);
 
-export type SupportedRegisterCode = (typeof SUPPORTED_REGISTER_CODES)[number];
+export type NationalRegisterCode = (typeof NATIONAL_REGISTER_CODES)[number];
 
-/** Registers known to exist but with no retrievable identifier for us. */
-export const UNSUPPORTED_IDENTITY_REGISTER_CODES = Object.freeze([
-  "EU_BRIS",
-] as const);
+/**
+ * Registers known to exist that cannot supply an organization identity to us,
+ * each with the reason. Listing them keeps the refusal explicit instead of
+ * leaving a caller to wonder why its register is unknown.
+ */
+export const NON_IDENTITY_REGISTER_CODES: readonly { readonly code: string; readonly reason: string }[] =
+  Object.freeze([
+    Object.freeze({
+      code: "EU_BRIS",
+      reason: "A search layer over national registers with no documented machine interface.",
+    }),
+    Object.freeze({
+      code: "US_SEC_EDGAR",
+      reason: "A disclosure and filing system; a CIK is not a state-issued business registry identifier.",
+    }),
+    Object.freeze({
+      code: "US_IRS_EIN",
+      reason: "A federal tax identifier; never a state registry identity or a cross-state merge key.",
+    }),
+  ]);
 
-const REGISTER_JURISDICTION: Readonly<Record<SupportedRegisterCode, string>> = Object.freeze({
+const NATIONAL_REGISTER_JURISDICTION: Readonly<Record<NationalRegisterCode, string>> = Object.freeze({
   EE_ARIREGISTER: "EE",
   UK_COMPANIES_HOUSE: "GB",
-  US_SEC_EDGAR: "US",
 });
 
+/** Every register code that may supply an identity: the 50 states plus nationals. */
+export const IDENTITY_REGISTER_CODES: readonly string[] = Object.freeze([
+  ...US_STATE_REGISTER_CODES,
+  ...NATIONAL_REGISTER_CODES,
+]);
+
 export interface NormalizedRegistryIdentifier {
+  /** ISO 3166-2 style: "EE", "GB", "US-CA". State-qualified for US records. */
   readonly jurisdiction: string;
+  /** The issuing register/agency slot, a separate axis from the jurisdiction. */
   readonly registerCode: string;
   readonly entityType: string;
   /** Exactly as the register issued it, never reformatted. */
@@ -67,6 +103,7 @@ export interface NormalizedRegistryIdentifier {
 
 export type IdentityNormalizationFailure =
   | "REGISTER_NOT_SUPPORTED"
+  | "REGISTER_NOT_IDENTITY_BEARING"
   | "JURISDICTION_MISMATCH"
   | "IDENTIFIER_UNUSABLE"
   | "ENTITY_TYPE_UNUSABLE";
@@ -75,9 +112,26 @@ export type IdentityNormalizationResult =
   | { readonly ok: true; readonly identity: NormalizedRegistryIdentifier; readonly registryKey: string }
   | { readonly ok: false; readonly reason: IdentityNormalizationFailure };
 
-export function isSupportedRegisterCode(value: unknown): value is SupportedRegisterCode {
+export function isIdentityRegisterCode(value: unknown): value is string {
+  return typeof value === "string" && IDENTITY_REGISTER_CODES.includes(value);
+}
+
+export function isNationalRegisterCode(value: unknown): value is NationalRegisterCode {
   return typeof value === "string" &&
-    (SUPPORTED_REGISTER_CODES as readonly string[]).includes(value);
+    (NATIONAL_REGISTER_CODES as readonly string[]).includes(value);
+}
+
+/** A register we know about but that cannot carry an identity, with its reason. */
+export function nonIdentityRegisterReason(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  return NON_IDENTITY_REGISTER_CODES.find(entry => entry.code === value)?.reason ?? null;
+}
+
+/** The jurisdiction a register code issues for, or null if it issues none. */
+export function jurisdictionOfRegisterCode(registerCode: unknown): string | null {
+  if (isNationalRegisterCode(registerCode)) return NATIONAL_REGISTER_JURISDICTION[registerCode];
+  const state = usStateOfRegisterCode(registerCode);
+  return state === null ? null : usStateJurisdictionCode(state);
 }
 
 /**
@@ -101,8 +155,29 @@ function digitsOnly(value: string): string | null {
   return /^\d{1,32}$/.test(compact) ? compact : null;
 }
 
+/**
+ * A federal EIN shape, "##-#######". Recognized only so it can be REFUSED as a
+ * registry identity; it is never normalized into one.
+ */
+export function looksLikeEin(value: unknown): boolean {
+  return typeof value === "string" && /^\s*\d{2}-\d{7}\s*$/.test(value);
+}
+
+function normalizeStateIdentifier(sourceIdentifier: string): string | null {
+  // Minimal by design: no state's official identifier format has been verified,
+  // so nothing is stripped, padded or re-shaped. Case folding and whitespace
+  // collapsing are the only transformations we can justify.
+  const text = comparableText(sourceIdentifier, 48);
+  if (text === null) return null;
+  const upper = text.toLocaleUpperCase("en-US").replace(/\s+/g, " ").trim();
+  if (!/^[A-Z0-9][A-Z0-9 .\-/]{0,47}$/.test(upper)) return null;
+  // An EIN is not a state entity identifier, whichever field it arrives in.
+  if (looksLikeEin(upper)) return null;
+  return upper;
+}
+
 function normalizeIdentifier(
-  registerCode: SupportedRegisterCode,
+  registerCode: string,
   sourceIdentifier: string,
 ): string | null {
   if (registerCode === "EE_ARIREGISTER") {
@@ -118,11 +193,8 @@ function normalizeIdentifier(
     // Exactly the 8-character form the register returns. No padding is invented.
     return /^[A-Z0-9]{8}$/.test(compact) && /\d/.test(compact) ? compact : null;
   }
-  // US_SEC_EDGAR: documented path shape is a 10-digit zero-padded CIK.
-  const digits = digitsOnly(sourceIdentifier);
-  if (digits === null || digits.length > 10) return null;
-  const trimmed = digits.replace(/^0+/, "");
-  return trimmed.length >= 1 ? trimmed.padStart(10, "0") : null;
+  // A US state register: no verified format, so the conservative rule applies.
+  return usStateOfRegisterCode(registerCode) === null ? null : normalizeStateIdentifier(sourceIdentifier);
 }
 
 /**
@@ -131,7 +203,10 @@ function normalizeIdentifier(
  *     [jurisdiction, registerCode, entityType, normalizedIdentifier]))
  *
  * Each part is length-prefixed by the canonical encoder, so no combination of
- * field contents can collide with a different combination.
+ * field contents can collide with a different combination. The jurisdiction is
+ * state-qualified for US records, so one identifier reused by two states is two
+ * identities, and the issuing register is its own part, so two registers within
+ * one state are also distinct.
  */
 export function organizationRegistryKey(identity: {
   readonly jurisdiction: string;
@@ -140,7 +215,7 @@ export function organizationRegistryKey(identity: {
   readonly normalizedIdentifier: string;
 }): string {
   const { jurisdiction, registerCode, entityType, normalizedIdentifier } = identity;
-  if (!/^[A-Z]{2}$/.test(jurisdiction) ||
+  if (!isJurisdictionCode(jurisdiction) ||
       !/^[A-Z][A-Z0-9_]{2,47}$/.test(registerCode) ||
       typeof entityType !== "string" || entityType.length < 1 || entityType.length > 32 ||
       typeof normalizedIdentifier !== "string" ||
@@ -158,29 +233,31 @@ export function normalizeRegistryIdentity(input: {
   readonly entityType: string;
   readonly sourceIdentifier: string;
 }): IdentityNormalizationResult {
-  if (!isSupportedRegisterCode(input?.registerCode)) {
-    return Object.freeze({ ok: false as const, reason: "REGISTER_NOT_SUPPORTED" as const });
+  const fail = (reason: IdentityNormalizationFailure): IdentityNormalizationResult =>
+    Object.freeze({ ok: false as const, reason });
+
+  const registerCode = input?.registerCode;
+  if (!isIdentityRegisterCode(registerCode)) {
+    // A register we know cannot carry an identity gets the specific reason, so
+    // "EDGAR is not a state register" is distinguishable from "unknown code".
+    return fail(nonIdentityRegisterReason(registerCode) === null
+      ? "REGISTER_NOT_SUPPORTED"
+      : "REGISTER_NOT_IDENTITY_BEARING");
   }
-  const registerCode = input.registerCode;
-  const jurisdiction = REGISTER_JURISDICTION[registerCode];
+  const jurisdiction = jurisdictionOfRegisterCode(registerCode);
+  if (jurisdiction === null) return fail("REGISTER_NOT_SUPPORTED");
   if (input.jurisdiction !== undefined && input.jurisdiction !== jurisdiction) {
     // A caller asserting a different jurisdiction for a known register is a bug,
     // not something to silently correct.
-    return Object.freeze({ ok: false as const, reason: "JURISDICTION_MISMATCH" as const });
+    return fail("JURISDICTION_MISMATCH");
   }
   const entityType = normalizeEntityType(input.entityType);
-  if (entityType === null) {
-    return Object.freeze({ ok: false as const, reason: "ENTITY_TYPE_UNUSABLE" as const });
-  }
-  const source = typeof input.sourceIdentifier === "string"
-    ? input.sourceIdentifier.trim() : "";
-  if (!source || source.length > 64) {
-    return Object.freeze({ ok: false as const, reason: "IDENTIFIER_UNUSABLE" as const });
-  }
+  if (entityType === null) return fail("ENTITY_TYPE_UNUSABLE");
+  const source = typeof input.sourceIdentifier === "string" ? input.sourceIdentifier.trim() : "";
+  if (!source || source.length > 64) return fail("IDENTIFIER_UNUSABLE");
   const normalizedIdentifier = normalizeIdentifier(registerCode, source);
-  if (normalizedIdentifier === null) {
-    return Object.freeze({ ok: false as const, reason: "IDENTIFIER_UNUSABLE" as const });
-  }
+  if (normalizedIdentifier === null) return fail("IDENTIFIER_UNUSABLE");
+
   const identity: NormalizedRegistryIdentifier = Object.freeze({
     jurisdiction,
     registerCode,
@@ -194,6 +271,94 @@ export function normalizeRegistryIdentity(input: {
     identity,
     registryKey: organizationRegistryKey(identity),
   });
+}
+
+/** Convenience for the US path: the state's register slot and jurisdiction. */
+export function normalizeUsStateIdentity(input: {
+  readonly state: UsStateCode;
+  readonly entityType: string;
+  readonly sourceIdentifier: string;
+}): IdentityNormalizationResult {
+  if (!isUsStateCode(input?.state)) {
+    return Object.freeze({ ok: false as const, reason: "REGISTER_NOT_SUPPORTED" as const });
+  }
+  return normalizeRegistryIdentity({
+    registerCode: `US_${input.state}_STATE_REGISTER`,
+    entityType: input.entityType,
+    sourceIdentifier: input.sourceIdentifier,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Supplementary, non-identity references
+// ---------------------------------------------------------------------------
+
+export const SUPPLEMENTARY_REFERENCE_DOMAIN = "b2b.registry.supplementary-reference";
+
+export const SUPPLEMENTARY_REFERENCE_KINDS = Object.freeze([
+  "SEC_CIK",
+  "FEDERAL_EIN",
+] as const);
+
+export type SupplementaryReferenceKind = (typeof SUPPLEMENTARY_REFERENCE_KINDS)[number];
+
+/**
+ * A reference to an organization in a source that cannot establish its
+ * identity. It deliberately has NO registry key and no path to one: relating it
+ * to a state registry record is a mapping question that requires explicit
+ * evidence.
+ */
+export interface SupplementaryOrganizationReference {
+  readonly kind: SupplementaryReferenceKind;
+  readonly normalizedValue: string;
+  readonly sourceValue: string;
+  readonly referenceDigest: string;
+  /** Always false. Present so the rule is readable at the use site. */
+  readonly mayEstablishRegistryIdentity: false;
+}
+
+/**
+ * Build a supplementary reference. A CIK is normalized to the documented
+ * ten-digit zero-padded form; an EIN keeps its two-dash-seven shape. Neither
+ * yields an organizationRegistryKey.
+ */
+export function supplementaryOrganizationReference(input: {
+  readonly kind: SupplementaryReferenceKind;
+  readonly value: string;
+}): SupplementaryOrganizationReference | null {
+  if (!(SUPPLEMENTARY_REFERENCE_KINDS as readonly string[]).includes(input?.kind)) return null;
+  const source = comparableText(input.value, 32);
+  if (source === null) return null;
+  let normalizedValue: string | null = null;
+  if (input.kind === "SEC_CIK") {
+    const digits = digitsOnly(source);
+    if (digits === null || digits.length > 10) return null;
+    const trimmed = digits.replace(/^0+/, "");
+    normalizedValue = trimmed.length >= 1 ? trimmed.padStart(10, "0") : null;
+  } else {
+    const compact = source.replace(/\s+/g, "");
+    normalizedValue = /^\d{2}-?\d{7}$/.test(compact)
+      ? `${compact.replace(/-/g, "").slice(0, 2)}-${compact.replace(/-/g, "").slice(2)}`
+      : null;
+  }
+  if (normalizedValue === null) return null;
+  return Object.freeze({
+    kind: input.kind,
+    normalizedValue,
+    sourceValue: source,
+    referenceDigest: canonicalDigest(SUPPLEMENTARY_REFERENCE_DOMAIN, [
+      input.kind, normalizedValue,
+    ]),
+    mayEstablishRegistryIdentity: false as const,
+  });
+}
+
+/**
+ * Constant false: neither a CIK nor an EIN may be used as a state registry
+ * identifier. Exists so the prohibition is testable rather than documented.
+ */
+export function mayUseSupplementaryReferenceAsRegistryIdentifier(): false {
+  return false;
 }
 
 /**

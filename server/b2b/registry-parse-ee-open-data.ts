@@ -4,11 +4,29 @@
 // There is no fetch, no file read and no path argument anywhere in this module,
 // so it cannot acquire data of its own.
 //
-// Estonia is the reference implementation because the open-data channel is the
-// one path Phase 2R established as permitted for automated use without a
-// contract. No parser is implemented for the UK register: its API data-reuse
-// rights, including officer personal data, are unresolved (§16.1 item 1), and a
-// parser would be the first step of blocked work.
+// Estonia is a SECONDARY REFERENCE jurisdiction, not the model for the generic
+// contract. Under the accepted USA-first architecture the fifty state registers
+// are the primary market; this parser exists because the Estonian open-data
+// channel is the one path Phase 2R established as permitted for automated use
+// without a contract, which makes it the only shape we can exercise the
+// generic contracts against offline.
+//
+// Two consequences follow, and both are deliberate:
+//
+//   - Nothing in this file defines the generic contract. The record, field,
+//     person-role and identity contracts are jurisdiction-neutral and live in
+//     their own modules; this parser maps one register's field names onto them
+//     and adds no field of its own.
+//   - Its role vocabulary is Estonian. "JUHL" is classified through the
+//     explicit per-register table in `registry-person-role.ts`, keyed by
+//     register code, so an identically spelled code from some other register
+//     would classify as UNKNOWN_ROLE rather than inheriting Estonian meaning.
+//
+// No parser is implemented for the UK register: its API data-reuse rights,
+// including officer personal data, are unresolved (§16.1 item 1), and a parser
+// would be the first step of blocked work. No parser is implemented for any US
+// state: all fifty catalogue rows are NOT_ASSESSED, and writing a parser for an
+// unverified source would be inventing its shape.
 //
 // Three parsing rules carry the "never invent an answer" requirement, and the
 // distinction between them is the whole point:
@@ -41,14 +59,14 @@ import {
 } from "./registry-capability.ts";
 import { normalizeRegistryIdentity } from "./registry-identity.ts";
 import {
-  type LegalRepresentativeRecord,
+  type RegistryPersonRecord,
   type NormalizedRegistryRecord,
   boundedCodedValue,
   boundedPostalAddress,
-  buildLegalRepresentativeRecord,
+  buildRegistryPersonRecord,
   buildNormalizedRegistryRecord,
   serializeCodedValue,
-  serializeLegalRepresentative,
+  serializeRegistryPerson,
   serializeNameElements,
   serializePostalAddress,
   serializeRepresentationRights,
@@ -161,7 +179,7 @@ function parsePersonRow(
   row: unknown,
   capability: RegistryCapability,
   provenanceFor: (fieldKey: string, restricted: boolean) => ProvenanceInput,
-): LegalRepresentativeRecord | null {
+): RegistryPersonRecord | null {
   if (!row || typeof row !== "object") return null;
   const raw = row as RawRecord;
   const given = comparableText(raw.eesnimi, 120);
@@ -197,7 +215,7 @@ function parsePersonRow(
   const specialConditions = comparableText(raw.esindusoiguse_eritingimused, 400);
   const rightsObserved = normalRule !== null || specialConditions !== null;
 
-  return buildLegalRepresentativeRecord({
+  return buildRegistryPersonRecord({
     fullName: verifiedValue("fullName", fullName, serializeText, provenanceFor("fullName", false)),
     nameElements: verifiedValue("nameElements", { given, family },
       serializeNameElements, provenanceFor("nameElements", false)),
@@ -311,23 +329,23 @@ export const parseEeOpenDataOrganization: RegistryRecordParser = (
   const personRows = raw.kaardile_kantud_isikud;
   let representatives;
   if (!hasKey(raw, "kaardile_kantud_isikud")) {
-    representatives = absentCollection<LegalRepresentativeRecord>(
-      "legalRepresentatives", "UNAVAILABLE", provenanceFor("legalRepresentatives", false),
+    representatives = absentCollection<RegistryPersonRecord>(
+      "registeredPersons", "UNAVAILABLE", provenanceFor("registeredPersons", false),
     );
   } else if (!Array.isArray(personRows)) {
-    rejections.push(Object.freeze({ field: "legalRepresentatives", code: "VALUE_UNUSABLE" as const }));
-    representatives = absentCollection<LegalRepresentativeRecord>(
-      "legalRepresentatives", "UNAVAILABLE", provenanceFor("legalRepresentatives", false),
+    rejections.push(Object.freeze({ field: "registeredPersons", code: "VALUE_UNUSABLE" as const }));
+    representatives = absentCollection<RegistryPersonRecord>(
+      "registeredPersons", "UNAVAILABLE", provenanceFor("registeredPersons", false),
     );
   } else if (personRows.length > MAX_PERSON_ROWS) {
     // Truncating would silently misreport the registry card, so the collection
     // is unanswered instead.
-    rejections.push(Object.freeze({ field: "legalRepresentatives", code: "TOO_MANY_ROWS" as const }));
-    representatives = absentCollection<LegalRepresentativeRecord>(
-      "legalRepresentatives", "UNAVAILABLE", provenanceFor("legalRepresentatives", false),
+    rejections.push(Object.freeze({ field: "registeredPersons", code: "TOO_MANY_ROWS" as const }));
+    representatives = absentCollection<RegistryPersonRecord>(
+      "registeredPersons", "UNAVAILABLE", provenanceFor("registeredPersons", false),
     );
   } else {
-    const parsed: LegalRepresentativeRecord[] = [];
+    const parsed: RegistryPersonRecord[] = [];
     let dropped = 0;
     for (const row of personRows) {
       const person = parsePersonRow(row, capability, provenanceFor);
@@ -335,18 +353,18 @@ export const parseEeOpenDataOrganization: RegistryRecordParser = (
       else parsed.push(person);
     }
     if (dropped > 0) {
-      rejections.push(Object.freeze({ field: "legalRepresentatives", code: "ROW_UNUSABLE" as const }));
+      rejections.push(Object.freeze({ field: "registeredPersons", code: "ROW_UNUSABLE" as const }));
     }
     representatives = parsed.length === 0
       ? (dropped > 0
           // Rows existed but none was usable: that is not an empty registry card.
-          ? absentCollection<LegalRepresentativeRecord>(
-              "legalRepresentatives", "UNAVAILABLE", provenanceFor("legalRepresentatives", false))
-          : emptyCollection<LegalRepresentativeRecord>(
-              "legalRepresentatives", provenanceFor("legalRepresentatives", false),
+          ? absentCollection<RegistryPersonRecord>(
+              "registeredPersons", "UNAVAILABLE", provenanceFor("registeredPersons", false))
+          : emptyCollection<RegistryPersonRecord>(
+              "registeredPersons", provenanceFor("registeredPersons", false),
               { completeAsserted: true }))
-      : verifiedCollection("legalRepresentatives", parsed, serializeLegalRepresentative,
-          provenanceFor("legalRepresentatives", false),
+      : verifiedCollection("registeredPersons", parsed, serializeRegistryPerson,
+          provenanceFor("registeredPersons", false),
           // Completeness is asserted only when every row was usable.
           { completeAsserted: dropped === 0 });
   }
@@ -430,7 +448,7 @@ export const parseEeOpenDataOrganization: RegistryRecordParser = (
     declaredWebsite: observeField("declaredWebsite", observeScalar(
       ctx, "declaredWebsite", "declaredWebsite", "sidevahend_www", parseText(2048), serializeText,
     )),
-    legalRepresentatives: observeCollection("legalRepresentatives", representatives),
+    registeredPersons: observeCollection("registeredPersons", representatives),
     retrieval: {
       channel: capability.channel,
       sourceLocator: retrieval.sourceLocator,

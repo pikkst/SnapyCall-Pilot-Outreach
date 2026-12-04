@@ -14,6 +14,17 @@
 //   - Collision signals (a shared host, a similar name, a shared address)
 //     classify to REVIEW_REQUIRED and nothing stronger. A single host routinely
 //     serves several legal entities and a shared office address is ordinary.
+//   - The US-specific signals are the same strength and no more. A commercial
+//     registered agent serves tens of thousands of unrelated companies, one
+//     person organizes many LLCs, and an EIN-shaped string observed somewhere
+//     is not an issued-identifier observation. None of them can merge
+//     anything, and `looksLikeEin` is refused as a statutory identifier
+//     outright: an EIN is federal, is not issued by any state register, and is
+//     explicitly not a cross-state merge key.
+//   - Formation in one state and foreign qualification in another are TWO
+//     registrations with two distinct identities. They are related by an
+//     explicit, evidence-backed relationship record that retains both keys;
+//     there is no outcome in this module that collapses them into one.
 //
 // This module performs no I/O and holds no state.
 import {
@@ -22,6 +33,7 @@ import {
   isCanonicalInstant,
   isSha256Hex,
 } from "./registry-canonical.ts";
+import { looksLikeEin } from "./registry-identity.ts";
 
 export const IDENTITY_MAPPING_VERSION = "b2b-registry-identity-mapping-v1";
 
@@ -114,6 +126,12 @@ export function buildRegistryIdentityMapping(
     if (statutoryIdentifier === null) {
       throw new TypeError("A shared-statutory-identifier mapping must name the identifier");
     }
+    if (looksLikeEin(statutoryIdentifier)) {
+      // A federal EIN is not issued by any state register and is explicitly not
+      // a cross-state merge key. Two companies' records carrying the same
+      // EIN-shaped string is a review signal, not a mapping.
+      throw new TypeError("A federal EIN is not an admissible statutory mapping identifier");
+    }
   } else if (statutoryIdentifier !== null) {
     throw new TypeError("A statutory identifier belongs only to a shared-identifier mapping");
   }
@@ -185,6 +203,11 @@ export const COLLISION_SIGNAL_CODES = Object.freeze([
   "SIMILAR_COMPARABLE_NAME",
   "SHARED_POSTAL_ADDRESS",
   "SHARED_ORGANIZATION_EMAIL",
+  // US state-register signals. Each is review-only, for the reasons in the
+  // module header: none of them identifies an organization.
+  "SHARED_REGISTERED_AGENT",
+  "SHARED_ORGANIZER",
+  "SHARED_EIN_LIKE_STRING",
 ] as const);
 
 export type CollisionSignalCode = (typeof COLLISION_SIGNAL_CODES)[number];
@@ -274,6 +297,178 @@ export function classifyIdentityCollision(
 /** True only where the two records may be treated as one organization. */
 export function mayTreatAsOneOrganization(classification: CollisionClassification): boolean {
   return classification.outcome === "SAME_ORGANIZATION";
+}
+
+// ---------------------------------------------------------------------------
+// Cross-state registration relationships
+// ---------------------------------------------------------------------------
+
+/**
+ * How two state registrations of the same business relate.
+ *
+ * A company formed in Delaware and qualified to do business in California has
+ * two registrations, two state-issued identifiers and two identities. The
+ * relationship is a fact about them, not a reason to have one record:
+ *
+ * FOREIGN_QUALIFICATION — the second state registered the entity as a foreign
+ *   entity qualified to transact business there.
+ * DOMESTIC_FORMATION_REFERENCE — the second state's record names the state of
+ *   formation and that state's identifier.
+ * SUCCESSOR_REGISTRATION — a conversion, domestication or redomestication
+ *   recorded by a register.
+ */
+export const STATE_REGISTRATION_RELATIONSHIPS = Object.freeze([
+  "FOREIGN_QUALIFICATION",
+  "DOMESTIC_FORMATION_REFERENCE",
+  "SUCCESSOR_REGISTRATION",
+] as const);
+
+export type StateRegistrationRelationship =
+  (typeof STATE_REGISTRATION_RELATIONSHIPS)[number];
+
+export function isStateRegistrationRelationship(
+  value: unknown,
+): value is StateRegistrationRelationship {
+  return typeof value === "string" &&
+    (STATE_REGISTRATION_RELATIONSHIPS as readonly string[]).includes(value);
+}
+
+export const REGISTRATION_RELATIONSHIP_DIGEST_DOMAIN = "b2b.registry.registration-relationship";
+
+/**
+ * A directed, evidence-backed relationship between two registrations.
+ *
+ * Both registry keys are retained and labelled by role, and there is no member
+ * on this record that could express a merge, a preferred record or a canonical
+ * identity. `mayTreatAsOneOrganization` is not consulted here and never
+ * returns true for a relationship: a relationship is strictly weaker than
+ * identity.
+ */
+export interface RegistrationRelationship {
+  readonly relationshipVersion: typeof IDENTITY_MAPPING_VERSION;
+  readonly relationship: StateRegistrationRelationship;
+  /** The register whose record states the relationship. */
+  readonly statingOrganizationRegistryKey: string;
+  readonly statingJurisdiction: string;
+  /** The registration it points at. Never rewritten or absorbed. */
+  readonly relatedOrganizationRegistryKey: string;
+  readonly relatedJurisdiction: string;
+  /** Only a register's own statement or an attributable human review. */
+  readonly evidenceKind: Extract<
+    MappingEvidenceKind, "REGISTER_DECLARED_CROSS_REFERENCE" | "HUMAN_REVIEWED"
+  >;
+  readonly sourceLocator: string;
+  readonly reviewedBy: string | null;
+  readonly reviewNote: string | null;
+  readonly observedAt: string;
+  readonly evidenceDigest: string;
+}
+
+/**
+ * Build a cross-state registration relationship.
+ *
+ * SHARED_STATUTORY_IDENTIFIER is not admissible here: a foreign qualification
+ * is a thing a register states, not something derivable from two records that
+ * share a number. The two jurisdictions must differ, because a relationship
+ * between two registrations in the same state is a different question that no
+ * verified source answers yet.
+ */
+export function buildRegistrationRelationship(input: {
+  readonly relationship: StateRegistrationRelationship;
+  readonly statingOrganizationRegistryKey: string;
+  readonly statingJurisdiction: string;
+  readonly relatedOrganizationRegistryKey: string;
+  readonly relatedJurisdiction: string;
+  readonly evidenceKind: RegistrationRelationship["evidenceKind"];
+  readonly sourceLocator: string;
+  readonly reviewedBy?: string | null;
+  readonly reviewNote?: string | null;
+  readonly observedAt: string;
+}): RegistrationRelationship {
+  if (!input || typeof input !== "object") {
+    throw new TypeError("A registration relationship input object is required");
+  }
+  if (!isStateRegistrationRelationship(input.relationship)) {
+    throw new TypeError("A known state registration relationship is required");
+  }
+  const stating = input.statingOrganizationRegistryKey;
+  const related = input.relatedOrganizationRegistryKey;
+  if (!isSha256Hex(stating) || !isSha256Hex(related)) {
+    throw new TypeError("A registration relationship requires two organization registry keys");
+  }
+  if (stating === related) {
+    // Identical keys are already the same organization; a relationship between
+    // a registration and itself would be a disguised merge.
+    throw new TypeError("A registration relationship relates two distinct registrations");
+  }
+  const statingJurisdiction = comparableText(input.statingJurisdiction, 6);
+  const relatedJurisdiction = comparableText(input.relatedJurisdiction, 6);
+  if (statingJurisdiction === null || relatedJurisdiction === null) {
+    throw new TypeError("A registration relationship requires both jurisdictions");
+  }
+  if (statingJurisdiction === relatedJurisdiction) {
+    throw new TypeError("A cross-state relationship requires two different jurisdictions");
+  }
+  if (input.evidenceKind !== "REGISTER_DECLARED_CROSS_REFERENCE" &&
+      input.evidenceKind !== "HUMAN_REVIEWED") {
+    throw new TypeError(
+      "A registration relationship requires a register statement or an attributable review",
+    );
+  }
+  const sourceLocator = comparableText(input.sourceLocator, 2048);
+  if (sourceLocator === null ||
+      !(sourceLocator.startsWith("https://") || sourceLocator.startsWith("urn:"))) {
+    throw new TypeError("A relationship source locator must be an https URL or a urn");
+  }
+  if (!isCanonicalInstant(input.observedAt)) {
+    throw new TypeError("A registration relationship requires a canonical observedAt");
+  }
+  const reviewedBy = input.reviewedBy == null ? null : comparableText(input.reviewedBy, 128);
+  const reviewNote = input.reviewNote == null ? null : comparableText(input.reviewNote, 400);
+  if (input.evidenceKind === "HUMAN_REVIEWED") {
+    if (reviewedBy === null || reviewNote === null) {
+      throw new TypeError("A human-reviewed relationship requires an attributable reviewer and note");
+    }
+  } else if (reviewedBy !== null || reviewNote !== null) {
+    throw new TypeError("Reviewer fields belong only to a human-reviewed relationship");
+  }
+
+  const evidenceDigest = canonicalDigest(REGISTRATION_RELATIONSHIP_DIGEST_DOMAIN, [
+    IDENTITY_MAPPING_VERSION,
+    input.relationship,
+    stating,
+    statingJurisdiction,
+    related,
+    relatedJurisdiction,
+    input.evidenceKind,
+    sourceLocator,
+    reviewedBy,
+    reviewNote,
+    input.observedAt,
+  ]);
+  return Object.freeze({
+    relationshipVersion: IDENTITY_MAPPING_VERSION,
+    relationship: input.relationship,
+    statingOrganizationRegistryKey: stating,
+    statingJurisdiction,
+    relatedOrganizationRegistryKey: related,
+    relatedJurisdiction,
+    evidenceKind: input.evidenceKind,
+    sourceLocator,
+    reviewedBy,
+    reviewNote,
+    observedAt: input.observedAt,
+    evidenceDigest,
+  });
+}
+
+/**
+ * A relationship never merges two registrations. This is a constant, and it is
+ * exported so a caller that wants to merge has to read the word `false`.
+ */
+export function relationshipPermitsMerge(relationship: RegistrationRelationship): false {
+  void relationship;
+  return false;
 }
 
 // ---------------------------------------------------------------------------

@@ -29,7 +29,13 @@ import {
 } from "./registry-canonical.ts";
 import { type RegistryAccessChannel } from "./registry-field.ts";
 import { type RegistryCapability } from "./registry-capability.ts";
-import { type LegalRepresentativeRecord } from "./registry-record.ts";
+import { type RegistryPersonRecord } from "./registry-record.ts";
+import {
+  type LegalRepresentationRefusal,
+  type SourcePersonRole,
+  readSourcePersonRole,
+  roleSemanticsAreLegalRepresentation,
+} from "./registry-person-role.ts";
 
 export const LEGAL_REPRESENTATIVE_EVIDENCE_VERSION = "b2b-legal-representative-evidence-v1";
 export const COMMERCIAL_ROLE_EVIDENCE_VERSION = "b2b-commercial-role-evidence-v1";
@@ -49,7 +55,10 @@ export type LegalEvidenceRejection =
   | "NO_REGISTERED_ROLE"
   | "SOURCE_LOCATOR_UNUSABLE"
   | "OBSERVATION_TIME_UNUSABLE"
-  | "ORGANIZATION_KEY_UNUSABLE";
+  | "ORGANIZATION_KEY_UNUSABLE"
+  // The role gate's own refusals, kept as distinct codes so a registered agent
+  // and an unclassifiable title are not counted as the same rejection.
+  | LegalRepresentationRefusal;
 
 export interface LegalRepresentativeEvidence {
   readonly evidenceVersion: typeof LEGAL_REPRESENTATIVE_EVIDENCE_VERSION;
@@ -65,6 +74,9 @@ export interface LegalRepresentativeEvidence {
   /** Verbatim registered role. Never rewritten. */
   readonly registeredRoleCode: string;
   readonly registeredRoleText: string | null;
+  /** Our derived category, carried alongside the verbatim code, never instead of it. */
+  readonly roleCategory: SourcePersonRole["category"];
+  readonly roleDigest: string;
   /** The register's own rights wording, or null where it publishes none. */
   readonly representationRightsText: string | null;
   readonly representationRightsStatus: string;
@@ -93,7 +105,7 @@ export const LEGAL_EVIDENCE_DIGEST_DOMAIN = "b2b.evidence.legal-representative";
 export function buildLegalRepresentativeEvidence(input: {
   readonly organizationRegistryKey: string;
   readonly capability: RegistryCapability;
-  readonly representative: LegalRepresentativeRecord;
+  readonly representative: RegistryPersonRecord;
   readonly sourceLocator: string;
   readonly observedAt: string;
 }): LegalEvidenceResult {
@@ -116,6 +128,15 @@ export function buildLegalRepresentativeEvidence(input: {
     // Without an exact registered role there is no representation claim.
     return fail("NO_REGISTERED_ROLE");
   }
+  // The role gate decides whether this listing is legal representation at all.
+  // A registered agent or an incorporator is refused here by category, and a
+  // source whose documentation does not characterize representation is refused
+  // whatever the title says. Termination is not judged here: a terminated
+  // appointment is recorded with its dates and `representationCurrent: false`.
+  const roleRead = readSourcePersonRole({ capability, person: representative });
+  if (!roleRead.ok) return fail("NO_REGISTERED_ROLE");
+  const roleDecision = roleSemanticsAreLegalRepresentation(roleRead.role, capability);
+  if (!roleDecision.ok) return fail(roleDecision.reason);
   const sourceLocator = comparableText(input.sourceLocator, 2048);
   if (sourceLocator === null ||
       !(sourceLocator.startsWith("https://") || sourceLocator.startsWith("urn:"))) {
@@ -145,6 +166,8 @@ export function buildLegalRepresentativeEvidence(input: {
     comparisonKey(personName),
     roleCode,
     roleText,
+    roleRead.role.category,
+    roleRead.role.roleDigest,
     rightsText,
     rights.status,
     appointedOn,
@@ -167,6 +190,8 @@ export function buildLegalRepresentativeEvidence(input: {
       personComparisonKey: comparisonKey(personName),
       registeredRoleCode: roleCode,
       registeredRoleText: roleText,
+      roleCategory: roleRead.role.category,
+      roleDigest: roleRead.role.roleDigest,
       representationRightsText: rightsText,
       representationRightsStatus: rights.status,
       appointedOn,

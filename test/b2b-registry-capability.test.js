@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 
 import {
   CAPABILITY_SUPPORT_STATES,
-  REGISTRY_ADAPTER_READINESS,
+  COVERAGE_LIFECYCLE_STATES,
+  COVERAGE_STATES_REQUIRING_RUNTIME,
   REGISTRY_FIELD_KEYS,
   isCapabilitySupport,
   isRegistryFieldKey,
@@ -16,11 +17,15 @@ import {
   fieldSupport,
   isUnconditionallySupported,
   liveAccessDocumentedAsPermitted,
+  isAssessed,
+  mayInvokeSource,
+  supportsLegalRepresentativeCharacterization,
   freshnessVerdict,
   capabilityDigest,
 } from "../server/b2b/registry-capability.ts";
 import {
   REGISTRY_CAPABILITY_CATALOGUE,
+  REFERENCE_CAPABILITY_CATALOGUE,
   EE_ARIREGISTER_OPEN_DATA,
   EE_ARIREGISTER_REST,
   UK_COMPANIES_HOUSE_REST,
@@ -55,22 +60,38 @@ test("AI99 #3a slice3: capability states share no member with observation states
   assert.ok(isCapabilitySupport("NOT_SUPPORTED"));
 });
 
-test("AI99 #3a slice3: no readiness state claims production usability", () => {
-  assert.deepEqual([...REGISTRY_ADAPTER_READINESS], [
-    "OFFLINE_CONTRACT_ONLY",
-    "BLOCKED_PENDING_LEGAL_REVIEW",
-    "NOT_A_SUITABLE_SOURCE",
-    "NOT_IMPLEMENTABLE",
+test("AI99 #3a slice3: the coverage lifecycle is the only coverage vocabulary", () => {
+  assert.deepEqual([...COVERAGE_LIFECYCLE_STATES], [
+    "NOT_ASSESSED",
+    "DOCUMENTATION_VERIFIED",
+    "ACCESS_RESTRICTED",
+    "CONTRACT_REQUIRED",
+    "IMPLEMENTABLE",
+    "IMPLEMENTED",
+    "LIVE_VERIFIED",
+    "NOT_SUPPORTED",
   ]);
-  for (const readiness of REGISTRY_ADAPTER_READINESS) {
-    assert.equal(/PRODUCTION|READY|LIVE|ENABLED/.test(readiness), false);
+  // The coverage vocabulary and the observation vocabulary stay separate: only
+  // NOT_SUPPORTED is shared, and it means the same thing in both.
+  for (const status of FIELD_STATUSES) {
+    if (status === "NOT_SUPPORTED") continue;
+    assert.equal(
+      COVERAGE_LIFECYCLE_STATES.includes(status), false,
+      `${status} must not be a coverage state`,
+    );
   }
   for (const capability of REGISTRY_CAPABILITY_CATALOGUE) {
     assert.ok(
-      REGISTRY_ADAPTER_READINESS.includes(capability.readiness),
-      `${capabilityKey(capability)} must declare a known readiness state`,
+      COVERAGE_LIFECYCLE_STATES.includes(capability.coverage),
+      `${capabilityKey(capability)} must declare a known coverage state`,
     );
-    assert.ok(capability.readinessReason.length > 20, "a readiness reason is required");
+    assert.ok(capability.coverageReason.length > 20, "a coverage reason is required");
+    // A catalogue row is never evidence of a built or live adapter.
+    assert.equal(
+      COVERAGE_STATES_REQUIRING_RUNTIME.includes(capability.coverage), false,
+      `${capabilityKey(capability)} must not claim a runtime adapter`,
+    );
+    assert.equal(mayInvokeSource(capability), false, "nothing is invocable in Phase 3a");
   }
 });
 
@@ -84,14 +105,15 @@ test("AI99 #3a slice3: field keys and documented flags are closed vocabularies",
 });
 
 test("AI99 #3a slice3: the catalogue holds one entry per register and channel", () => {
-  assert.equal(REGISTRY_CAPABILITY_CATALOGUE.length, 5);
+  assert.equal(REFERENCE_CAPABILITY_CATALOGUE.length, 5);
+  assert.equal(REGISTRY_CAPABILITY_CATALOGUE.length, 55, "50 states plus 5 reference sources");
   const keys = REGISTRY_CAPABILITY_CATALOGUE.map(capabilityKey);
-  assert.deepEqual(keys, [
-    "EE_ARIREGISTER:OPEN_DATA_BULK",
-    "EE_ARIREGISTER:REGISTRY_REST",
-    "UK_COMPANIES_HOUSE:REGISTRY_REST",
-    "US_SEC_EDGAR:REGISTRY_REST",
-    "EU_BRIS:MANUAL_PORTAL_ONLY",
+  assert.deepEqual(REFERENCE_CAPABILITY_CATALOGUE.map(capabilityKey), [
+    "EE:EE_ARIREGISTER:OPEN_DATA_BULK",
+    "EE:EE_ARIREGISTER:REGISTRY_REST",
+    "GB:UK_COMPANIES_HOUSE:REGISTRY_REST",
+    "US:US_SEC_EDGAR:REGISTRY_REST",
+    "EU:EU_BRIS:MANUAL_PORTAL_ONLY",
   ]);
   assert.equal(new Set(keys).size, keys.length);
   assert.equal(findCapability("EE_ARIREGISTER", "OPEN_DATA_BULK"), EE_ARIREGISTER_OPEN_DATA);
@@ -101,7 +123,12 @@ test("AI99 #3a slice3: the catalogue holds one entry per register and channel", 
     assert.ok(Object.isFrozen(capability));
     assert.ok(Object.isFrozen(capability.fields));
     assert.ok(capability.coverageLimitations.length >= 1, "coverage must be stated, never implied");
-    assert.equal(capability.lastTermsReviewAt, "2026-12-04");
+    // An assessed source records when its terms were reviewed; an unassessed
+    // one must not pretend to have been reviewed at all.
+    assert.equal(
+      capability.lastTermsReviewAt,
+      capability.coverage === "NOT_ASSESSED" ? null : "2026-12-04",
+    );
   }
 });
 
@@ -119,7 +146,7 @@ test("AI99 #3a slice3: CONDITIONAL and UNKNOWN are not support", () => {
   assert.equal(isUnconditionallySupported(UK_COMPANIES_HOUSE_REST, "crossCompanyPersonIdentifier"), false);
   assert.equal(fieldSupport(EE_ARIREGISTER_OPEN_DATA, "organizationEmail"), "UNKNOWN");
   assert.equal(isUnconditionallySupported(EE_ARIREGISTER_OPEN_DATA, "organizationEmail"), false);
-  assert.equal(isUnconditionallySupported(EE_ARIREGISTER_OPEN_DATA, "legalRepresentatives"), true);
+  assert.equal(isUnconditionallySupported(EE_ARIREGISTER_OPEN_DATA, "registeredPersons"), true);
 });
 
 test("AI99 #3a slice3: the Estonian open-data channel records its documented gaps", () => {
@@ -153,7 +180,8 @@ test("AI99 #3a slice3: the Estonian REST person email stays uninterpretable", ()
 });
 
 test("AI99 #3a slice3: the UK entry is blocked and its licence stays unknown", () => {
-  assert.equal(UK_COMPANIES_HOUSE_REST.readiness, "BLOCKED_PENDING_LEGAL_REVIEW");
+  assert.equal(UK_COMPANIES_HOUSE_REST.coverage, "ACCESS_RESTRICTED");
+  assert.equal(supportsLegalRepresentativeCharacterization(UK_COMPANIES_HOUSE_REST), false);
   assert.equal(UK_COMPANIES_HOUSE_REST.licence.name, null);
   assert.equal(UK_COMPANIES_HOUSE_REST.licence.marketingReusePermitted, "UNKNOWN");
   assert.equal(UK_COMPANIES_HOUSE_REST.licence.bulkUseRestricted, true);
@@ -170,23 +198,28 @@ test("AI99 #3a slice3: the UK entry is blocked and its licence stays unknown", (
 });
 
 test("AI99 #3a slice3: EDGAR is labelled as unsuitable, not as partial coverage", () => {
-  assert.equal(US_SEC_EDGAR_REST.readiness, "NOT_A_SUITABLE_SOURCE");
-  assert.equal(fieldSupport(US_SEC_EDGAR_REST, "legalRepresentatives"), "NOT_SUPPORTED");
+  // EDGAR stays a supplementary disclosure source: documented, but never a
+  // state register and never counted as coverage of any state.
+  assert.equal(US_SEC_EDGAR_REST.sourceFamily, "SUPPLEMENTARY_DISCLOSURE");
+  assert.equal(US_SEC_EDGAR_REST.coverage, "DOCUMENTATION_VERIFIED");
+  assert.equal(US_SEC_EDGAR_REST.jurisdiction, "US");
+  assert.equal(supportsLegalRepresentativeCharacterization(US_SEC_EDGAR_REST), false);
+  assert.equal(fieldSupport(US_SEC_EDGAR_REST, "registeredPersons"), "NOT_SUPPORTED");
   assert.equal(fieldSupport(US_SEC_EDGAR_REST, "representationRights"), "NOT_SUPPORTED");
   assert.equal(US_SEC_EDGAR_REST.personalData.exposedFields.length, 0);
   assert.ok(
     US_SEC_EDGAR_REST.coverageLimitations.some(note => /not a register of US businesses/i.test(note)),
     "the limitation must be written down, not implied",
   );
-  // Live access to EDGAR is documented as permitted, and readiness still
-  // forbids it: the two are independent decisions.
+  // Live access to EDGAR is documented as permitted, and nothing is invocable
+  // regardless: documented permission and coverage are independent decisions.
   assert.equal(liveAccessDocumentedAsPermitted(US_SEC_EDGAR_REST), true);
-  assert.notEqual(US_SEC_EDGAR_REST.readiness, "OFFLINE_CONTRACT_ONLY");
+  assert.equal(mayInvokeSource(US_SEC_EDGAR_REST), false);
 });
 
 test("AI99 #3a slice3: unsupported coverage is enumerated explicitly", () => {
   const scopes = EXPLICITLY_UNSUPPORTED_COVERAGE.map(entry => entry.scope);
-  assert.ok(scopes.some(scope => /US organization register/.test(scope)));
+  assert.ok(scopes.some(scope => /US state organization register/.test(scope)));
   assert.ok(scopes.some(scope => /EU-wide/.test(scope)));
   assert.ok(scopes.some(scope => /Beneficial ownership/.test(scope)));
   for (const entry of EXPLICITLY_UNSUPPORTED_COVERAGE) {
@@ -200,11 +233,14 @@ test("AI99 #3a slice3: a capability declaration is validated, not trusted", () =
     capabilityVersion: "fixture-register-capability-v1",
     jurisdiction: "EE",
     registerCode: "FIXTURE_REGISTER",
+    sourceFamily: "NATIONAL_BUSINESS_REGISTRY",
     registerDisplayName: "Fixture register",
-    operator: "Fixture operator",
+    issuingAgencyName: "Fixture operator",
+    officialSourceUrl: "https://fixture.invalid/register",
     channel: "OPEN_DATA_BULK",
-    readiness: "OFFLINE_CONTRACT_ONLY",
-    readinessReason: "A synthetic capability used only by this test suite.",
+    coverage: "DOCUMENTATION_VERIFIED",
+    coverageReason: "A synthetic capability used only by this test suite.",
+    legalRepresentativeCharacterizationSupported: "UNKNOWN",
     supportedEntityTypes: ["OÜ"],
     search: {
       byRegistryIdentifier: "SUPPORTED",
@@ -242,8 +278,14 @@ test("AI99 #3a slice3: a capability declaration is validated, not trusted", () =
     [{ jurisdiction: "ee" }, /jurisdiction and register code/],
     [{ registerCode: "fixture" }, /jurisdiction and register code/],
     [{ channel: "SCRAPE" }, /registry access channel/],
-    [{ readiness: "PRODUCTION_READY" }, /adapter readiness state/],
-    [{ readinessReason: "" }, /bounded readiness reason/],
+    [{ sourceFamily: "SCRAPED_DIRECTORY" }, /registry source family/],
+    [{ coverage: "PRODUCTION_READY" }, /coverage lifecycle state/],
+    // Neither built nor live coverage can be asserted in this phase at all.
+    [{ coverage: "IMPLEMENTED" }, /asserts a runtime adapter/],
+    [{ coverage: "LIVE_VERIFIED" }, /asserts a runtime adapter/],
+    [{ coverageReason: "" }, /bounded coverage reason/],
+    [{ legalRepresentativeCharacterizationSupported: "yes" }, /must be true, false or/],
+    [{ lastTermsReviewAt: null }, /must record when its terms were reviewed/],
     // The §16.2 correction-1 mistake must be rejected outright.
     [{ fields: { organizationName: "VERIFIED_VALUE" } }, /capability support state/],
     [{ fields: { organizationName: "VERIFIED_EMPTY" } }, /capability support state/],
@@ -288,18 +330,31 @@ test("AI99 #3a slice3: freshness drives STALE only where a threshold is document
 });
 
 test("AI99 #3a slice3: capability digests are pinned so a silent edit is detectable", () => {
+  // The reference and supplementary sources, plus four states spread across
+  // the alphabet. Every state entry is also asserted distinct below, which is
+  // what rules out a copy-paste row standing in for a state.
   const expected = new Map([
-    ["EE_ARIREGISTER:OPEN_DATA_BULK", "de961f7350d9df966d58ecc48319d296e8f6f3b7c04e3fe3ba0cb8d14a2597c7"],
-    ["EE_ARIREGISTER:REGISTRY_REST", "9a15c4e65670f9b2e1b5340ee4fbaedcd85016fe730d03ca391dfccc339b3dff"],
-    ["UK_COMPANIES_HOUSE:REGISTRY_REST", "fbc2d588274e81067796be5c2d05702cab21b4579388f90ee23b0666a1d0b17d"],
-    ["US_SEC_EDGAR:REGISTRY_REST", "858c2272647f341207ab1b3fbc9781cef85948fb25141bb661278f9dd4d35800"],
-    ["EU_BRIS:MANUAL_PORTAL_ONLY", "996a67c21d621283e500570df4881ef183e2af75139ac042bfef3613f2f99b34"],
+    ["EE:EE_ARIREGISTER:OPEN_DATA_BULK", "d3a76f805aa04a3c3f9caba3d190f20475c8df0275aa7531697329645add4861"],
+    ["EE:EE_ARIREGISTER:REGISTRY_REST", "1591acc4f51618d6cd6c94b0308e44f215147b34e8beeea417f68f19fe247685"],
+    ["GB:UK_COMPANIES_HOUSE:REGISTRY_REST", "fa0c9fd0523f17e29e4f1aa2970a5963bda9304b57674302048642b660e9a676"],
+    ["US:US_SEC_EDGAR:REGISTRY_REST", "3261ec3d640ba05521a7faf0ff19a5eb4277e63289bdb3b5ec10a7f3ade8d04c"],
+    ["EU:EU_BRIS:MANUAL_PORTAL_ONLY", "f496c590e8336447c94d77107c14767210b757267c610938189cca00cf32f385"],
+    ["US-AL:US_AL_STATE_REGISTER:UNKNOWN", "1750b00eab0da13ccdacbd6622db24b074adfa7e6c5d49334893624893adaa94"],
+    ["US-CA:US_CA_STATE_REGISTER:UNKNOWN", "383643a36deba69f58243e47fe18424a26d24495f973fce931f429e5da34b763"],
+    ["US-DE:US_DE_STATE_REGISTER:UNKNOWN", "e8ffacc476d61368ee310f51f1f9ff37b765319cc69c19c237fd5a6bcf22e853"],
+    ["US-WY:US_WY_STATE_REGISTER:UNKNOWN", "83bb2cb5c4b14cb6b73d8adba0550cbbe9adb753892262f35de7a226e7b67f10"],
   ]);
+  const digests = new Set();
   for (const capability of REGISTRY_CAPABILITY_CATALOGUE) {
     const digest = capabilityDigest(capability);
     assert.ok(isSha256Hex(digest));
-    assert.equal(digest, expected.get(capabilityKey(capability)), `digest for ${capabilityKey(capability)}`);
+    digests.add(digest);
+    const pinned = expected.get(capabilityKey(capability));
+    if (pinned !== undefined) {
+      assert.equal(digest, pinned, `digest for ${capabilityKey(capability)}`);
+    }
   }
+  assert.equal(digests.size, REGISTRY_CAPABILITY_CATALOGUE.length, "no two entries share a digest");
   // Any material change moves the digest, including a single field downgrade.
   const edited = {
     ...EE_ARIREGISTER_OPEN_DATA,

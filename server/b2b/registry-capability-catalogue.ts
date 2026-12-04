@@ -28,6 +28,7 @@ import {
   type RegistryCapability,
   defineRegistryCapability,
 } from "./registry-capability.ts";
+import { US_STATE_CAPABILITIES } from "./registry-us-state-catalogue.ts";
 
 const ADAPTER_POLICY_VERSION = "b2b-registry-adapter-policy-v1";
 /** The date the operator terms behind every entry were last reviewed. */
@@ -37,14 +38,18 @@ export const EE_ARIREGISTER_OPEN_DATA = defineRegistryCapability({
   capabilityVersion: "ee-ariregister-open-data-capability-v1",
   jurisdiction: "EE",
   registerCode: "EE_ARIREGISTER",
+  sourceFamily: "NATIONAL_BUSINESS_REGISTRY",
   registerDisplayName: "Estonian Business Register — open data files",
-  operator: "Centre of Registers and Information Systems (RIK)",
+  issuingAgencyName: "Centre of Registers and Information Systems (RIK)",
+  officialSourceUrl: "https://avaandmed.ariregister.rik.ee/en/downloading-open-data",
   channel: "OPEN_DATA_BULK",
-  readiness: "OFFLINE_CONTRACT_ONLY",
-  readinessReason:
-    "Automated use of the open-data files is permitted by the operator and carries no contract, " +
-    "but Phase 3a authorizes no download, and processing registry personal data is gated on " +
-    "jurisdiction-specific legal review.",
+  coverage: "DOCUMENTATION_VERIFIED",
+  coverageReason:
+    "Operator documentation was read and automated use of the open-data files is permitted " +
+    "without a contract, but no adapter exists, Phase 3a authorizes no download, and processing " +
+    "registry personal data is gated on jurisdiction-specific legal review.",
+  // The register's own card names the persons entitled to represent the entity.
+  legalRepresentativeCharacterizationSupported: true,
   supportedEntityTypes: ["OÜ", "AS", "MTÜ", "SA", "TÜ", "UÜ", "FIE"],
   search: {
     byRegistryIdentifier: "SUPPORTED",
@@ -69,7 +74,7 @@ export const EE_ARIREGISTER_OPEN_DATA = defineRegistryCapability({
     organizationEmail: "UNKNOWN",
     organizationPhone: "UNKNOWN",
     declaredWebsite: "UNKNOWN",
-    legalRepresentatives: "SUPPORTED",
+    registeredPersons: "SUPPORTED",
     representationRights: "SUPPORTED",
     representativeEffectiveDates: "SUPPORTED",
     // Removed from the open-data files on 2024-11-01: the channel no longer
@@ -106,7 +111,7 @@ export const EE_ARIREGISTER_OPEN_DATA = defineRegistryCapability({
     maxAcceptableAgeSeconds: 172_800,
   },
   personalData: {
-    exposedFields: ["legalRepresentatives", "representationRights", "representativeEffectiveDates"],
+    exposedFields: ["registeredPersons", "representationRights", "representativeEffectiveDates"],
     retentionObligationNote:
       "Operator terms of service: GDPR applies to reuse; data subjects may object and request " +
       "deletion where no Article 6 basis exists.",
@@ -131,13 +136,16 @@ export const EE_ARIREGISTER_REST = defineRegistryCapability({
   capabilityVersion: "ee-ariregister-rest-capability-v1",
   jurisdiction: "EE",
   registerCode: "EE_ARIREGISTER",
+  sourceFamily: "NATIONAL_BUSINESS_REGISTRY",
   registerDisplayName: "Estonian Business Register — REST services",
-  operator: "Centre of Registers and Information Systems (RIK)",
+  issuingAgencyName: "Centre of Registers and Information Systems (RIK)",
+  officialSourceUrl: "https://avaandmed.ariregister.rik.ee/en/terms-service",
   channel: "REGISTRY_REST",
-  readiness: "OFFLINE_CONTRACT_ONLY",
-  readinessReason:
+  coverage: "CONTRACT_REQUIRED",
+  coverageReason:
     "Automated access requires a signed RIK agreement, which is not authorized; the operator's " +
     "General Conditions impose a penalty for automated access without one.",
+  legalRepresentativeCharacterizationSupported: true,
   supportedEntityTypes: ["OÜ", "AS", "MTÜ", "SA", "TÜ", "UÜ", "FIE"],
   search: {
     byRegistryIdentifier: "SUPPORTED",
@@ -159,7 +167,7 @@ export const EE_ARIREGISTER_REST = defineRegistryCapability({
     organizationEmail: "SUPPORTED",
     organizationPhone: "SUPPORTED",
     declaredWebsite: "SUPPORTED",
-    legalRepresentatives: "SUPPORTED",
+    registeredPersons: "SUPPORTED",
     representationRights: "SUPPORTED",
     representativeEffectiveDates: "SUPPORTED",
     representativeNationalIdentityCode: "SUPPORTED",
@@ -201,7 +209,7 @@ export const EE_ARIREGISTER_REST = defineRegistryCapability({
   },
   personalData: {
     exposedFields: [
-      "legalRepresentatives", "representationRights", "representativeEffectiveDates",
+      "registeredPersons", "representationRights", "representativeEffectiveDates",
       "representativeNationalIdentityCode", "representativeDateOfBirth",
       "representativePersonEmail", "crossCompanyPersonIdentifier",
     ],
@@ -229,11 +237,17 @@ export const UK_COMPANIES_HOUSE_REST = defineRegistryCapability({
   capabilityVersion: "uk-companies-house-rest-capability-v1",
   jurisdiction: "GB",
   registerCode: "UK_COMPANIES_HOUSE",
+  sourceFamily: "NATIONAL_BUSINESS_REGISTRY",
   registerDisplayName: "Companies House — Public Data API",
-  operator: "Companies House",
+  issuingAgencyName: "Companies House",
+  officialSourceUrl:
+    "https://developer-specs.company-information.service.gov.uk/guides/rateLimiting",
   channel: "REGISTRY_REST",
-  readiness: "BLOCKED_PENDING_LEGAL_REVIEW",
-  readinessReason:
+  coverage: "ACCESS_RESTRICTED",
+  // The register publishes officers and their roles, but the pages read carry
+  // no statement that a listed officer legally represents the company.
+  legalRepresentativeCharacterizationSupported: "UNKNOWN",
+  coverageReason:
     "The licence governing reuse of API data, including officer personal data, is unresolved: the " +
     "developer hub carries no licence link and its terms-of-use page returns HTTP 404.",
   supportedEntityTypes: [],
@@ -255,7 +269,7 @@ export const UK_COMPANIES_HOUSE_REST = defineRegistryCapability({
     organizationEmail: "NOT_SUPPORTED",
     organizationPhone: "UNKNOWN",
     declaredWebsite: "UNKNOWN",
-    legalRepresentatives: "SUPPORTED",
+    registeredPersons: "SUPPORTED",
     // The officers resource carries an officer_role enumeration but no
     // representation-rights wording.
     representationRights: "NOT_SUPPORTED",
@@ -299,7 +313,7 @@ export const UK_COMPANIES_HOUSE_REST = defineRegistryCapability({
   },
   personalData: {
     exposedFields: [
-      "legalRepresentatives", "representativeEffectiveDates",
+      "registeredPersons", "representativeEffectiveDates",
       "representativeDateOfBirth", "crossCompanyPersonIdentifier",
     ],
     retentionObligationNote:
@@ -323,13 +337,20 @@ export const US_SEC_EDGAR_REST = defineRegistryCapability({
   capabilityVersion: "us-sec-edgar-rest-capability-v1",
   jurisdiction: "US",
   registerCode: "US_SEC_EDGAR",
+  // A supplementary disclosure source, never state registry coverage and never
+  // a substitute for a state-issued identity. It is not counted as coverage of
+  // any of the fifty states.
+  sourceFamily: "SUPPLEMENTARY_DISCLOSURE",
   registerDisplayName: "SEC EDGAR — disclosure and filing APIs",
-  operator: "U.S. Securities and Exchange Commission",
+  issuingAgencyName: "U.S. Securities and Exchange Commission",
+  officialSourceUrl: "https://www.sec.gov/edgar/sec-api-documentation",
   channel: "REGISTRY_REST",
-  readiness: "NOT_A_SUITABLE_SOURCE",
-  readinessReason:
-    "EDGAR is a disclosure and filing system for SEC-reporting entities, not a register of US " +
-    "businesses, and it publishes no structured officers or directors dataset.",
+  coverage: "DOCUMENTATION_VERIFIED",
+  coverageReason:
+    "The documentation was read: EDGAR is a disclosure and filing system for SEC-reporting " +
+    "entities, not a business register, it issues no state entity identifier, and it publishes " +
+    "no structured officers or directors dataset.",
+  legalRepresentativeCharacterizationSupported: false,
   supportedEntityTypes: [],
   search: {
     byRegistryIdentifier: "SUPPORTED",
@@ -347,7 +368,7 @@ export const US_SEC_EDGAR_REST = defineRegistryCapability({
     declaredWebsite: "NOT_SUPPORTED",
     // Person names appear only as free text inside filing documents. Free text
     // inside a filing is not a structured representative dataset.
-    legalRepresentatives: "NOT_SUPPORTED",
+    registeredPersons: "NOT_SUPPORTED",
     representationRights: "NOT_SUPPORTED",
     representativeEffectiveDates: "NOT_SUPPORTED",
     representativeNationalIdentityCode: "NOT_SUPPORTED",
@@ -400,11 +421,14 @@ export const EU_BRIS_PORTAL = defineRegistryCapability({
   capabilityVersion: "eu-bris-portal-capability-v1",
   jurisdiction: "EU",
   registerCode: "EU_BRIS",
+  sourceFamily: "PORTAL_CATALOGUE",
   registerDisplayName: "BRIS — Find a company (European e-Justice Portal)",
-  operator: "European Commission",
+  issuingAgencyName: "European Commission",
+  officialSourceUrl: null,
   channel: "MANUAL_PORTAL_ONLY",
-  readiness: "NOT_IMPLEMENTABLE",
-  readinessReason:
+  coverage: "NOT_SUPPORTED",
+  legalRepresentativeCharacterizationSupported: false,
+  coverageReason:
     "No machine interface is documented on any page read: the published workflow is a human one. " +
     "This records the absence of documented access, not a claim that none can ever exist.",
   supportedEntityTypes: [],
@@ -456,7 +480,12 @@ export const EU_BRIS_PORTAL = defineRegistryCapability({
   adapterPolicyVersion: ADAPTER_POLICY_VERSION,
 });
 
-export const REGISTRY_CAPABILITY_CATALOGUE: readonly RegistryCapability[] = Object.freeze([
+/**
+ * The reference-jurisdiction and supplementary entries: Estonia and the UK are
+ * secondary reference jurisdictions, EDGAR is a supplementary disclosure
+ * source and BRIS is a portal catalogue. None of them is US state coverage.
+ */
+export const REFERENCE_CAPABILITY_CATALOGUE: readonly RegistryCapability[] = Object.freeze([
   EE_ARIREGISTER_OPEN_DATA,
   EE_ARIREGISTER_REST,
   UK_COMPANIES_HOUSE_REST,
@@ -464,9 +493,24 @@ export const REGISTRY_CAPABILITY_CATALOGUE: readonly RegistryCapability[] = Obje
   EU_BRIS_PORTAL,
 ]);
 
-/** Catalogue lookup key: one register may be reachable through several channels. */
+/**
+ * The whole catalogue: the fifty US state register slots first, because the
+ * accepted architecture makes them the primary market, then the reference and
+ * supplementary sources.
+ */
+export const REGISTRY_CAPABILITY_CATALOGUE: readonly RegistryCapability[] = Object.freeze([
+  ...US_STATE_CAPABILITIES,
+  ...REFERENCE_CAPABILITY_CATALOGUE,
+]);
+
+/**
+ * Catalogue lookup key. The jurisdiction is part of the key because a US state
+ * register is identified by state AND issuing register, which are separate
+ * axes: two states could name their register slot alike without being the
+ * same source.
+ */
 export function capabilityKey(capability: RegistryCapability): string {
-  return `${capability.registerCode}:${capability.channel}`;
+  return `${capability.jurisdiction}:${capability.registerCode}:${capability.channel}`;
 }
 
 export function findCapability(
@@ -479,15 +523,18 @@ export function findCapability(
 }
 
 /**
- * Jurisdictions with no usable register adapter, stated rather than implied.
- * "US" appears here because EDGAR is not a US business register; every
- * jurisdiction absent from the catalogue is likewise unsupported.
+ * Scopes with no usable register adapter, stated rather than implied. Every
+ * jurisdiction absent from the catalogue is likewise unsupported, and so is
+ * every catalogue row still at NOT_ASSESSED.
  */
 export const EXPLICITLY_UNSUPPORTED_COVERAGE: readonly { readonly scope: string; readonly reason: string }[] =
   Object.freeze([
     Object.freeze({
-      scope: "US organization register coverage",
-      reason: "EDGAR covers only SEC-reporting filers; state registers are not integrated.",
+      scope: "US state organization register coverage",
+      reason:
+        "All fifty state register slots are catalogued at NOT_ASSESSED: no state official " +
+        "source has been verified and no state adapter exists. EDGAR covers only SEC-reporting " +
+        "filers and is never counted as coverage of any state.",
     }),
     Object.freeze({
       scope: "EU-wide organization coverage",

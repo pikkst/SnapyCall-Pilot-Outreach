@@ -21,10 +21,10 @@ import { normalizeRegistryIdentity } from "../../server/b2b/registry-identity.ts
 import {
   boundedCodedValue,
   boundedPostalAddress,
-  buildLegalRepresentativeRecord,
+  buildRegistryPersonRecord,
   buildNormalizedRegistryRecord,
   serializeCodedValue,
-  serializeLegalRepresentative,
+  serializeRegistryPerson,
   serializeNameElements,
   serializePartialDateOfBirth,
   serializePostalAddress,
@@ -76,7 +76,7 @@ export function fixtureRepresentative({
   channel = "OPEN_DATA_BULK",
 } = {}) {
   const at = key => fixtureProvenance(key, { observedAt, channel });
-  return buildLegalRepresentativeRecord({
+  return buildRegistryPersonRecord({
     fullName: verifiedValue("fullName", fullName, serializeText, at("fullName")),
     nameElements: verifiedValue("nameElements", {
       given: fullName.split(" ")[0] ?? null,
@@ -174,9 +174,9 @@ export function fixtureRecord({
       () => absentField("organizationPhone", "NOT_SUPPORTED", at("organizationPhone"))),
     declaredWebsite: field("declaredWebsite",
       () => absentField("declaredWebsite", "NOT_SUPPORTED", at("declaredWebsite"))),
-    legalRepresentatives: collection("legalRepresentatives", () => verifiedCollection(
-      "legalRepresentatives", representatives, serializeLegalRepresentative,
-      at("legalRepresentatives"), { completeAsserted: true },
+    registeredPersons: collection("registeredPersons", () => verifiedCollection(
+      "registeredPersons", representatives, serializeRegistryPerson,
+      at("registeredPersons"), { completeAsserted: true },
     )),
     retrieval: {
       channel,

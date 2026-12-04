@@ -11,13 +11,26 @@ import assert from "node:assert/strict";
 import {
   REGISTRY_IDENTITY_DOMAIN,
   IDENTITY_NORMALIZATION_POLICY_VERSION,
-  SUPPORTED_REGISTER_CODES,
-  UNSUPPORTED_IDENTITY_REGISTER_CODES,
-  isSupportedRegisterCode,
+  IDENTITY_REGISTER_CODES,
+  NATIONAL_REGISTER_CODES,
+  NON_IDENTITY_REGISTER_CODES,
+  SUPPLEMENTARY_REFERENCE_KINDS,
+  isIdentityRegisterCode,
+  jurisdictionOfRegisterCode,
+  looksLikeEin,
+  mayUseSupplementaryReferenceAsRegistryIdentifier,
+  nonIdentityRegisterReason,
   organizationRegistryKey,
   normalizeRegistryIdentity,
+  normalizeUsStateIdentity,
   parentHostCandidate,
+  supplementaryOrganizationReference,
 } from "../server/b2b/registry-identity.ts";
+import {
+  US_STATE_CODES,
+  US_STATE_REGISTER_CODES,
+  usStateRegisterCode,
+} from "../server/b2b/registry-jurisdiction.ts";
 import { canonicalDigest, isSha256Hex } from "../server/b2b/registry-canonical.ts";
 
 function ok(input) {
@@ -34,17 +47,51 @@ function failure(input) {
 
 test("AI99 #3a slice2: the identity policy and register set are pinned", () => {
   assert.equal(REGISTRY_IDENTITY_DOMAIN, "b2b-registry-identity-v1");
-  assert.equal(IDENTITY_NORMALIZATION_POLICY_VERSION, "b2b-registry-normalization-v1");
-  assert.deepEqual([...SUPPORTED_REGISTER_CODES], [
-    "EE_ARIREGISTER", "UK_COMPANIES_HOUSE", "US_SEC_EDGAR",
-  ]);
-  // Phase 2R: BRIS has no documented machine interface, so no identifier can be
-  // retrieved from it. It stays explicitly unsupported rather than guessed at.
-  assert.deepEqual([...UNSUPPORTED_IDENTITY_REGISTER_CODES], ["EU_BRIS"]);
-  for (const code of SUPPORTED_REGISTER_CODES) assert.ok(isSupportedRegisterCode(code));
-  for (const code of ["EU_BRIS", "ee_ariregister", "", null]) {
-    assert.equal(isSupportedRegisterCode(code), false);
+  // v2: the fifty state register slots are identity-bearing and SEC EDGAR is
+  // not. The policy version is deliberately outside the key tuple, so the
+  // Estonian and UK vectors below are byte-identical to the v1 ones.
+  assert.equal(IDENTITY_NORMALIZATION_POLICY_VERSION, "b2b-registry-normalization-v2");
+  assert.deepEqual([...NATIONAL_REGISTER_CODES], ["EE_ARIREGISTER", "UK_COMPANIES_HOUSE"]);
+  assert.equal(IDENTITY_REGISTER_CODES.length, 52, "50 state registers plus 2 national ones");
+  assert.deepEqual(
+    [...IDENTITY_REGISTER_CODES],
+    [...US_STATE_REGISTER_CODES, ...NATIONAL_REGISTER_CODES],
+  );
+  for (const code of IDENTITY_REGISTER_CODES) assert.ok(isIdentityRegisterCode(code));
+  // BRIS has no machine interface; a CIK is a filer number, not a state entity
+  // identifier; an EIN is federal. None of them can carry an identity, and each
+  // refusal is recorded with its own reason rather than as "unknown code".
+  assert.deepEqual(
+    NON_IDENTITY_REGISTER_CODES.map(entry => entry.code),
+    ["EU_BRIS", "US_SEC_EDGAR", "US_IRS_EIN"],
+  );
+  for (const entry of NON_IDENTITY_REGISTER_CODES) {
+    assert.equal(isIdentityRegisterCode(entry.code), false);
+    assert.ok(nonIdentityRegisterReason(entry.code).length > 20);
   }
+  for (const code of ["ee_ariregister", "us_ca_state_register", "", null]) {
+    assert.equal(isIdentityRegisterCode(code), false);
+  }
+});
+
+test("AI99 #3a slice2: every state register slot maps to its own state jurisdiction", () => {
+  assert.equal(US_STATE_CODES.length, 50);
+  const jurisdictions = new Set();
+  for (const state of US_STATE_CODES) {
+    const registerCode = usStateRegisterCode(state);
+    assert.equal(jurisdictionOfRegisterCode(registerCode), `US-${state}`);
+    jurisdictions.add(jurisdictionOfRegisterCode(registerCode));
+  }
+  assert.equal(jurisdictions.size, 50, "fifty distinct state jurisdictions");
+  // The District of Columbia and the territories are outside the fifty-state
+  // scope and have no register slot here.
+  for (const outside of ["DC", "PR", "VI", "GU", "AS", "MP"]) {
+    assert.equal(jurisdictionOfRegisterCode(`US_${outside}_STATE_REGISTER`), null);
+  }
+  // A national register is not state-qualified.
+  assert.equal(jurisdictionOfRegisterCode("EE_ARIREGISTER"), "EE");
+  assert.equal(jurisdictionOfRegisterCode("UK_COMPANIES_HOUSE"), "GB");
+  assert.equal(jurisdictionOfRegisterCode("US_SEC_EDGAR"), null);
 });
 
 test("AI99 #3a slice2: fixed identity key vectors", () => {
@@ -60,9 +107,14 @@ test("AI99 #3a slice2: fixed identity key vectors", () => {
       "5eb73b257f3446a458e598c9074639167e7d33c02503dfd69c712ebb91746a03",
     ],
     [
-      { registerCode: "US_SEC_EDGAR", entityType: "CORP", sourceIdentifier: "320193" },
-      "US", "0000320193",
-      "7c5524446d0880ea4ffc5ca6818e78f9a82f96ca4d65e2a22ef393bd70316ec0",
+      { registerCode: "US_CA_STATE_REGISTER", entityType: "LLC", sourceIdentifier: "202512345678" },
+      "US-CA", "202512345678",
+      "7bdd4a7bc67422b0da08200456e22a8b3f564dcb3a71cd10f8c1022c5067fc96",
+    ],
+    [
+      { registerCode: "US_DE_STATE_REGISTER", entityType: "LLC", sourceIdentifier: "202512345678" },
+      "US-DE", "202512345678",
+      "dab1d27459dfcf73a54b3282cd5e257d9bf42539b532af8cb6f4707b77ff6fb2",
     ],
   ];
   for (const [input, jurisdiction, normalized, expectedKey] of vectors) {
@@ -82,6 +134,39 @@ test("AI99 #3a slice2: fixed identity key vectors", () => {
       expectedKey,
     );
   }
+});
+
+test("AI99 #3a slice2: all four identity parts participate in the key", () => {
+  // jurisdiction, issuing register, entity type and state-issued identifier.
+  const base = {
+    registerCode: "US_CA_STATE_REGISTER", entityType: "LLC", sourceIdentifier: "202512345678",
+  };
+  const key = ok(base).registryKey;
+  // 1. jurisdiction and 2. issuing register move together for a state slot, so
+  // each is varied against a case where the other is held fixed.
+  assert.notEqual(
+    ok({ ...base, registerCode: "US_NV_STATE_REGISTER" }).registryKey, key,
+    "a different state is a different identity",
+  );
+  assert.notEqual(
+    organizationRegistryKey({
+      jurisdiction: "US-CA", registerCode: "US_CA_SECOND_REGISTER",
+      entityType: "LLC", normalizedIdentifier: "202512345678",
+    }),
+    key,
+    "a second register within one state is a different identity",
+  );
+  assert.notEqual(
+    organizationRegistryKey({
+      jurisdiction: "US", registerCode: "US_CA_STATE_REGISTER",
+      entityType: "LLC", normalizedIdentifier: "202512345678",
+    }),
+    key,
+    "an unqualified US jurisdiction is not the California identity",
+  );
+  // 3. entity type and 4. identifier.
+  assert.notEqual(ok({ ...base, entityType: "CORP" }).registryKey, key);
+  assert.notEqual(ok({ ...base, sourceIdentifier: "202512345679" }).registryKey, key);
 });
 
 test("AI99 #3a slice2: the key is derived only from the four identity parts", () => {
@@ -108,11 +193,93 @@ test("AI99 #3a slice2: the same number in two registers is two identities", () =
 });
 
 test("AI99 #3a slice2: an unsupported register never yields an identity", () => {
-  for (const registerCode of [...UNSUPPORTED_IDENTITY_REGISTER_CODES, "DE_HANDELSREGISTER", "", null]) {
+  for (const registerCode of ["DE_HANDELSREGISTER", "US_DC_STATE_REGISTER", "", null]) {
     assert.equal(
       failure({ registerCode, entityType: "GMBH", sourceIdentifier: "12345678" }),
       "REGISTER_NOT_SUPPORTED",
     );
+  }
+  // A known register that cannot carry an identity gets its own reason code.
+  for (const registerCode of NON_IDENTITY_REGISTER_CODES.map(entry => entry.code)) {
+    assert.equal(
+      failure({ registerCode, entityType: "CORP", sourceIdentifier: "320193" }),
+      "REGISTER_NOT_IDENTITY_BEARING",
+      `${registerCode} must not be accepted as an identity register`,
+    );
+  }
+});
+
+test("AI99 #3a slice2: the same state identifier in two states is two identities", () => {
+  // Formation numbers are unique only within the issuing state's register.
+  const ca = ok({
+    registerCode: "US_CA_STATE_REGISTER", entityType: "LLC", sourceIdentifier: "202512345678",
+  });
+  const de = ok({
+    registerCode: "US_DE_STATE_REGISTER", entityType: "LLC", sourceIdentifier: "202512345678",
+  });
+  assert.equal(ca.identity.normalizedIdentifier, de.identity.normalizedIdentifier);
+  assert.equal(ca.identity.jurisdiction, "US-CA");
+  assert.equal(de.identity.jurisdiction, "US-DE");
+  assert.notEqual(ca.registryKey, de.registryKey);
+  // The state convenience entry point agrees with the explicit register code.
+  assert.equal(
+    normalizeUsStateIdentity({ state: "CA", entityType: "LLC", sourceIdentifier: "202512345678" })
+      .registryKey,
+    ca.registryKey,
+  );
+  assert.equal(
+    normalizeUsStateIdentity({ state: "DC", entityType: "LLC", sourceIdentifier: "1" }).reason,
+    "REGISTER_NOT_SUPPORTED",
+  );
+});
+
+test("AI99 #3a slice2: a state identifier is case-folded and nothing more", () => {
+  const base = { registerCode: "US_WY_STATE_REGISTER", entityType: "LLC" };
+  // No state's official format has been verified, so no leading zero is
+  // stripped and no separator is removed: two forms stay two identities.
+  assert.equal(ok({ ...base, sourceIdentifier: "2024-001234" }).identity.normalizedIdentifier, "2024-001234");
+  assert.equal(ok({ ...base, sourceIdentifier: "abc 123" }).identity.normalizedIdentifier, "ABC 123");
+  assert.notEqual(
+    ok({ ...base, sourceIdentifier: "0001234" }).registryKey,
+    ok({ ...base, sourceIdentifier: "1234" }).registryKey,
+  );
+  assert.notEqual(
+    ok({ ...base, sourceIdentifier: "2024-001234" }).registryKey,
+    ok({ ...base, sourceIdentifier: "2024001234" }).registryKey,
+  );
+  // An EIN-shaped string is refused whichever field it arrives in.
+  assert.ok(looksLikeEin("12-3456789"));
+  assert.equal(looksLikeEin("123456789"), false);
+  assert.equal(failure({ ...base, sourceIdentifier: "12-3456789" }), "IDENTIFIER_UNUSABLE");
+});
+
+test("AI99 #3a slice2: a CIK or EIN is a supplementary reference, never an identity", () => {
+  assert.deepEqual([...SUPPLEMENTARY_REFERENCE_KINDS], ["SEC_CIK", "FEDERAL_EIN"]);
+  assert.equal(mayUseSupplementaryReferenceAsRegistryIdentifier(), false);
+  // A CIK keeps its documented ten-digit zero-padded form, and an EIN its
+  // two-dash-seven shape. Neither carries a registry key, and neither type
+  // has a member that could produce one.
+  const cik = supplementaryOrganizationReference({ kind: "SEC_CIK", value: "320193" });
+  assert.equal(cik.normalizedValue, "0000320193");
+  assert.equal(cik.mayEstablishRegistryIdentity, false);
+  assert.equal("registryKey" in cik, false);
+  assert.ok(isSha256Hex(cik.referenceDigest));
+  assert.equal(
+    supplementaryOrganizationReference({ kind: "SEC_CIK", value: "0000320193" }).referenceDigest,
+    cik.referenceDigest,
+  );
+  const ein = supplementaryOrganizationReference({ kind: "FEDERAL_EIN", value: "12-3456789" });
+  assert.equal(ein.normalizedValue, "12-3456789");
+  assert.equal(ein.mayEstablishRegistryIdentity, false);
+  for (const bad of [
+    { kind: "STATE_FILING", value: "1" }, { kind: "SEC_CIK", value: "00000000000" },
+    { kind: "SEC_CIK", value: "0" }, { kind: "FEDERAL_EIN", value: "1234567" }, null,
+  ]) {
+    assert.equal(supplementaryOrganizationReference(bad), null);
+  }
+  // Neither kind is a register code, so neither can be passed as one.
+  for (const code of ["SEC_CIK", "FEDERAL_EIN", "US_IRS_EIN"]) {
+    assert.equal(isIdentityRegisterCode(code), false);
   }
 });
 
@@ -178,21 +345,6 @@ test("AI99 #3a slice2: a UK company number is accepted only in the form the regi
     ok({ ...base, sourceIdentifier: "01234567" }).registryKey,
     ok({ ...base, sourceIdentifier: "12345670" }).registryKey,
   );
-});
-
-test("AI99 #3a slice2: a CIK is zero-padded to the documented ten digits", () => {
-  const base = { registerCode: "US_SEC_EDGAR", entityType: "CORP" };
-  for (const sourceIdentifier of ["320193", "0000320193", "320-193", "320 193"]) {
-    assert.equal(ok({ ...base, sourceIdentifier }).identity.normalizedIdentifier, "0000320193");
-  }
-  assert.equal(ok({ ...base, sourceIdentifier: "1" }).identity.normalizedIdentifier, "0000000001");
-  for (const sourceIdentifier of ["0", "00000000000", "CIK0000320193", "", "32019X"]) {
-    assert.equal(
-      failure({ ...base, sourceIdentifier }),
-      "IDENTIFIER_UNUSABLE",
-      `CIK ${JSON.stringify(sourceIdentifier)} must be rejected`,
-    );
-  }
 });
 
 test("AI99 #3a slice2: an entity type is normalized but non-ASCII legal forms survive", () => {

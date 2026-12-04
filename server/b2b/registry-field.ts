@@ -42,7 +42,8 @@ export const REGISTRY_ACCESS_CHANNELS = Object.freeze([
   "REGISTRY_REST",
   "REGISTRY_SOAP",
   "MANUAL_PORTAL_ONLY",
-  "UNAVAILABLE",
+  "UNAVAILABLE",  // established that this register offers no usable channel
+  "UNKNOWN",      // not yet established; never read as "no channel exists"
 ] as const);
 
 export type RegistryAccessChannel = (typeof REGISTRY_ACCESS_CHANNELS)[number];

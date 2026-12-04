@@ -1,0 +1,286 @@
+// AI99 Phase 3a — source-specific person-role semantics.
+//
+// US state registers publish registered agents, incorporators/organizers,
+// officers, directors, managers and members, and those roles mean different
+// things. These tests hold the separations: the source's own code and wording
+// survive verbatim, our category is derived and fail-closed, and no listing is
+// promoted into legal representation, executive authority or commercial
+// decision-making.
+//
+// Every person, role code and organization below is synthetic.
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  NEVER_AUTHORITATIVE_CATEGORIES,
+  PERSON_ROLE_CATEGORIES,
+  SOURCE_ROLE_CATEGORY_MAP,
+  classifySourceRole,
+  isNeverAuthoritativeCategory,
+  isPersonRoleCategory,
+  readSourcePersonRole,
+  roleMayEstablishCommercialDecisionMaking,
+  roleMayEstablishExecutiveAuthority,
+  roleMayEstablishLegalRepresentation,
+  roleSemanticsAreLegalRepresentation,
+} from "../server/b2b/registry-person-role.ts";
+import {
+  EE_ARIREGISTER_OPEN_DATA,
+  UK_COMPANIES_HOUSE_REST,
+} from "../server/b2b/registry-capability-catalogue.ts";
+import { findUsStateCapability } from "../server/b2b/registry-us-state-catalogue.ts";
+import { absentField } from "../server/b2b/registry-field.ts";
+import { buildRegistryPersonRecord } from "../server/b2b/registry-record.ts";
+import {
+  buildLegalRepresentativeEvidence,
+  buildCommercialRoleEvidence,
+  canPromoteLegalRoleToCommercialRole,
+  canPromoteCommercialTitleToLegalAuthority,
+} from "../server/b2b/b2b-role-evidence.ts";
+import { isSha256Hex } from "../server/b2b/registry-canonical.ts";
+import {
+  EE_IDENTITY,
+  FIXTURE_OBSERVED_AT,
+  fixtureProvenance,
+  fixtureRepresentative,
+} from "./helpers/b2b-registry-fixtures.js";
+import { organizationRegistryKey } from "../server/b2b/registry-identity.ts";
+
+const ORGANIZATION_KEY = organizationRegistryKey(EE_IDENTITY);
+const SOURCE = "urn:b2b-fixture:ee-open-data:row-1";
+
+/** A person record with a chosen verbatim role code and effective dates. */
+function personWithRole(roleCode, { text = "Fixture role wording", terminated = null } = {}) {
+  const fields = { ...fixtureRepresentative({ roleCode, roleText: text, terminated }) };
+  delete fields.personVersion;
+  delete fields.evidenceDigest;
+  return buildRegistryPersonRecord(fields);
+}
+
+test("AI99 #3a US-D: the role categories are closed and keep every role apart", () => {
+  assert.deepEqual([...PERSON_ROLE_CATEGORIES], [
+    "REGISTERED_AGENT",
+    "INCORPORATOR_OR_ORGANIZER",
+    "OFFICER",
+    "DIRECTOR",
+    "MANAGER",
+    "MEMBER",
+    "LEGAL_REPRESENTATIVE",
+    "UNKNOWN_ROLE",
+  ]);
+  // Eight distinct members: none is an alias of another, so no two roles can
+  // be collapsed by assignment.
+  assert.equal(new Set(PERSON_ROLE_CATEGORIES).size, 8);
+  for (const category of PERSON_ROLE_CATEGORIES) assert.ok(isPersonRoleCategory(category));
+  for (const bad of ["representative", "AGENT", "", null, 0]) {
+    assert.equal(isPersonRoleCategory(bad), false);
+  }
+  // A registered agent, an organizer and an unclassified role can never carry
+  // authority of any kind.
+  assert.deepEqual([...NEVER_AUTHORITATIVE_CATEGORIES], [
+    "REGISTERED_AGENT", "INCORPORATOR_OR_ORGANIZER", "UNKNOWN_ROLE",
+  ]);
+  for (const category of NEVER_AUTHORITATIVE_CATEGORIES) {
+    assert.ok(isNeverAuthoritativeCategory(category));
+  }
+  assert.equal(isNeverAuthoritativeCategory("LEGAL_REPRESENTATIVE"), false);
+});
+
+test("AI99 #3a US-D: an unmapped role code stays unknown, never guessed", () => {
+  // No US state source has been verified, so no US role code is classified.
+  // These are exactly the codes a heuristic would be tempted by.
+  for (const code of [
+    "REGISTERED AGENT", "AGENT", "AGT", "ORGANIZER", "INCORPORATOR",
+    "PRESIDENT", "CEO", "DIRECTOR", "MANAGER", "MEMBER", "OFFICER",
+  ]) {
+    assert.equal(
+      classifySourceRole("US_CA_STATE_REGISTER", code), "UNKNOWN_ROLE",
+      `${code} must not be classified from an unverified register`,
+    );
+  }
+  // The mapping is keyed by register, so Estonian semantics are not inherited
+  // by an identically spelled code from another register.
+  assert.deepEqual(Object.keys(SOURCE_ROLE_CATEGORY_MAP), ["EE_ARIREGISTER|JUHL"]);
+  assert.equal(classifySourceRole("EE_ARIREGISTER", "JUHL"), "LEGAL_REPRESENTATIVE");
+  assert.equal(classifySourceRole("UK_COMPANIES_HOUSE", "JUHL"), "UNKNOWN_ROLE");
+  assert.equal(classifySourceRole("US_CA_STATE_REGISTER", "JUHL"), "UNKNOWN_ROLE");
+  // Nothing is derived from case, whitespace or absence.
+  assert.equal(classifySourceRole("EE_ARIREGISTER", "juhl"), "UNKNOWN_ROLE");
+  assert.equal(classifySourceRole("EE_ARIREGISTER", ""), "UNKNOWN_ROLE");
+  assert.equal(classifySourceRole(null, "JUHL"), "UNKNOWN_ROLE");
+  assert.equal(classifySourceRole("EE_ARIREGISTER", null), "UNKNOWN_ROLE");
+});
+
+test("AI99 #3a US-D: source role labels and effective dates survive normalization", () => {
+  const person = personWithRole("REGISTERED AGENT", { text: "Registered Agent (commercial)" });
+  const read = readSourcePersonRole({ capability: findUsStateCapability("CA"), person });
+  assert.equal(read.ok, true);
+  const role = read.role;
+  // Verbatim, with its original spacing, case and parentheses.
+  assert.equal(role.sourceRoleCode, "REGISTERED AGENT");
+  assert.equal(role.sourceRoleText, "Registered Agent (commercial)");
+  // The derived category sits beside the verbatim values, never over them.
+  assert.equal(role.category, "UNKNOWN_ROLE");
+  assert.equal(role.registerCode, "US_CA_STATE_REGISTER");
+  assert.equal(role.jurisdiction, "US-CA");
+  assert.ok(isSha256Hex(role.roleDigest));
+  assert.ok(Object.isFrozen(role));
+
+  // Effective dates survive, both ends.
+  const terminated = readSourcePersonRole({
+    capability: findUsStateCapability("CA"),
+    person: personWithRole("MANAGER", { terminated: "2024-05-06" }),
+  }).role;
+  assert.equal(terminated.effectiveTo, "2024-05-06");
+  assert.equal(typeof terminated.effectiveFrom, "string");
+  assert.notEqual(terminated.effectiveFrom, null);
+  // A different code, wording or date is a different role digest.
+  assert.notEqual(terminated.roleDigest, role.roleDigest);
+  assert.notEqual(
+    readSourcePersonRole({
+      capability: findUsStateCapability("CA"),
+      person: personWithRole("MANAGER"),
+    }).role.roleDigest,
+    terminated.roleDigest,
+  );
+
+  // No verified role code means no role at all, which is a different fact from
+  // a role we could not classify.
+  const fields = { ...fixtureRepresentative() };
+  delete fields.personVersion;
+  delete fields.evidenceDigest;
+  const roleless = buildRegistryPersonRecord({
+    ...fields,
+    registeredRoleCode: absentField("registeredRoleCode", "UNAVAILABLE",
+      fixtureProvenance("registeredRoleCode")),
+  });
+  assert.equal(
+    readSourcePersonRole({ capability: findUsStateCapability("CA"), person: roleless }).reason,
+    "NO_SOURCE_ROLE_CODE",
+  );
+  assert.equal(readSourcePersonRole({ capability: null, person }).reason, "CAPABILITY_UNUSABLE");
+});
+
+test("AI99 #3a US-D: a registered agent or organizer satisfies no authority gate", () => {
+  const capability = findUsStateCapability("DE");
+  for (const code of ["REGISTERED AGENT", "INCORPORATOR", "ORGANIZER", "PRESIDENT"]) {
+    const person = personWithRole(code);
+    const role = readSourcePersonRole({ capability, person }).role;
+    // The category refuses it first, so the refusal does not depend on the
+    // capability flag being set correctly.
+    assert.equal(role.category, "UNKNOWN_ROLE");
+    assert.deepEqual(roleSemanticsAreLegalRepresentation(role, capability), {
+      ok: false, reason: "ROLE_NEVER_IMPLIES_AUTHORITY",
+    });
+    assert.deepEqual(roleMayEstablishLegalRepresentation(role, capability), {
+      ok: false, reason: "ROLE_NEVER_IMPLIES_AUTHORITY",
+    });
+    // Executive authority and commercial decision-making are refused for every
+    // registry role, whatever the title says.
+    assert.equal(roleMayEstablishExecutiveAuthority(role), false);
+    assert.equal(roleMayEstablishCommercialDecisionMaking(role), false);
+    // And the evidence contract refuses it, so nothing downstream sees it as a
+    // legal representative.
+    assert.equal(
+      buildLegalRepresentativeEvidence({
+        organizationRegistryKey: ORGANIZATION_KEY,
+        capability: EE_ARIREGISTER_OPEN_DATA,
+        representative: person,
+        sourceLocator: SOURCE,
+        observedAt: FIXTURE_OBSERVED_AT,
+      }).reason,
+      "ROLE_NEVER_IMPLIES_AUTHORITY",
+      `${code} must not satisfy the legal-representative contract`,
+    );
+  }
+});
+
+test("AI99 #3a US-D: a source that does not characterize representation cannot establish it", () => {
+  // The UK register publishes officers but its documentation does not
+  // characterize a listed officer as the company's legal representative, and
+  // every unassessed state is UNKNOWN. Neither is permission.
+  assert.equal(UK_COMPANIES_HOUSE_REST.legalRepresentativeCharacterizationSupported, "UNKNOWN");
+  assert.equal(findUsStateCapability("TX").legalRepresentativeCharacterizationSupported, "UNKNOWN");
+  // A role carrying our LEGAL_REPRESENTATIVE category, presented against a
+  // source that does not characterize representation, is still refused.
+  const role = Object.freeze({
+    roleVersion: "b2b-person-role-v1",
+    registerCode: UK_COMPANIES_HOUSE_REST.registerCode,
+    jurisdiction: UK_COMPANIES_HOUSE_REST.jurisdiction,
+    sourceRoleCode: "DIRECTOR",
+    sourceRoleText: "Director",
+    category: "LEGAL_REPRESENTATIVE",
+    effectiveFrom: "2024-01-01",
+    effectiveTo: null,
+    roleDigest: "0".repeat(64),
+  });
+  assert.deepEqual(roleSemanticsAreLegalRepresentation(role, UK_COMPANIES_HOUSE_REST), {
+    ok: false, reason: "SOURCE_DOES_NOT_CHARACTERIZE_LEGAL_REPRESENTATION",
+  });
+  // A role from one register judged against another is refused as such.
+  assert.deepEqual(roleSemanticsAreLegalRepresentation(role, EE_ARIREGISTER_OPEN_DATA), {
+    ok: false, reason: "ROLE_FROM_ANOTHER_REGISTER",
+  });
+  // An officer/manager/member title is not legal representation on its own.
+  for (const category of ["OFFICER", "DIRECTOR", "MANAGER", "MEMBER"]) {
+    assert.deepEqual(
+      roleSemanticsAreLegalRepresentation(
+        { ...role, registerCode: "EE_ARIREGISTER", jurisdiction: "EE", category },
+        EE_ARIREGISTER_OPEN_DATA,
+      ),
+      { ok: false, reason: "ROLE_SEMANTICS_NOT_LEGAL_REPRESENTATION" },
+    );
+  }
+});
+
+test("AI99 #3a US-D: a terminated appointment is recorded, and is not current", () => {
+  const role = readSourcePersonRole({
+    capability: EE_ARIREGISTER_OPEN_DATA,
+    person: personWithRole("JUHL", { terminated: "2024-05-06" }),
+  }).role;
+  assert.equal(role.category, "LEGAL_REPRESENTATIVE");
+  // Its semantics are representation, so the fact is recordable...
+  assert.deepEqual(roleSemanticsAreLegalRepresentation(role, EE_ARIREGISTER_OPEN_DATA), { ok: true });
+  // ...but it is not current representation.
+  assert.deepEqual(roleMayEstablishLegalRepresentation(role, EE_ARIREGISTER_OPEN_DATA), {
+    ok: false, reason: "ROLE_TERMINATED",
+  });
+  const { evidence } = buildLegalRepresentativeEvidence({
+    organizationRegistryKey: ORGANIZATION_KEY,
+    capability: EE_ARIREGISTER_OPEN_DATA,
+    representative: personWithRole("JUHL", { terminated: "2024-05-06" }),
+    sourceLocator: SOURCE,
+    observedAt: FIXTURE_OBSERVED_AT,
+  });
+  assert.equal(evidence.terminatedOn, "2024-05-06");
+  assert.equal(evidence.representationCurrent, false);
+  assert.equal(evidence.roleCategory, "LEGAL_REPRESENTATIVE");
+});
+
+test("AI99 #3a US-D: the commercial dimension stays separately evidenced", () => {
+  // A registry role never crosses into the commercial contract, and a
+  // commercial title never crosses into legal authority. Both directions are
+  // constant refusals, not policy checks.
+  assert.equal(canPromoteLegalRoleToCommercialRole(), false);
+  assert.equal(canPromoteCommercialTitleToLegalAuthority(), false);
+  const role = readSourcePersonRole({
+    capability: EE_ARIREGISTER_OPEN_DATA,
+    person: personWithRole("JUHL"),
+  }).role;
+  assert.equal(roleMayEstablishCommercialDecisionMaking(role), false);
+  assert.equal(roleMayEstablishExecutiveAuthority(role), false);
+  // Commercial evidence takes no registry role: its input is a document served
+  // by the organization's own host, and there is no parameter for a role.
+  const commercial = buildCommercialRoleEvidence({
+    roleDimension: "COMMERCIAL_DECISION_MAKER",
+    organizationHost: "fixture-organization.example.invalid",
+    personName: "Fixture Ostujuht",
+    jobTitle: "Head of Procurement",
+    affiliationSourceUrl: "https://fixture-organization.example.invalid/about/team",
+    matchedForm: "LABELED_NAME_AND_TITLE",
+    observedAt: FIXTURE_OBSERVED_AT,
+  });
+  assert.equal(commercial.ok, true);
+  assert.equal("registeredRoleCode" in commercial.evidence, false);
+  assert.equal("roleCategory" in commercial.evidence, false);
+});

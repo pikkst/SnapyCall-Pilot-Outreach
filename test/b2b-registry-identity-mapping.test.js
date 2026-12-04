@@ -16,6 +16,9 @@ import {
   mayTreatAsOneOrganization,
   unregisteredOrganizationRef,
   promoteUnregisteredToRegistryKey,
+  STATE_REGISTRATION_RELATIONSHIPS,
+  buildRegistrationRelationship,
+  relationshipPermitsMerge,
 } from "../server/b2b/registry-identity-mapping.ts";
 import { normalizeRegistryIdentity, parentHostCandidate } from "../server/b2b/registry-identity.ts";
 import { comparisonKey, isSha256Hex } from "../server/b2b/registry-canonical.ts";
@@ -28,6 +31,13 @@ const key = (registerCode, entityType, sourceIdentifier) => {
   assert.equal(result.ok, true);
   return result.registryKey;
 };
+
+// A business formed in Delaware and qualified to transact business in
+// California: one business, two registrations, two state-issued identifiers.
+const DE_FORMATION = key("US_DE_STATE_REGISTER", "LLC", "7654321");
+const CA_QUALIFICATION = key("US_CA_STATE_REGISTER", "LLC", "202598765432");
+// The same identifier string issued by two different state registers.
+const CA_SHARED_NUMBER = key("US_CA_STATE_REGISTER", "LLC", "7654321");
 
 const EE_ONE = key("EE_ARIREGISTER", "OÜ", "11000001");
 const EE_TWO = key("EE_ARIREGISTER", "OÜ", "11000002");
@@ -261,4 +271,141 @@ test("AI99 #3a slice5: promotion requires a register-derived key", () => {
     );
   }
   assert.throws(() => promoteUnregisteredToRegistryKey({}, EE_ONE), /unregistered reference/);
+});
+
+// ---------------------------------------------------------------------------
+// Cross-state registrations
+// ---------------------------------------------------------------------------
+
+test("AI99 #3a US-C: a foreign qualification stays a separate registration", () => {
+  assert.deepEqual([...STATE_REGISTRATION_RELATIONSHIPS], [
+    "FOREIGN_QUALIFICATION",
+    "DOMESTIC_FORMATION_REFERENCE",
+    "SUCCESSOR_REGISTRATION",
+  ]);
+  // Two registrations, two identities, with no mapping and no signal: they do
+  // not collapse on their own.
+  assert.notEqual(DE_FORMATION, CA_QUALIFICATION);
+  const unrelated = classifyIdentityCollision(DE_FORMATION, CA_QUALIFICATION);
+  assert.equal(unrelated.outcome, "DISTINCT_ORGANIZATIONS");
+
+  const relationship = buildRegistrationRelationship({
+    relationship: "FOREIGN_QUALIFICATION",
+    statingOrganizationRegistryKey: CA_QUALIFICATION,
+    statingJurisdiction: "US-CA",
+    relatedOrganizationRegistryKey: DE_FORMATION,
+    relatedJurisdiction: "US-DE",
+    evidenceKind: "REGISTER_DECLARED_CROSS_REFERENCE",
+    sourceLocator: SOURCE,
+    observedAt: OBSERVED_AT,
+  });
+  // Both keys are retained, labelled by role, and neither is rewritten.
+  assert.equal(relationship.statingOrganizationRegistryKey, CA_QUALIFICATION);
+  assert.equal(relationship.relatedOrganizationRegistryKey, DE_FORMATION);
+  assert.equal(relationship.statingJurisdiction, "US-CA");
+  assert.equal(relationship.relatedJurisdiction, "US-DE");
+  assert.ok(isSha256Hex(relationship.evidenceDigest));
+  assert.ok(Object.isFrozen(relationship));
+  // A relationship is strictly weaker than identity: it never merges.
+  assert.equal(relationshipPermitsMerge(relationship), false);
+  assert.equal("canonicalOrganizationRegistryKey" in relationship, false);
+  assert.equal("mergedInto" in relationship, false);
+  // And a relationship is not a mapping, so it cannot reach the collision
+  // classifier's MAPPED_BY_EVIDENCE path by accident.
+  assert.equal(
+    classifyIdentityCollision(DE_FORMATION, CA_QUALIFICATION, { mappings: [relationship] }).outcome,
+    "DISTINCT_ORGANIZATIONS",
+  );
+});
+
+test("AI99 #3a US-C: a relationship needs a register statement or a named reviewer", () => {
+  const valid = {
+    relationship: "FOREIGN_QUALIFICATION",
+    statingOrganizationRegistryKey: CA_QUALIFICATION,
+    statingJurisdiction: "US-CA",
+    relatedOrganizationRegistryKey: DE_FORMATION,
+    relatedJurisdiction: "US-DE",
+    evidenceKind: "REGISTER_DECLARED_CROSS_REFERENCE",
+    sourceLocator: SOURCE,
+    observedAt: OBSERVED_AT,
+  };
+  assert.ok(buildRegistrationRelationship(valid));
+  const cases = [
+    [{ relationship: "SAME_COMPANY" }, /state registration relationship/],
+    // A shared number is not a foreign qualification.
+    [{ evidenceKind: "SHARED_STATUTORY_IDENTIFIER" }, /register statement or an attributable review/],
+    [{ evidenceKind: "HUMAN_REVIEWED" }, /attributable reviewer and note/],
+    [{ relatedOrganizationRegistryKey: CA_QUALIFICATION }, /two distinct registrations/],
+    [{ relatedJurisdiction: "US-CA" }, /two different jurisdictions/],
+    [{ sourceLocator: "http://registry.invalid/x" }, /https URL or a urn/],
+    [{ observedAt: "2026-06-01" }, /canonical observedAt/],
+    [{ reviewedBy: "Reviewer" }, /belong only to a human-reviewed relationship/],
+  ];
+  for (const [override, expected] of cases) {
+    assert.throws(
+      () => buildRegistrationRelationship({ ...valid, ...override }),
+      expected,
+      `override ${JSON.stringify(Object.keys(override))} must be rejected`,
+    );
+  }
+  // An attributable human review is admissible.
+  const reviewed = buildRegistrationRelationship({
+    ...valid,
+    evidenceKind: "HUMAN_REVIEWED",
+    reviewedBy: "fixture-reviewer",
+    reviewNote: "The California filing names the Delaware formation on its face.",
+  });
+  assert.equal(reviewed.evidenceKind, "HUMAN_REVIEWED");
+  assert.equal(relationshipPermitsMerge(reviewed), false);
+});
+
+test("AI99 US-C: the same number in two state registers is two identities", () => {
+  // Identical normalized identifier, different issuing state register.
+  assert.notEqual(DE_FORMATION, CA_SHARED_NUMBER);
+  assert.equal(
+    classifyIdentityCollision(DE_FORMATION, CA_SHARED_NUMBER).outcome,
+    "DISTINCT_ORGANIZATIONS",
+  );
+  // Even with every available signal raised at once.
+  const every = classifyIdentityCollision(DE_FORMATION, CA_SHARED_NUMBER, {
+    signals: { codes: [...COLLISION_SIGNAL_CODES] },
+  });
+  assert.equal(every.outcome, "REVIEW_REQUIRED");
+  assert.equal(mayTreatAsOneOrganization(every), false);
+});
+
+test("AI99 #3a US-C: agent, organizer and EIN signals are review-only", () => {
+  // Added for the US registers, at exactly the same strength as the others: a
+  // commercial registered agent serves tens of thousands of unrelated
+  // companies, and one person organizes many LLCs.
+  for (const code of ["SHARED_REGISTERED_AGENT", "SHARED_ORGANIZER", "SHARED_EIN_LIKE_STRING"]) {
+    assert.ok(COLLISION_SIGNAL_CODES.includes(code), `${code} must be a known signal`);
+    const classification = classifyIdentityCollision(DE_FORMATION, CA_QUALIFICATION, {
+      signals: { codes: [code] },
+    });
+    assert.equal(classification.outcome, "REVIEW_REQUIRED", `${code} must only raise a review`);
+    assert.equal(mayTreatAsOneOrganization(classification), false);
+  }
+  // An EIN is explicitly not a cross-state merge key, so it cannot even be
+  // supplied as a shared statutory identifier.
+  assert.throws(
+    () => buildRegistryIdentityMapping({
+      firstOrganizationRegistryKey: DE_FORMATION,
+      secondOrganizationRegistryKey: CA_QUALIFICATION,
+      evidenceKind: "SHARED_STATUTORY_IDENTIFIER",
+      statutoryIdentifier: "12-3456789",
+      sourceLocator: SOURCE,
+      observedAt: OBSERVED_AT,
+    }),
+    /federal EIN is not an admissible statutory mapping identifier/,
+  );
+  // A VAT identifier observed in both records still is admissible.
+  assert.ok(buildRegistryIdentityMapping({
+    firstOrganizationRegistryKey: EE_ONE,
+    secondOrganizationRegistryKey: UK_ONE,
+    evidenceKind: "SHARED_STATUTORY_IDENTIFIER",
+    statutoryIdentifier: "EE101234567",
+    sourceLocator: SOURCE,
+    observedAt: OBSERVED_AT,
+  }));
 });

@@ -77,6 +77,7 @@ test("AI99 #3a slice1: access channels are closed and separate from statuses", (
     "REGISTRY_SOAP",
     "MANUAL_PORTAL_ONLY",
     "UNAVAILABLE",
+    "UNKNOWN",
   ]);
   assert.ok(isRegistryAccessChannel("MANUAL_PORTAL_ONLY"));
   assert.equal(isRegistryAccessChannel("SCRAPE"), false);

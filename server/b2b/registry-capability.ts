@@ -15,15 +15,25 @@
 //     (the UK API data-reuse licence, EE charging above the documented daily
 //     ceiling, exact field nullability). Those must stay UNKNOWN rather than
 //     being optimistically recorded as supported.
-//   - There is no "PRODUCTION_READY" readiness state in this phase, by
-//     construction. §16.1 item 7 gates all registry personal-data processing
-//     behind jurisdiction-specific legal review, and §16.1 item 1 blocks the UK
-//     adapter outright. A catalogue entry cannot therefore claim production
-//     usability; adding such a state is a separate reviewed decision.
+//   - Coverage uses the accepted lifecycle vocabulary from §17.5:
+//     NOT_ASSESSED, DOCUMENTATION_VERIFIED, ACCESS_RESTRICTED,
+//     CONTRACT_REQUIRED, IMPLEMENTABLE, IMPLEMENTED, LIVE_VERIFIED,
+//     NOT_SUPPORTED. The last two cannot be declared in Phase 3a at all: no
+//     adapter is implemented and nothing is live, so `defineRegistryCapability`
+//     refuses them. A catalogue row is never evidence of live coverage.
+//   - NOT_ASSESSED is fail-closed and strictly so: an unassessed entry may not
+//     name an agency, a URL, a price, a limit, a term, a licence, a field or a
+//     freshness mode, and may not declare any search operation. That is what
+//     keeps fifty state rows from becoming fifty invented data sheets.
 //
 // This module performs no I/O and holds no state.
 import { canonicalDigest, comparableText, isCanonicalDate } from "./registry-canonical.ts";
 import { type RegistryAccessChannel, isRegistryAccessChannel } from "./registry-field.ts";
+import {
+  type RegistrySourceFamily,
+  isJurisdictionCode,
+  isRegistrySourceFamily,
+} from "./registry-jurisdiction.ts";
 
 /** Capability vocabulary. Shares no member with FieldStatus, by design. */
 export const CAPABILITY_SUPPORT_STATES = Object.freeze([
@@ -41,18 +51,37 @@ export function isCapabilitySupport(value: unknown): value is CapabilitySupport 
 }
 
 /**
- * How far an adapter may be used. No member asserts production readiness: in
- * Phase 3a every entry is either contract-only, legally blocked, or not
- * implementable on current official evidence.
+ * The accepted coverage lifecycle (§17.5). It answers "how far has this source
+ * actually been taken", and it is the only coverage vocabulary: a row in the
+ * catalogue is not an adapter, and an adapter is not live coverage.
  */
-export const REGISTRY_ADAPTER_READINESS = Object.freeze([
-  "OFFLINE_CONTRACT_ONLY",        // types and fixtures only; no live access authorized
-  "BLOCKED_PENDING_LEGAL_REVIEW", // a named legal question must be answered first
-  "NOT_A_SUITABLE_SOURCE",        // an interface exists but cannot satisfy our contracts
-  "NOT_IMPLEMENTABLE",            // no documented machine interface exists for us
+export const COVERAGE_LIFECYCLE_STATES = Object.freeze([
+  "NOT_ASSESSED",           // no official source verified; everything UNKNOWN
+  "DOCUMENTATION_VERIFIED", // official documentation read; no adapter exists
+  "ACCESS_RESTRICTED",      // a named access or licence question blocks use
+  "CONTRACT_REQUIRED",      // lawful automated access needs a signed agreement
+  "IMPLEMENTABLE",          // verified, lawful and testable; not yet built
+  "IMPLEMENTED",            // an adapter exists (not reachable in Phase 3a)
+  "LIVE_VERIFIED",          // verified against the live source (not in Phase 3a)
+  "NOT_SUPPORTED",          // no usable source for us on current evidence
 ] as const);
 
-export type RegistryAdapterReadiness = (typeof REGISTRY_ADAPTER_READINESS)[number];
+export type CoverageLifecycleState = (typeof COVERAGE_LIFECYCLE_STATES)[number];
+
+/** States that assert a built or live adapter. Unreachable in this phase. */
+export const COVERAGE_STATES_REQUIRING_RUNTIME: readonly CoverageLifecycleState[] = Object.freeze([
+  "IMPLEMENTED", "LIVE_VERIFIED",
+]);
+
+export function isCoverageLifecycleState(value: unknown): value is CoverageLifecycleState {
+  return typeof value === "string" &&
+    (COVERAGE_LIFECYCLE_STATES as readonly string[]).includes(value);
+}
+
+/** True only for a state that claims live coverage of real records. */
+export function coverageClaimsLiveSource(coverage: CoverageLifecycleState): boolean {
+  return coverage === "LIVE_VERIFIED";
+}
 
 /** The field vocabulary a capability may speak about. */
 export const REGISTRY_FIELD_KEYS = Object.freeze([
@@ -67,7 +96,7 @@ export const REGISTRY_FIELD_KEYS = Object.freeze([
   "organizationEmail",
   "organizationPhone",
   "declaredWebsite",
-  "legalRepresentatives",
+  "registeredPersons",
   "representationRights",
   "representativeEffectiveDates",
   "representativeNationalIdentityCode",
@@ -106,7 +135,7 @@ export interface RegistrySearchCapability {
 
 export interface RegistryAccessPolicy {
   readonly contractRequired: boolean;
-  readonly credentialKind: "NONE" | "API_KEY" | "USERNAME_PASSWORD" | "BEARER_TOKEN";
+  readonly credentialKind: "NONE" | "API_KEY" | "USERNAME_PASSWORD" | "BEARER_TOKEN" | "UNKNOWN";
   readonly automatedAccessPermitted: DocumentedFlag;
   /** The operator statement that establishes the line above. Never inferred. */
   readonly automatedAccessSourceUrl: string | null;
@@ -142,14 +171,28 @@ export interface RegistryPersonalDataPolicy {
 
 export interface RegistryCapability {
   readonly capabilityVersion: string;
+  /** ISO 3166-2 style. State-qualified for a US state register ("US-CA"). */
   readonly jurisdiction: string;
+  /** The issuing register slot, a separate axis from the jurisdiction. */
   readonly registerCode: string;
-  readonly registerDisplayName: string;
-  readonly operator: string;
+  readonly sourceFamily: RegistrySourceFamily;
+  /** Null while UNKNOWN. Never a placeholder name. */
+  readonly registerDisplayName: string | null;
+  /** The issuing agency, recorded separately. Null while UNKNOWN. */
+  readonly issuingAgencyName: string | null;
+  /** The official entity-search or documentation URL. Null while UNKNOWN. */
+  readonly officialSourceUrl: string | null;
   readonly channel: RegistryAccessChannel;
-  readonly readiness: RegistryAdapterReadiness;
-  /** Why it is not usable beyond offline contracts. Required, never empty. */
-  readonly readinessReason: string;
+  readonly coverage: CoverageLifecycleState;
+  /** Why the source sits at that coverage state. Required, never empty. */
+  readonly coverageReason: string;
+  /**
+   * Whether the source's own documentation characterizes a listed person as a
+   * legal representative. "UNKNOWN" is not permission: the role contracts
+   * refuse to derive legal authority from an officer or agent listing unless
+   * this is explicitly true.
+   */
+  readonly legalRepresentativeCharacterizationSupported: DocumentedFlag;
   /** Entity types this register issues identifiers for, in its own vocabulary. */
   readonly supportedEntityTypes: readonly string[];
   readonly search: RegistrySearchCapability;
@@ -161,8 +204,11 @@ export interface RegistryCapability {
   readonly personalData: RegistryPersonalDataPolicy;
   /** Honest coverage statement. Never implied, always written down. */
   readonly coverageLimitations: readonly string[];
-  /** ISO-8601 calendar date of our last review of the operator's terms. */
-  readonly lastTermsReviewAt: string;
+  /**
+   * The date we last reviewed this operator's own terms. Null means never
+   * reviewed, which is only admissible while coverage is NOT_ASSESSED.
+   */
+  readonly lastTermsReviewAt: string | null;
   readonly adapterPolicyVersion: string;
 }
 
@@ -197,6 +243,12 @@ function requireOptionalHttpsUrl(value: unknown, label: string): string | null {
  * Every tri-state and every documented limit must be stated explicitly: there
  * are no defaults, because a default would be an assumption about an operator's
  * terms that nobody reviewed.
+ *
+ * Two rules do the heavy lifting for the fifty-state catalogue:
+ *   - IMPLEMENTED and LIVE_VERIFIED are refused outright in this phase.
+ *   - NOT_ASSESSED is enforced, not merely declared: an unassessed entry cannot
+ *     carry an agency, URL, review date, licence fact, limit, price, field
+ *     support, freshness mode or search operation.
  */
 export function defineRegistryCapability(input: RegistryCapability): RegistryCapability {
   if (!input || typeof input !== "object") {
@@ -205,14 +257,25 @@ export function defineRegistryCapability(input: RegistryCapability): RegistryCap
   if (!CAPABILITY_VERSION.test(input.capabilityVersion ?? "")) {
     throw new TypeError("A lowercase versioned capability identifier is required");
   }
-  if (!/^[A-Z]{2}$/.test(input.jurisdiction ?? "") || !REGISTER_CODE.test(input.registerCode ?? "")) {
+  if (!isJurisdictionCode(input.jurisdiction) || !REGISTER_CODE.test(input.registerCode ?? "")) {
     throw new TypeError("A jurisdiction and register code are required");
+  }
+  if (!isRegistrySourceFamily(input.sourceFamily)) {
+    throw new TypeError("A known registry source family is required");
   }
   if (!isRegistryAccessChannel(input.channel)) {
     throw new TypeError("A known registry access channel is required");
   }
-  if (!(REGISTRY_ADAPTER_READINESS as readonly string[]).includes(input.readiness)) {
-    throw new TypeError("A known adapter readiness state is required");
+  if (!isCoverageLifecycleState(input.coverage)) {
+    throw new TypeError("A known coverage lifecycle state is required");
+  }
+  if (COVERAGE_STATES_REQUIRING_RUNTIME.includes(input.coverage)) {
+    // Nothing is built and nothing is live in Phase 3a, so neither state can be
+    // asserted here at all.
+    throw new TypeError(`Coverage ${input.coverage} asserts a runtime adapter, which Phase 3a has none of`);
+  }
+  if (!isDocumentedFlag(input.legalRepresentativeCharacterizationSupported)) {
+    throw new TypeError('legalRepresentativeCharacterizationSupported must be true, false or "UNKNOWN"');
   }
   for (const key of ["byRegistryIdentifier", "byOrganizationName", "byCriteria", "byRepresentativeName"] as const) {
     if (!isCapabilitySupport(input.search?.[key])) {
@@ -239,7 +302,7 @@ export function defineRegistryCapability(input: RegistryCapability): RegistryCap
     }
   }
   if (typeof input.access?.contractRequired !== "boolean" ||
-      !["NONE", "API_KEY", "USERNAME_PASSWORD", "BEARER_TOKEN"].includes(input.access?.credentialKind)) {
+      !["NONE", "API_KEY", "USERNAME_PASSWORD", "BEARER_TOKEN", "UNKNOWN"].includes(input.access?.credentialKind)) {
     throw new TypeError("An access policy with contractRequired and credentialKind is required");
   }
   if (!["REAL_TIME", "DAILY_BATCH", "PERIODIC", "UNKNOWN"].includes(input.freshness?.mode)) {
@@ -253,22 +316,75 @@ export function defineRegistryCapability(input: RegistryCapability): RegistryCap
     // An empty list would be a silent claim of complete coverage.
     throw new TypeError("At least one explicit coverage limitation is required");
   }
-  if (!isCanonicalDate(input.lastTermsReviewAt)) {
-    throw new TypeError("lastTermsReviewAt must be a calendar date we actually reviewed");
+  if (input.lastTermsReviewAt !== null && !isCanonicalDate(input.lastTermsReviewAt)) {
+    throw new TypeError("lastTermsReviewAt must be a calendar date we actually reviewed, or null");
   }
   if (!Array.isArray(input.supportedEntityTypes)) {
     throw new TypeError("supportedEntityTypes must be a list, possibly empty");
+  }
+
+  if (input.coverage === "NOT_ASSESSED") {
+    // Fail-closed, and checked rather than trusted. Each clause below is a fact
+    // that could only come from an official source we have not read yet.
+    if (input.lastTermsReviewAt !== null) {
+      throw new TypeError("An unassessed source cannot carry a terms review date");
+    }
+    for (const key of ["registerDisplayName", "issuingAgencyName", "officialSourceUrl"] as const) {
+      if (input[key] !== null) {
+        throw new TypeError(`An unassessed source cannot name ${key}`);
+      }
+    }
+    if (Object.values(fields).some(support => support !== "UNKNOWN")) {
+      throw new TypeError("An unassessed source cannot declare field support");
+    }
+    if (Object.values(input.search).some(support => support !== "UNKNOWN")) {
+      throw new TypeError("An unassessed source cannot declare a search operation");
+    }
+    if (input.access.automatedAccessPermitted !== "UNKNOWN" ||
+        input.access.automatedAccessSourceUrl !== null ||
+        input.access.contractRequired !== false ||
+        input.access.credentialKind !== "UNKNOWN" ||
+        input.access.maxRequestsPerWindow !== null || input.access.windowSeconds !== null ||
+        input.access.maxConcurrentRequests !== null || input.access.maxResponsesPerDay !== null ||
+        input.access.monetaryCostCentsPerCall !== null) {
+      throw new TypeError("An unassessed source cannot declare access facts");
+    }
+    if (input.licence.name !== null || input.licence.url !== null ||
+        input.licence.attributionRequired !== "UNKNOWN" ||
+        input.licence.bulkUseRestricted !== "UNKNOWN" ||
+        input.licence.marketingReusePermitted !== "UNKNOWN") {
+      throw new TypeError("An unassessed source cannot declare licence facts");
+    }
+    if (input.freshness.mode !== "UNKNOWN" || input.freshness.maxAcceptableAgeSeconds !== null) {
+      throw new TypeError("An unassessed source cannot declare freshness");
+    }
+    if (input.legalRepresentativeCharacterizationSupported !== "UNKNOWN") {
+      throw new TypeError("An unassessed source cannot characterize legal representation");
+    }
+    if (input.personalData.exposedFields.length > 0) {
+      throw new TypeError("An unassessed source cannot declare exposed personal data");
+    }
+    if (input.supportedEntityTypes.length > 0) {
+      throw new TypeError("An unassessed source cannot declare entity types");
+    }
+  } else if (input.lastTermsReviewAt === null) {
+    throw new TypeError("An assessed source must record when its terms were reviewed");
   }
 
   return Object.freeze({
     capabilityVersion: input.capabilityVersion,
     jurisdiction: input.jurisdiction,
     registerCode: input.registerCode,
-    registerDisplayName: requireBoundedNote(input.registerDisplayName, "register display name", 120),
-    operator: requireBoundedNote(input.operator, "operator name", 120),
+    sourceFamily: input.sourceFamily,
+    registerDisplayName: input.registerDisplayName === null
+      ? null : requireBoundedNote(input.registerDisplayName, "register display name", 120),
+    issuingAgencyName: input.issuingAgencyName === null
+      ? null : requireBoundedNote(input.issuingAgencyName, "issuing agency name", 160),
+    officialSourceUrl: requireOptionalHttpsUrl(input.officialSourceUrl, "officialSourceUrl"),
     channel: input.channel,
-    readiness: input.readiness,
-    readinessReason: requireBoundedNote(input.readinessReason, "readiness reason"),
+    coverage: input.coverage,
+    coverageReason: requireBoundedNote(input.coverageReason, "coverage reason"),
+    legalRepresentativeCharacterizationSupported: input.legalRepresentativeCharacterizationSupported,
     supportedEntityTypes: Object.freeze([...input.supportedEntityTypes].map(
       type => requireBoundedNote(type, "entity type", 32),
     )),
@@ -345,6 +461,26 @@ export function liveAccessDocumentedAsPermitted(capability: RegistryCapability):
     capability.access.automatedAccessSourceUrl !== null;
 }
 
+/**
+ * Whether anything about this source may be invoked or described as supported.
+ * An unassessed source answers false to every question, so a fifty-row
+ * catalogue cannot be read as fifty usable sources.
+ */
+export function isAssessed(capability: RegistryCapability): boolean {
+  return capability.coverage !== "NOT_ASSESSED";
+}
+
+export function mayInvokeSource(capability: RegistryCapability): boolean {
+  // Nothing is invocable in Phase 3a; this states the rule a transport would
+  // have to satisfy, and an unassessed source fails it first.
+  return false;
+}
+
+/** True only where the source's own documentation characterizes legal representation. */
+export function supportsLegalRepresentativeCharacterization(capability: RegistryCapability): boolean {
+  return capability.legalRepresentativeCharacterizationSupported === true;
+}
+
 export type FreshnessVerdict = "FRESH" | "STALE" | "UNKNOWN";
 
 /**
@@ -379,8 +515,12 @@ export function capabilityDigest(capability: RegistryCapability): string {
     capability.adapterPolicyVersion,
     capability.jurisdiction,
     capability.registerCode,
+    capability.sourceFamily,
     capability.channel,
-    capability.readiness,
+    capability.coverage,
+    capability.issuingAgencyName,
+    capability.officialSourceUrl,
+    String(capability.legalRepresentativeCharacterizationSupported),
     JSON.stringify(capability.search),
     // Sorted, so object key order cannot change the digest.
     JSON.stringify(Object.entries(capability.fields).sort(([a], [b]) => (a < b ? -1 : 1))),

@@ -1,4 +1,4 @@
-// Slice 4 — NormalizedRegistryRecord and LegalRepresentativeRecord.
+// Slice 4 — NormalizedRegistryRecord and RegistryPersonRecord.
 //
 // Three properties are load-bearing:
 //
@@ -44,7 +44,7 @@ import { organizationRegistryKey } from "./registry-identity.ts";
 import type { RegistryFieldKey } from "./registry-capability.ts";
 
 export const REGISTRY_RECORD_VERSION = "b2b-registry-record-v1";
-export const LEGAL_REPRESENTATIVE_VERSION = "b2b-legal-representative-v1";
+export const REGISTRY_PERSON_VERSION = "b2b-registry-person-v1";
 
 /** A register's own code plus the text it publishes for it. Never rewritten. */
 export interface CodedValue {
@@ -118,21 +118,30 @@ export const serializeNameElements = (value: PersonNameElements): string =>
   `name${part(value.given)}${part(value.family)}`;
 
 // ---------------------------------------------------------------------------
-// Legal representative
+// Registered person
 // ---------------------------------------------------------------------------
 
 /**
- * A person with registered standing in the organization, exactly as one
- * register reported them. Every member is a status-carrying observation, so a
- * register that does not publish representation rights yields NOT_SUPPORTED
- * rather than an empty-looking value.
+ * A person a register lists in connection with the organization, exactly as
+ * that register reported them. Every member is a status-carrying observation,
+ * so a register that does not publish representation rights yields
+ * NOT_SUPPORTED rather than an empty-looking value.
+ *
+ * It is NOT a legal representative. US state registers list registered agents,
+ * incorporators, organizers, officers, directors, managers and members, and
+ * those roles mean different things; a container called "legal representatives"
+ * would promote a commercial registered-agent company into a decision-maker by
+ * naming alone. The verbatim `registeredRoleCode` / `registeredRoleText` are
+ * what the source said; the classification and the authority gates live in
+ * `registry-person-role.ts` and refuse agents, organizers and unclassifiable
+ * titles by category.
  *
  * `registryPersonEmail` exists because one register documents such a field. It
  * is present-but-uninterpretable by CTO disposition and never satisfies
  * named-person email evidence; the evidence contracts in slice 7 refuse it.
  */
-export interface LegalRepresentativeRecord {
-  readonly representativeVersion: typeof LEGAL_REPRESENTATIVE_VERSION;
+export interface RegistryPersonRecord {
+  readonly personVersion: typeof REGISTRY_PERSON_VERSION;
   readonly fullName: RegistryField<string>;
   readonly nameElements: RegistryField<PersonNameElements>;
   /** Verbatim registered role. Never rewritten, never mapped away. */
@@ -151,19 +160,19 @@ export interface LegalRepresentativeRecord {
   readonly evidenceDigest: string;
 }
 
-export const LEGAL_REPRESENTATIVE_DIGEST_DOMAIN = "b2b.registry.legal-representative";
+export const REGISTRY_PERSON_DIGEST_DOMAIN = "b2b.registry.person";
 
-const REPRESENTATIVE_FIELD_ORDER = Object.freeze([
+const PERSON_FIELD_ORDER = Object.freeze([
   "fullName", "nameElements", "registeredRoleCode", "registeredRoleText",
   "representationRights", "appointedOn", "terminatedOn", "dateOfBirth",
   "nationality", "countryOfResidence", "serviceAddress", "nationalIdentityCode",
   "crossCompanyPersonIdentifier", "registryPersonEmail",
 ] as const);
 
-export type RepresentativeFieldName = (typeof REPRESENTATIVE_FIELD_ORDER)[number];
+export type RegistryPersonFieldName = (typeof PERSON_FIELD_ORDER)[number];
 
-export type LegalRepresentativeFields = {
-  readonly [K in RepresentativeFieldName]: K extends "nameElements"
+export type RegistryPersonFields = {
+  readonly [K in RegistryPersonFieldName]: K extends "nameElements"
     ? RegistryField<PersonNameElements>
     : K extends "representationRights"
       ? RegistryField<RepresentationRights>
@@ -179,11 +188,11 @@ export type LegalRepresentativeFields = {
  * declared status: there is no default, because a defaulted field would be an
  * unobserved claim. The digest covers all fourteen, in a fixed order.
  */
-export function buildLegalRepresentativeRecord(
-  fields: LegalRepresentativeFields,
-): LegalRepresentativeRecord {
+export function buildRegistryPersonRecord(
+  fields: RegistryPersonFields,
+): RegistryPersonRecord {
   const parts: (string | null)[] = [];
-  for (const name of REPRESENTATIVE_FIELD_ORDER) {
+  for (const name of PERSON_FIELD_ORDER) {
     const field = (fields as Record<string, RegistryField<unknown>>)[name];
     if (!field || typeof field.status !== "string" || !field.provenance) {
       throw new TypeError(`Representative field ${name} must be an observed registry field`);
@@ -193,18 +202,18 @@ export function buildLegalRepresentativeRecord(
     }
     parts.push(field.status, field.provenance.evidenceDigest);
   }
-  const evidenceDigest = canonicalDigest(LEGAL_REPRESENTATIVE_DIGEST_DOMAIN, [
-    LEGAL_REPRESENTATIVE_VERSION,
+  const evidenceDigest = canonicalDigest(REGISTRY_PERSON_DIGEST_DOMAIN, [
+    REGISTRY_PERSON_VERSION,
     ...parts,
   ]);
   return Object.freeze({
-    representativeVersion: LEGAL_REPRESENTATIVE_VERSION,
+    personVersion: REGISTRY_PERSON_VERSION,
     ...fields,
     evidenceDigest,
-  }) as LegalRepresentativeRecord;
+  }) as RegistryPersonRecord;
 }
 
-export const serializeLegalRepresentative = (value: LegalRepresentativeRecord): string =>
+export const serializeRegistryPerson = (value: RegistryPersonRecord): string =>
   part(value.evidenceDigest);
 
 // ---------------------------------------------------------------------------
@@ -240,7 +249,8 @@ export interface NormalizedRegistryRecord {
   /** A register-declared claim, not a corroborated host. */
   readonly declaredWebsite: ObservedField<string>;
 
-  readonly legalRepresentatives: ObservedCollection<LegalRepresentativeRecord>;
+  /** Every person the register listed, in any role. Not a representative list. */
+  readonly registeredPersons: ObservedCollection<RegistryPersonRecord>;
 
   readonly retrieval: RecordRetrievalMeta;
   readonly recordDigest: string;
@@ -253,7 +263,7 @@ const RECORD_FIELD_NAMES = Object.freeze([
 ] as const);
 
 const RECORD_COLLECTION_NAMES = Object.freeze([
-  "alternativeNames", "activityClassification", "legalRepresentatives",
+  "alternativeNames", "activityClassification", "registeredPersons",
 ] as const);
 
 export type RecordFieldName = (typeof RECORD_FIELD_NAMES)[number];

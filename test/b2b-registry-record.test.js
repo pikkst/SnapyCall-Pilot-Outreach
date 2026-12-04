@@ -1,12 +1,12 @@
-// AI99 Phase 3a slice 4 — NormalizedRegistryRecord and LegalRepresentativeRecord.
+// AI99 Phase 3a slice 4 — NormalizedRegistryRecord and RegistryPersonRecord.
 // All data is synthetic; see test/helpers/b2b-registry-fixtures.js for provenance.
 import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
   REGISTRY_RECORD_VERSION,
-  LEGAL_REPRESENTATIVE_VERSION,
-  buildLegalRepresentativeRecord,
+  REGISTRY_PERSON_VERSION,
+  buildRegistryPersonRecord,
   buildNormalizedRegistryRecord,
   refreshNormalizedRegistryRecord,
   registryRecordDigest,
@@ -124,7 +124,7 @@ test("AI99 #3a slice4: a member observed elsewhere is rejected, not attached", (
     /must be an observation envelope/,
   );
   assert.throws(
-    () => buildNormalizedRegistryRecord({ ...record, legalRepresentatives: undefined }),
+    () => buildNormalizedRegistryRecord({ ...record, registeredPersons: undefined }),
     /must be an observation envelope/,
   );
   assert.throws(() => buildNormalizedRegistryRecord({ ...record, identity: null }), /identity is required/);
@@ -159,12 +159,12 @@ test("AI99 #3a slice4: limitations are derived from the record, not asserted", (
   // Answers are not limitations, in either answered form.
   assert.equal(byField.has("organizationName"), false);
   assert.equal(byField.has("alternativeNames"), false);
-  assert.equal(byField.has("legalRepresentatives"), false);
+  assert.equal(byField.has("registeredPersons"), false);
 
-  const blind = fixtureRecord({ absent: { organizationName: "STALE", legalRepresentatives: "WITHHELD" } });
+  const blind = fixtureRecord({ absent: { organizationName: "STALE", registeredPersons: "WITHHELD" } });
   const blindFields = new Map(recordLimitations(blind).map(entry => [entry.field, entry.status]));
   assert.equal(blindFields.get("organizationName"), "STALE");
-  assert.equal(blindFields.get("legalRepresentatives"), "WITHHELD");
+  assert.equal(blindFields.get("registeredPersons"), "WITHHELD");
 });
 
 test("AI99 #3a slice4: a failed refresh keeps the organization's prior evidence", () => {
@@ -173,7 +173,7 @@ test("AI99 #3a slice4: a failed refresh keeps the organization's prior evidence"
     observedAt: LATER,
     absent: {
       organizationName: "UNAVAILABLE",
-      legalRepresentatives: "UNAVAILABLE",
+      registeredPersons: "UNAVAILABLE",
       registeredAddress: "STALE",
     },
   });
@@ -182,10 +182,10 @@ test("AI99 #3a slice4: a failed refresh keeps the organization's prior evidence"
   // Current state is honest about the failure...
   assert.equal(merged.organizationName.current.status, "UNAVAILABLE");
   assert.equal(hasCurrentValue(merged.organizationName), false);
-  assert.equal(currentItemsOr(merged.legalRepresentatives, "FALLBACK"), "FALLBACK");
+  assert.equal(currentItemsOr(merged.registeredPersons, "FALLBACK"), "FALLBACK");
   // ...and nothing previously observed was destroyed.
   assert.equal(lastKnownValueOr(merged.organizationName, null), "Fixture Organization OÜ");
-  assert.equal(lastAnsweredItemsOr(merged.legalRepresentatives, null).length, 1);
+  assert.equal(lastAnsweredItemsOr(merged.registeredPersons, null).length, 1);
   assert.equal(lastKnownValueOr(merged.registeredAddress, null).locality, "Fixture City");
   assert.equal(merged.organizationName.history.length, 1);
   // The digest moved, so the change is visible rather than silent.
@@ -222,7 +222,7 @@ test("AI99 #3a slice4: a changed digest for one key is a change event", () => {
 test("AI99 #3a slice4: the record digest is pinned and covers every member", () => {
   assert.equal(
     fixtureRecord().recordDigest,
-    "1774d2609de850cf118a099b74ffab2cc672e018e8ff61c7c8cb23fda6e297a5",
+    "da3b578e6d7f36aa0446dd06fd90ec34495d77767730506da9d4094d0230fa40",
   );
   const base = fixtureRecord();
   for (const variant of [
@@ -241,10 +241,10 @@ test("AI99 #3a slice4: the record digest is pinned and covers every member", () 
 
 test("AI99 #3a slice4: a representative states all fourteen fields explicitly", () => {
   const representative = fixtureRepresentative();
-  assert.equal(representative.representativeVersion, LEGAL_REPRESENTATIVE_VERSION);
+  assert.equal(representative.personVersion, REGISTRY_PERSON_VERSION);
   assert.equal(
     representative.evidenceDigest,
-    "9d5de4be70a9882e9853c7fb1051869b823f88f6637839e1b03792e537e65ad8",
+    "c73a5f29cb590c80b84370235385e6d9492b68a88575fb2b92e56e064d8ffadd",
   );
   assert.ok(hasValue(representative.fullName));
   // The registered role is verbatim and is never rewritten.
@@ -281,15 +281,15 @@ test("AI99 #3a slice4: a representative states all fourteen fields explicitly", 
 test("AI99 #3a slice4: a representative with a missing or foreign field is rejected", () => {
   const complete = fixtureRepresentative();
   const fields = { ...complete };
-  delete fields.representativeVersion;
+  delete fields.personVersion;
   delete fields.evidenceDigest;
 
   assert.throws(
-    () => buildLegalRepresentativeRecord({ ...fields, nationality: undefined }),
+    () => buildRegistryPersonRecord({ ...fields, nationality: undefined }),
     /field nationality must be an observed registry field/,
   );
   assert.throws(
-    () => buildLegalRepresentativeRecord({
+    () => buildRegistryPersonRecord({
       ...fields,
       nationality: absentField("countryOfResidence", "NOT_SUPPORTED",
         fixtureProvenance("countryOfResidence")),
@@ -297,7 +297,7 @@ test("AI99 #3a slice4: a representative with a missing or foreign field is rejec
     /field nationality carries provenance for another field/,
   );
   assert.throws(
-    () => buildLegalRepresentativeRecord({ ...fields, fullName: { status: "VERIFIED_VALUE" } }),
+    () => buildRegistryPersonRecord({ ...fields, fullName: { status: "VERIFIED_VALUE" } }),
     /must be an observed registry field/,
   );
 });
@@ -343,7 +343,7 @@ test("AI99 #3a slice4: an incomplete or ambiguous registry record stays unusable
       organizationName: "UNAVAILABLE", legalForm: "UNAVAILABLE", entityStatus: "UNAVAILABLE",
       registeredAddress: "UNAVAILABLE", incorporationDate: "UNAVAILABLE",
       alternativeNames: "UNAVAILABLE", activityClassification: "UNAVAILABLE",
-      legalRepresentatives: "UNAVAILABLE",
+      registeredPersons: "UNAVAILABLE",
     },
   });
   assert.ok(isWellFormedRecordDigest(blind));
@@ -351,8 +351,8 @@ test("AI99 #3a slice4: an incomplete or ambiguous registry record stays unusable
   assert.equal(recordLimitations(blind).length >= 8, true);
   // Nothing in it can be read as a value, and nothing can be read as empty.
   assert.equal(lastKnownValueOr(blind.organizationName, "FALLBACK"), "FALLBACK");
-  assert.equal(currentItemsOr(blind.legalRepresentatives, "FALLBACK"), "FALLBACK");
-  assert.equal(lastAnsweredItemsOr(blind.legalRepresentatives, "FALLBACK"), "FALLBACK");
+  assert.equal(currentItemsOr(blind.registeredPersons, "FALLBACK"), "FALLBACK");
+  assert.equal(lastAnsweredItemsOr(blind.registeredPersons, "FALLBACK"), "FALLBACK");
 });
 
 test("AI99 #3a slice4: a representative collection records namesakes as separate rows", () => {
@@ -361,7 +361,7 @@ test("AI99 #3a slice4: a representative collection records namesakes as separate
   const first = fixtureRepresentative({ roleCode: "JUHL", roleText: "Board member" });
   const namesake = fixtureRepresentative({ roleCode: "N", roleText: "Council member" });
   const record = fixtureRecord({ representatives: [first, namesake] });
-  const items = currentItemsOr(record.legalRepresentatives, null);
+  const items = currentItemsOr(record.registeredPersons, null);
   assert.equal(items.length, 2);
   assert.notEqual(items[0].evidenceDigest, items[1].evidenceDigest);
   assert.equal(
@@ -369,7 +369,7 @@ test("AI99 #3a slice4: a representative collection records namesakes as separate
     valueOr(items[1].fullName, null),
     "the fixture deliberately gives both the same name",
   );
-  assert.equal(record.legalRepresentatives.current.completeAsserted, true);
+  assert.equal(record.registeredPersons.current.completeAsserted, true);
 });
 
 test("AI99 #3a slice4: the record observedAt and member observedAt stay consistent", () => {

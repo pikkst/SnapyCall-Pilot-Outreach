@@ -30,7 +30,7 @@ function stubAdapter(capability, { withRepresentativeSearch = false, extra = {} 
     supports: () => false,
     searchOrganizations: refuse,
     getOrganization: refuse,
-    getLegalRepresentatives: refuse,
+    getRegisteredPersons: refuse,
     ...(withRepresentativeSearch ? { searchRepresentatives: refuse } : {}),
     ...extra,
   };
@@ -80,7 +80,7 @@ test("AI99 #3a correction3: UNKNOWN support is neither invocable nor implementab
 });
 
 test("AI99 #3a adapter: every required operation must be present", () => {
-  for (const method of ["supports", "searchOrganizations", "getOrganization", "getLegalRepresentatives"]) {
+  for (const method of ["supports", "searchOrganizations", "getOrganization", "getRegisteredPersons"]) {
     const adapter = stubAdapter(EE_ARIREGISTER_OPEN_DATA);
     delete adapter[method];
     assert.throws(() => assertAdapterMatchesCapability(adapter), new RegExp(`implement ${method}`));

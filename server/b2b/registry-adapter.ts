@@ -30,7 +30,7 @@ import {
 import type { NormalizedRegistryIdentifier } from "./registry-identity.ts";
 import type { RegistryCollection } from "./registry-field.ts";
 import type {
-  LegalRepresentativeRecord,
+  RegistryPersonRecord,
   NormalizedRegistryRecord,
 } from "./registry-record.ts";
 
@@ -100,15 +100,15 @@ export interface RegistryAdapter {
     identifier: NormalizedRegistryIdentifier,
     ctx: RegistryCallContext,
   ): Promise<RegistryOutcome<NormalizedRegistryRecord>>;
-  getLegalRepresentatives(
+  getRegisteredPersons(
     identifier: NormalizedRegistryIdentifier,
     ctx: RegistryCallContext,
-  ): Promise<RegistryOutcome<RegistryCollection<LegalRepresentativeRecord>>>;
+  ): Promise<RegistryOutcome<RegistryCollection<RegistryPersonRecord>>>;
   /** Present only when the capability declares byRepresentativeName. */
   searchRepresentatives?(
     criteria: RepresentativeSearchCriteria,
     ctx: RegistryCallContext,
-  ): Promise<RegistryOutcome<RegistryCollection<LegalRepresentativeRecord>>>;
+  ): Promise<RegistryOutcome<RegistryCollection<RegistryPersonRecord>>>;
 }
 
 /** A capability that obliges the adapter to expose searchRepresentatives. */
@@ -131,7 +131,7 @@ export function mayInvokeRepresentativeSearch(capability: RegistryCapability): b
  */
 export function assertAdapterMatchesCapability(adapter: RegistryAdapter): void {
   if (!adapter?.capability) throw new TypeError("An adapter must publish its capability");
-  for (const method of ["supports", "searchOrganizations", "getOrganization", "getLegalRepresentatives"] as const) {
+  for (const method of ["supports", "searchOrganizations", "getOrganization", "getRegisteredPersons"] as const) {
     if (typeof adapter[method] !== "function") {
       throw new TypeError(`An adapter must implement ${method}`);
     }
