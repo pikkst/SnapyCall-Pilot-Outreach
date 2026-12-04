@@ -449,6 +449,13 @@ export async function checkEnrolledSourceStopLocked(tx,scope,now) {
 // and discovery run finalization. No new discovery calls are authorized.
 // Standalone quality-stop behavior is preserved — this only applies when
 // a full-run controller invokes it during the DISCOVERY stage.
+
+// The only persisted run code finishApprovedRunTask writes when the
+// campaign quality gate fires, and the only code a prior recovery writes.
+// Every other settled code is a reconciliation stop, not a quality stop.
+const DISCOVERY_QUALITY_STOP_CODE = "QUALITY_STOP";
+const DISCOVERY_FINALIZED_CODE = "DISCOVERY_FINALIZED_FOR_DOWNSTREAM";
+
 export async function recoverDiscoveryQualityStop(db, scope, {
   now = new Date(),
 } = {}) {
@@ -499,17 +506,34 @@ export async function recoverDiscoveryQualityStop(db, scope, {
     }
     // Verify the discovery run approval is in the expected settled state.
     // finishApprovedRunTask sets the run to PAUSED with QUALITY_STOP code
-    // when the campaign quality gate fires.
-    const run = await tx.researchCampaignRun.findUnique({
-      where: { campaignId: scope.campaignId },
-    });
-    if (!run || run.workspaceId !== scope.workspaceId ||
-        run.ownerId !== scope.ownerId) {
+    // when the campaign quality gate fires. Lock the run row as well:
+    // pauseApprovedRun settles the run WITHOUT the campaign lock, so without
+    // this the validated run state could change before finalization.
+    // Lock order stays membership -> campaign -> run, as on the claim path.
+    const runs = await tx.$queryRaw`
+      SELECT "id","status","lastCode" FROM "ResearchCampaignRun"
+      WHERE "campaignId" = ${scope.campaignId}
+        AND "workspaceId" = ${scope.workspaceId}
+        AND "ownerId" = ${scope.ownerId} FOR UPDATE`;
+    if (runs.length !== 1) {
       return { status: "BLOCKED", code: "DISCOVERY_RUN_NOT_FOUND" };
     }
+    const run = runs[0];
     if (!["PAUSED", "COMPLETED"].includes(run.status)) {
       return { status: "BLOCKED",
         code: "DISCOVERY_RUN_NOT_SETTLED" };
+    }
+    // A merely settled run is not proof of a quality stop. A generic pause
+    // (RUN_EXECUTION_UNCERTAIN, RUN_APPROVAL_EXPIRED, USER_STOPPED) may hide
+    // uncertain provider billing, and an unrelated COMPLETED run
+    // (CAMPAIGN_FINISHED) was never quality-stopped. Only the code the
+    // quality gate persists, or a prior recovery's own finalization, may
+    // advance downstream.
+    if (run.status === "PAUSED"
+      ? run.lastCode !== DISCOVERY_QUALITY_STOP_CODE
+      : run.lastCode !== DISCOVERY_FINALIZED_CODE) {
+      return { status: "BLOCKED",
+        code: "DISCOVERY_RUN_NOT_QUALITY_STOPPED" };
     }
     const observations = await tx.researchCampaignObservation.count({
       where: { campaignId: scope.campaignId },
@@ -521,24 +545,11 @@ export async function recoverDiscoveryQualityStop(db, scope, {
     if (observations > MAX_OBSERVATIONS) {
       return { status: "BLOCKED", code: "OBSERVATION_SNAPSHOT_LIMIT" };
     }
-    // Fence remaining queued discovery tasks. The quality gate in
-    // commitCampaignResearchResult deliberately preserves queued tasks
-    // so the original plan is visible for review. Recovery cancels them
-    // because the full-run is advancing to downstream verification.
-    const fenced = await tx.researchCampaignTask.updateMany({
-      where: { campaignId: scope.campaignId, status: "QUEUED" },
-      data: { status: "CANCELLED" },
-    });
-    // Finalize the discovery run approval so it cannot be resumed.
-    if (run.status === "PAUSED") {
-      await tx.researchCampaignRun.updateMany({
-        where: { campaignId: scope.campaignId,
-          workspaceId: scope.workspaceId, ownerId: scope.ownerId,
-          status: "PAUSED" },
-        data: { status: "COMPLETED",
-          lastCode: "DISCOVERY_FINALIZED_FOR_DOWNSTREAM" },
-      });
-    }
+    // Writes begin here. Returning from a $transaction callback COMMITS, so
+    // the only fallible status return must precede every write; anything
+    // that can still fail afterwards throws and rolls the whole recovery
+    // back. A half-applied recovery — tasks fenced or a run finalized
+    // without the campaign transition — must never be observable.
     const transition = await tx.researchCampaign.updateMany({
       where: { id: scope.campaignId, workspaceId: scope.workspaceId,
         ownerId: scope.ownerId, status: "QUALITY_STOP" },
@@ -548,6 +559,29 @@ export async function recoverDiscoveryQualityStop(db, scope, {
       return { status: "BLOCKED",
         code: "CAMPAIGN_QUALITY_STOP_TRANSITION_RACE" };
     }
+    // Finalize the discovery run approval so it cannot be resumed. The CAS
+    // repeats the proven quality-stop code; the run row is locked, so a miss
+    // means the settlement contract was violated and nothing may commit.
+    if (run.status === "PAUSED") {
+      const finalized = await tx.researchCampaignRun.updateMany({
+        where: { id: run.id, campaignId: scope.campaignId,
+          workspaceId: scope.workspaceId, ownerId: scope.ownerId,
+          status: "PAUSED", lastCode: DISCOVERY_QUALITY_STOP_CODE },
+        data: { status: "COMPLETED",
+          lastCode: DISCOVERY_FINALIZED_CODE },
+      });
+      if (finalized.count !== 1) {
+        throw new Error("DISCOVERY_RUN_FINALIZATION_CAS_CONFLICT");
+      }
+    }
+    // Fence remaining queued discovery tasks. The quality gate in
+    // commitCampaignResearchResult deliberately preserves queued tasks
+    // so the original plan is visible for review. Recovery cancels them
+    // because the full-run is advancing to downstream verification.
+    const fenced = await tx.researchCampaignTask.updateMany({
+      where: { campaignId: scope.campaignId, status: "QUEUED" },
+      data: { status: "CANCELLED" },
+    });
     await tx.auditEvent.create({ data: {
       actorId: scope.ownerId, entityId: scope.campaignId,
       action: "research.campaign.quality-stop.recovered",
@@ -557,6 +591,7 @@ export async function recoverDiscoveryQualityStop(db, scope, {
         observations, fencedQueuedTasks: fenced.count,
         discoveryRunFinalized: run.status === "PAUSED",
         discoveryRunPriorStatus: run.status,
+        discoveryRunPriorCode: run.lastCode,
         fullRunStage: "DISCOVERY",
         fullRunExpiresAt: full.expiresAt.toISOString(),
         reason: "FULL_RUN_DISCOVERY_QUALITY_STOP_WITH_EVIDENCE",

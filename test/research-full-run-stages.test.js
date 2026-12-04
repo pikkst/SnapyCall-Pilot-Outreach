@@ -622,7 +622,8 @@ function recoveryDb({
   fullStatus = "DISCOVERY", fullExpired = false,
   unsettled = 0, observations = 5,
   transitionSuccess = true,
-  runStatus = "PAUSED", queuedTasks = 2,
+  runStatus = "PAUSED", runCode = "QUALITY_STOP", queuedTasks = 2,
+  runFinalizeCount = 1, runFound = true,
 } = {}) {
   const events = [];
   const writes = [];
@@ -632,6 +633,15 @@ function recoveryDb({
         const sql = parts.join("?");
         if (sql.includes('FROM "PartnerMembership"'))
           return member ? [{ revokedAt: null }] : [];
+        // Must precede the ResearchCampaign branch: the campaign table name
+        // is a prefix of the run table name.
+        if (sql.includes('FROM "ResearchCampaignRun"')) {
+          assert.match(sql, /FOR UPDATE/,
+            "the discovery run row must be locked before finalization");
+          return runFound
+            ? [{ id: "run-1", status: runStatus, lastCode: runCode }]
+            : [];
+        }
         if (sql.includes('FROM "ResearchCampaign"'))
           return [{ id: scope.campaignId, status: campaignStatus }];
         throw new Error("Unexpected SQL: " + sql);
@@ -648,10 +658,12 @@ function recoveryDb({
         },
       },
       researchCampaignRun: {
-        findUnique: async () => ({ ...scope, status: runStatus }),
-        updateMany: async ({ data }) => {
+        updateMany: async ({ where, data }) => {
+          // The finalization CAS must re-prove the quality-stop code.
+          assert.equal(where.status, "PAUSED");
+          assert.equal(where.lastCode, "QUALITY_STOP");
           writes.push("run:" + data.status);
-          return { count: 1 };
+          return { count: runFinalizeCount };
         },
       },
       researchCampaignObservation: { count: async () => observations },
@@ -677,7 +689,18 @@ test("recovery succeeds, fences queued tasks and finalizes discovery run", async
   assert.equal(result.observations, 5);
   assert.equal(result.fencedQueuedTasks, 2);
   assert.deepEqual(events, ["research.campaign.quality-stop.recovered"]);
-  assert.deepEqual(writes, ["fence-queued", "run:COMPLETED"]);
+  // The campaign transition is the only fallible status return and runs
+  // first; the run finalization and task fencing follow it.
+  assert.deepEqual(writes, ["run:COMPLETED", "fence-queued"]);
+});
+
+test("recovery blocked when the discovery run row is absent", async () => {
+  const { db, events, writes } = recoveryDb({ runFound: false });
+  const result = await recoverDiscoveryQualityStop(db, scope, { now });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.code, "DISCOVERY_RUN_NOT_FOUND");
+  assert.deepEqual(events, []);
+  assert.deepEqual(writes, []);
 });
 
 test("recovery blocked by revoked workspace membership", async () => {
@@ -713,12 +736,50 @@ test("recovery blocked when discovery run is not settled", async () => {
   assert.deepEqual(events, []);
 });
 
-test("recovery skips run finalization when run is already COMPLETED", async () => {
-  const { db, events, writes } = recoveryDb({ runStatus: "COMPLETED" });
+test("recovery skips run finalization when a prior recovery already finalized it", async () => {
+  const { db, writes } = recoveryDb({ runStatus: "COMPLETED",
+    runCode: "DISCOVERY_FINALIZED_FOR_DOWNSTREAM" });
   const result = await recoverDiscoveryQualityStop(db, scope, { now });
   assert.equal(result.status, "RECOVERED");
   assert.deepEqual(writes, ["fence-queued"],
-    "no run update when already COMPLETED");
+    "no run update when already finalized");
+});
+
+// A settled run is not proof of a quality stop. Only the code the campaign
+// quality gate persists, or a prior recovery's own finalization, qualifies.
+for (const [runStatus, runCode] of [
+  ["PAUSED", "RUN_EXECUTION_UNCERTAIN"],
+  ["PAUSED", "RUN_APPROVAL_EXPIRED"],
+  ["PAUSED", "USER_STOPPED"],
+  ["PAUSED", "GOOGLE_SEARCH_DAILY_LIMIT"],
+  ["PAUSED", "RUN_LIMIT_REACHED"],
+  ["PAUSED", null],
+  ["COMPLETED", "CAMPAIGN_FINISHED"],
+  ["COMPLETED", "QUALITY_STOP"],
+  ["COMPLETED", null],
+]) {
+  test(`recovery blocked when settled run reason is ${runStatus}/${runCode}`, async () => {
+    const { db, events, writes } = recoveryDb({ runStatus, runCode });
+    const result = await recoverDiscoveryQualityStop(db, scope, { now });
+    assert.equal(result.status, "BLOCKED");
+    assert.equal(result.code, "DISCOVERY_RUN_NOT_QUALITY_STOPPED");
+    assert.deepEqual(events, []);
+    assert.deepEqual(writes, [], "no task fencing or run write");
+  });
+}
+
+// The run row is locked, so a missed finalization CAS means the settlement
+// contract was violated. It must roll the whole recovery back, never commit
+// a recovered campaign alongside an unfinalized discovery run.
+test("recovery rolls back entirely when the run finalization CAS misses", async () => {
+  const { db, events, writes } = recoveryDb({ runFinalizeCount: 0 });
+  await assert.rejects(
+    () => recoverDiscoveryQualityStop(db, scope, { now }),
+    /DISCOVERY_RUN_FINALIZATION_CAS_CONFLICT/,
+  );
+  assert.deepEqual(events, [], "no audit event is written");
+  assert.deepEqual(writes, ["run:COMPLETED"],
+    "task fencing is never reached");
 });
 
 test("recovery blocked when full-run is not in DISCOVERY", async () => {

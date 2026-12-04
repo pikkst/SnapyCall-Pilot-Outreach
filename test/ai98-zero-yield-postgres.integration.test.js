@@ -1549,9 +1549,22 @@ dualLegacyTest("Google Search quota serializes independent connections and fence
 
 // --- P1-04: quality-stop recovery concurrency ---
 
-import { recoverDiscoveryQualityStop } from "../server/research-full-run-stages.js";
+import { recoverDiscoveryQualityStop, transitionFullRunStage }
+  from "../server/research-full-run-stages.js";
 
-async function qualityStopFixture(db, { runtime = db } = {}) {
+// The controller only polls these stages; mirrored here so the test asserts
+// the contract rather than importing private controller state.
+const POLLED_STAGES = ["DISCOVERY", "EMAIL_TRIAGE", "SOURCE_PREPARE",
+  "SOURCE_RUNNING"];
+
+// The approval API only authorizes a clean, executable campaign with no
+// prior attempts or observations. Obtain the real immutable approval first,
+// then transition into the controlled quality-stop state exactly as
+// finishApprovedRunTask does. The approval envelope itself is never edited.
+async function qualityStopFixture(db, {
+  runtime = db, runStatus = "PAUSED", runCode = "QUALITY_STOP",
+  observations = 1, queuedTasks = 0,
+} = {}) {
   const nonce = randomUUID().slice(0, 8);
   const user = await db.partnerUser.create({ data: {
     emailNormalized: `test-qs-${nonce}@example.org`,
@@ -1562,10 +1575,11 @@ async function qualityStopFixture(db, { runtime = db } = {}) {
     partnerId: partner.id, userId: user.id, role: "PARTNER",
     inviteStatus: "ACCEPTED",
   } });
+  // RUNNING is an executable state for the existing approval API.
   const campaign = await db.researchCampaign.create({ data: {
     workspaceId: partner.id, ownerId: user.id,
     idempotencyKey: "qs-fixture-" + nonce, query: "AI quality stop test",
-    targetCount: 100, planVersion: "ai98-qs-test", status: "QUALITY_STOP",
+    targetCount: 100, planVersion: "ai98-qs-test", status: "RUNNING",
   } });
   const scope = { campaignId: campaign.id, workspaceId: partner.id,
     ownerId: user.id };
@@ -1584,26 +1598,70 @@ async function qualityStopFixture(db, { runtime = db } = {}) {
       confirmPublicInspection: true, confirmNoAutomaticRetry: true,
       confirmNoAutomaticSending: true },
   } }, { allocationEnrollment: scope });
-  assert.equal(approved.code, "FULL_RUN_APPROVED");
-  // Set state to QUALITY_STOP with DISCOVERY full-run, PAUSED run.
+  assert.equal(approved.code, "FULL_RUN_APPROVED",
+    "the fixture must obtain a real full-run approval");
+  const run = await db.researchCampaignRun.findUnique({
+    where: { campaignId: campaign.id } });
+  const full = await db.researchFullRun.findUnique({
+    where: { campaignId: campaign.id } });
+  assert.equal(run.status, "APPROVED");
+  assert.equal(full.status, "DISCOVERY",
+    "recovery only applies during the DISCOVERY stage");
+  const approvalEnvelope = { maxTasks: run.maxTasks,
+    maxWorstCaseCents: run.maxWorstCaseCents,
+    startedTasks: run.startedTasks,
+    committedWorstCaseCents: run.committedWorstCaseCents,
+    expiresAt: run.expiresAt.toISOString() };
+  // One settled discovery task, exactly as a completed paid call leaves it.
+  const settledTask = await db.researchCampaignTask.create({ data: {
+    campaignId: campaign.id, taskIndex: 0, taskKey: "qs-settled-0",
+    query: "experts", region: "US", facet: "test", resultLimit: 20,
+    status: "COMPLETED", attempts: 1, observedCount: observations,
+  } });
+  for (let i = 0; i < queuedTasks; i++) {
+    await db.researchCampaignTask.create({ data: {
+      campaignId: campaign.id, taskIndex: i + 1,
+      taskKey: "qs-queued-" + i, query: "experts", region: "US",
+      facet: "test", resultLimit: 20, status: "QUEUED",
+    } });
+  }
+  for (let i = 0; i < observations; i++) {
+    await db.researchCampaignObservation.create({ data: {
+      campaignId: campaign.id, taskId: settledTask.id,
+      evidenceKey: createHash("sha256").update(JSON.stringify(
+        ["synthetic person " + i, "AI_AUTOMATION",
+          "https://example.org/team"])).digest("hex"),
+      name: "Synthetic Person " + i, category: "AI_AUTOMATION",
+      citationUrl: "https://example.org/team",
+      rationale: "Synthetic fixture for quality-stop recovery test",
+      status: "UNVERIFIED",
+    } });
+  }
+  // Transition into the quality-stop state the campaign quality gate and
+  // finishApprovedRunTask actually persist. Limits stay immutable.
   await db.researchCampaign.update({
     where: { id: campaign.id }, data: { status: "QUALITY_STOP" } });
   await db.researchCampaignRun.update({
     where: { campaignId: campaign.id },
-    data: { status: "PAUSED", lastCode: "QUALITY_STOP" } });
-  // Add synthetic observations.
-  const evidenceKey = createHash("sha256").update(
-    JSON.stringify(["ada lovelace", "AI_AUTOMATION",
-      "https://example.org/ada"])).digest("hex");
-  await db.researchCampaignObservation.create({ data: {
-    campaignId: campaign.id, evidenceKey,
-    name: "Ada Lovelace", category: "AI_AUTOMATION",
-    citationUrl: "https://example.org/ada",
-    rationale: "Synthetic fixture for quality-stop recovery test",
-    status: "UNVERIFIED",
-  } });
-  return scope;
+    data: { status: runStatus, lastCode: runCode } });
+  return { ...scope, approvalEnvelope, runId: run.id, fullRunId: full.id };
 }
+
+// The immutable approval envelope must survive every recovery outcome.
+async function assertApprovalEnvelopeUnchanged(db, scope) {
+  const run = await db.researchCampaignRun.findUnique({
+    where: { campaignId: scope.campaignId } });
+  assert.deepEqual({ maxTasks: run.maxTasks,
+    maxWorstCaseCents: run.maxWorstCaseCents,
+    startedTasks: run.startedTasks,
+    committedWorstCaseCents: run.committedWorstCaseCents,
+    expiresAt: run.expiresAt.toISOString() }, scope.approvalEnvelope,
+  "recovery never rewrites approved discovery limits or commitments");
+}
+
+const recoveryAudits = (db, scope) => db.auditEvent.count({
+  where: { entityId: scope.campaignId,
+    action: "research.campaign.quality-stop.recovered" } });
 
 dualLegacyTest("real PostgreSQL: concurrent quality-stop recovery produces exactly one transition", async (db, owner, freshClient) => {
   const other = freshClient();
@@ -1615,35 +1673,118 @@ dualLegacyTest("real PostgreSQL: concurrent quality-stop recovery produces exact
       recoverDiscoveryQualityStop(other, scope, { now }),
     ]);
     const recovered = results.filter(r => r.status === "RECOVERED");
-    const blocked = results.filter(r =>
+    const losers = results.filter(r =>
       r.status === "UNCHANGED" || r.status === "BLOCKED");
     assert.equal(recovered.length, 1,
       "exactly one recovery wins the campaign row lock");
-    assert.equal(blocked.length, 1);
+    assert.equal(losers.length, 1);
     assert.equal(recovered[0].observations, 1);
-    // Verify final DB state.
-    const campaign = await db.researchCampaign.findUnique({
-      where: { id: scope.campaignId } });
+    // The loser observes the committed PARTIAL status, never stale state.
+    assert.equal(losers[0].status, "UNCHANGED");
+    assert.equal(losers[0].code, "CAMPAIGN_NOT_QUALITY_STOPPED");
+    assert.equal(losers[0].currentStatus, "PARTIAL");
+    const [campaign, run, full] = await Promise.all([
+      db.researchCampaign.findUnique({ where: { id: scope.campaignId } }),
+      db.researchCampaignRun.findUnique({ where: { campaignId: scope.campaignId } }),
+      db.researchFullRun.findUnique({ where: { campaignId: scope.campaignId } }),
+    ]);
     assert.equal(campaign.status, "PARTIAL");
-    const run = await db.researchCampaignRun.findUnique({
-      where: { campaignId: scope.campaignId } });
     assert.equal(run.status, "COMPLETED",
-      "discovery run finalized after recovery");
-    const audits = await db.auditEvent.findMany({
-      where: { entityId: scope.campaignId,
-        action: "research.campaign.quality-stop.recovered" } });
-    assert.equal(audits.length, 1,
+      "discovery run finalized exactly once");
+    assert.equal(run.lastCode, "DISCOVERY_FINALIZED_FOR_DOWNSTREAM");
+    assert.equal(full.status, "DISCOVERY",
+      "recovery never advances the full-run stage itself");
+    assert.equal(await recoveryAudits(db, scope), 1,
       "exactly one audit event from the winning recovery");
+    await assertApprovalEnvelopeUnchanged(db, scope);
   } finally {
     await other.$disconnect();
   }
 });
 
-dualLegacyTest("real PostgreSQL: recovery cannot overwrite a competing NEEDS_REVIEW transition", async (db, owner, freshClient) => {
+// A real competing full-run NEEDS_REVIEW transition on an independent
+// connection, not a campaign cancellation. Both paths take the same campaign
+// row lock, so hold the first operation's transaction open until the second
+// has entered and is blocked on that lock. This makes each commit order
+// deterministic instead of relying on scheduling luck.
+dualLegacyTest("real PostgreSQL: recovery and a competing NEEDS_REVIEW transition cannot overwrite each other", async (db, owner, freshClient) => {
+  for (const recoveryFirst of [true, false]) {
+    const other = freshClient();
+    let release;
+    let first, second;
+    try {
+      const scope = await qualityStopFixture(owner, { runtime: db });
+      const now = new Date();
+      let signalLocked;
+      const firstHasLocks = new Promise(resolve => { signalLocked = resolve; });
+      const commitGate = new Promise(resolve => { release = resolve; });
+      const held = { $transaction: (fn, options) => db.$transaction(async tx => {
+        const result = await fn(tx);
+        signalLocked(result);
+        await commitGate;
+        return result;
+      }, { ...options, timeout: 15_000 }) };
+      const recovery = client => recoverDiscoveryQualityStop(client, scope, { now });
+      const review = client => transitionFullRunStage(client, scope, {
+        from: "DISCOVERY", to: "NEEDS_REVIEW",
+        code: "DISCOVERY_REQUIRES_REVIEW", now });
+      first = recoveryFirst ? recovery(held) : review(held);
+      // Fail loudly rather than deadlocking if the lock barrier is not hit.
+      await Promise.race([firstHasLocks,
+        first.then(() => { throw Error("FIRST_LOCK_BARRIER_NOT_REACHED"); })]);
+      second = recoveryFirst ? review(other) : recovery(other);
+      // The second operation is now contending for the same campaign lock.
+      release();
+      const [a, b] = await Promise.all([first, second]);
+      const [campaign, run, full] = await Promise.all([
+        db.researchCampaign.findUnique({ where: { id: scope.campaignId } }),
+        db.researchCampaignRun.findUnique({ where: { campaignId: scope.campaignId } }),
+        db.researchFullRun.findUnique({ where: { campaignId: scope.campaignId } }),
+      ]);
+      // The review transition owns the full-run stage in both orders. It is
+      // not a polled stage, so downstream can never progress from it.
+      assert.equal(full.status, "NEEDS_REVIEW");
+      assert.ok(!POLLED_STAGES.includes(full.status),
+        "a review stage can never be polled as an active stage");
+      if (recoveryFirst) {
+        // Recovery committed first. Its campaign transition and run
+        // finalization are NOT reverted by the later NEEDS_REVIEW stage move.
+        assert.equal(a.status, "RECOVERED");
+        assert.equal(b.status, "NEEDS_REVIEW");
+        assert.equal(campaign.status, "PARTIAL",
+          "a committed recovery is not overwritten by NEEDS_REVIEW");
+        assert.equal(run.status, "COMPLETED");
+        assert.equal(run.lastCode, "DISCOVERY_FINALIZED_FOR_DOWNSTREAM");
+        assert.equal(await recoveryAudits(db, scope), 1);
+      } else {
+        // The review transition committed first, so the full-run left
+        // DISCOVERY and recovery must refuse to touch the campaign at all.
+        assert.equal(a.status, "NEEDS_REVIEW");
+        assert.equal(b.status, "BLOCKED");
+        assert.equal(b.code, "FULL_RUN_NOT_IN_DISCOVERY");
+        assert.equal(campaign.status, "QUALITY_STOP",
+          "a blocked recovery leaves the quality stop intact");
+        assert.equal(run.status, "PAUSED");
+        assert.equal(run.lastCode, "QUALITY_STOP",
+          "a blocked recovery never finalizes the discovery run");
+        assert.equal(await recoveryAudits(db, scope), 0);
+      }
+      await assertApprovalEnvelopeUnchanged(db, scope);
+      assert.equal(await db.researchSpendReservation.count({
+        where: { ownerId: scope.ownerId } }), 0,
+      "neither path reserves owner spend");
+    } finally {
+      release?.();
+      await Promise.allSettled([first, second]);
+      await other.$disconnect();
+    }
+  }
+});
+
+dualLegacyTest("real PostgreSQL: explicit cancellation is never overridden by recovery", async (db, owner, freshClient) => {
   const other = freshClient();
   try {
     const scope = await qualityStopFixture(owner, { runtime: db });
-    // Simulate a competing worker cancelling the campaign before recovery.
     await db.researchCampaign.update({
       where: { id: scope.campaignId },
       data: { status: "CANCELLED" } });
@@ -1655,33 +1796,122 @@ dualLegacyTest("real PostgreSQL: recovery cannot overwrite a competing NEEDS_REV
       where: { id: scope.campaignId } });
     assert.equal(campaign.status, "CANCELLED",
       "cancellation is not overridden by recovery");
+    assert.equal(await recoveryAudits(db, scope), 0);
+    await assertApprovalEnvelopeUnchanged(db, scope);
   } finally {
     await other.$disconnect();
   }
 });
 
 dualLegacyTest("real PostgreSQL: recovery fences queued tasks and finalizes discovery run", async (db, owner, freshClient) => {
-  try {
-    const scope = await qualityStopFixture(owner, { runtime: db });
-    // Add a queued task to verify fencing.
-    await db.researchCampaignTask.create({ data: {
-      campaignId: scope.campaignId, taskIndex: 0,
-      query: "test query", resultLimit: 10,
-      status: "QUEUED", observedCount: 0,
-    } });
+  const scope = await qualityStopFixture(owner, { runtime: db, queuedTasks: 2 });
+  const result = await recoverDiscoveryQualityStop(db, scope, {
+    now: new Date() });
+  assert.equal(result.status, "RECOVERED");
+  assert.equal(result.fencedQueuedTasks, 2);
+  const tasks = await db.researchCampaignTask.groupBy({
+    by: ["status"], where: { campaignId: scope.campaignId }, _count: true });
+  assert.deepEqual(Object.fromEntries(tasks.map(t => [t.status, t._count])),
+    { COMPLETED: 1, CANCELLED: 2 },
+    "queued tasks are fenced; the settled task is untouched");
+  const run = await db.researchCampaignRun.findUnique({
+    where: { campaignId: scope.campaignId } });
+  assert.equal(run.status, "COMPLETED");
+  assert.equal(run.lastCode, "DISCOVERY_FINALIZED_FOR_DOWNSTREAM");
+  await assertApprovalEnvelopeUnchanged(db, scope);
+});
+
+// A settled run alone is not proof of a quality stop. Each rejected pair is
+// a real persisted status/reason combination the existing approval paths
+// write: pauseApprovedRun, finishApprovedRunTask and stopApprovedCampaignRun.
+dualLegacyTest("real PostgreSQL: only a proven quality-stop discovery run may advance downstream", async (db, owner, freshClient) => {
+  for (const [runStatus, runCode, code] of [
+    ["PAUSED", "RUN_EXECUTION_UNCERTAIN", "DISCOVERY_RUN_NOT_QUALITY_STOPPED"],
+    ["PAUSED", "RUN_APPROVAL_EXPIRED", "DISCOVERY_RUN_NOT_QUALITY_STOPPED"],
+    ["PAUSED", "USER_STOPPED", "DISCOVERY_RUN_NOT_QUALITY_STOPPED"],
+    ["PAUSED", "GOOGLE_SEARCH_DAILY_LIMIT", "DISCOVERY_RUN_NOT_QUALITY_STOPPED"],
+    ["PAUSED", null, "DISCOVERY_RUN_NOT_QUALITY_STOPPED"],
+    ["COMPLETED", "CAMPAIGN_FINISHED", "DISCOVERY_RUN_NOT_QUALITY_STOPPED"],
+    ["COMPLETED", "QUALITY_STOP", "DISCOVERY_RUN_NOT_QUALITY_STOPPED"],
+    ["APPROVED", "QUALITY_STOP", "DISCOVERY_RUN_NOT_SETTLED"],
+    ["RUNNING", "QUALITY_STOP", "DISCOVERY_RUN_NOT_SETTLED"],
+  ]) {
+    const scope = await qualityStopFixture(owner, { runtime: db,
+      runStatus, runCode, queuedTasks: 2 });
     const result = await recoverDiscoveryQualityStop(db, scope, {
       now: new Date() });
-    assert.equal(result.status, "RECOVERED");
-    assert.equal(result.fencedQueuedTasks, 1);
-    const queued = await db.researchCampaignTask.count({
-      where: { campaignId: scope.campaignId, status: "QUEUED" } });
-    assert.equal(queued, 0, "all queued tasks fenced");
-    const cancelled = await db.researchCampaignTask.count({
-      where: { campaignId: scope.campaignId, status: "CANCELLED" } });
-    assert.equal(cancelled, 1, "queued tasks became CANCELLED");
+    const label = runStatus + "/" + runCode;
+    assert.equal(result.status, "BLOCKED", label);
+    assert.equal(result.code, code, label);
+    const [campaign, run, queued] = await Promise.all([
+      db.researchCampaign.findUnique({ where: { id: scope.campaignId } }),
+      db.researchCampaignRun.findUnique({ where: { campaignId: scope.campaignId } }),
+      db.researchCampaignTask.count({
+        where: { campaignId: scope.campaignId, status: "QUEUED" } }),
+    ]);
+    assert.equal(campaign.status, "QUALITY_STOP", label);
+    assert.equal(run.status, runStatus, label);
+    assert.equal(run.lastCode, runCode, label);
+    // A blocked recovery commits nothing: the queued discovery plan is
+    // still intact and visible for review.
+    assert.equal(queued, 2, label);
+    assert.equal(await recoveryAudits(db, scope), 0, label);
+    await assertApprovalEnvelopeUnchanged(db, scope);
+  }
+  // Only the proven pair advances, and a prior recovery's own finalization
+  // remains idempotently acceptable.
+  for (const [runStatus, runCode] of [
+    ["PAUSED", "QUALITY_STOP"],
+    ["COMPLETED", "DISCOVERY_FINALIZED_FOR_DOWNSTREAM"],
+  ]) {
+    const scope = await qualityStopFixture(owner, { runtime: db,
+      runStatus, runCode });
+    const result = await recoverDiscoveryQualityStop(db, scope, {
+      now: new Date() });
+    assert.equal(result.status, "RECOVERED", runStatus + "/" + runCode);
     const run = await db.researchCampaignRun.findUnique({
       where: { campaignId: scope.campaignId } });
     assert.equal(run.status, "COMPLETED");
     assert.equal(run.lastCode, "DISCOVERY_FINALIZED_FOR_DOWNSTREAM");
-  } finally { /* client closed by lane wrapper */ }
+    await assertApprovalEnvelopeUnchanged(db, scope);
+  }
+});
+
+// Downstream progression may never begin while a discovery call could still
+// be billed. Use the canonical task states the discovery executor persists.
+dualLegacyTest("real PostgreSQL: unresolved discovery spend blocks recovery and downstream progression", async (db, owner, freshClient) => {
+  for (const status of ["RUNNING", "PAUSED", "FAILED"]) {
+    const scope = await qualityStopFixture(owner, { runtime: db,
+      queuedTasks: 2 });
+    await db.researchCampaignTask.create({ data: {
+      campaignId: scope.campaignId, taskIndex: 9,
+      taskKey: "qs-unsettled-" + status, query: "experts", region: "US",
+      facet: "test", resultLimit: 20, status, attempts: 1,
+    } });
+    const result = await recoverDiscoveryQualityStop(db, scope, {
+      now: new Date() });
+    assert.equal(result.status, "BLOCKED", status);
+    assert.equal(result.code, "DISCOVERY_BILLING_RECONCILIATION_REQUIRED", status);
+    const [campaign, run, uncertain, queued] = await Promise.all([
+      db.researchCampaign.findUnique({ where: { id: scope.campaignId } }),
+      db.researchCampaignRun.findUnique({ where: { campaignId: scope.campaignId } }),
+      db.researchCampaignTask.count({
+        where: { campaignId: scope.campaignId, status } }),
+      db.researchCampaignTask.count({
+        where: { campaignId: scope.campaignId, status: "QUEUED" } }),
+    ]);
+    assert.equal(campaign.status, "QUALITY_STOP", status);
+    assert.equal(run.status, "PAUSED",
+      "an unreconciled run is never finalized");
+    assert.equal(run.lastCode, "QUALITY_STOP");
+    assert.equal(uncertain, 1, "the uncertain task is left for reconciliation");
+    assert.equal(queued, 2, "no queued task is fenced by a blocked recovery");
+    assert.equal(await recoveryAudits(db, scope), 0, status);
+    await assertApprovalEnvelopeUnchanged(db, scope);
+    // No settlement, reservation or ledger row may be created or replayed.
+    assert.equal(await db.researchSpendReservation.count({
+      where: { ownerId: scope.ownerId } }), 0, status);
+    assert.equal(await db.researchSpendMonth.count({
+      where: { ownerId: scope.ownerId } }), 0, status);
+  }
 });
