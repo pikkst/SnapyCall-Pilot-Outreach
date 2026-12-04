@@ -1,0 +1,26 @@
+{
+  "//": "AI99 B2B registry contract layer. Separate from the web tsconfig because these modules are Node-side, import each other with explicit .ts specifiers (so Node's type stripping can load them directly), and must not pull in DOM types.",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": [
+      "ES2022"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "types": [
+      "node"
+    ],
+    "strict": true,
+    "exactOptionalPropertyTypes": false,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "noEmit": true
+  },
+  "include": [
+    "server/b2b/**/*.ts"
+  ]
+}
