@@ -85,7 +85,7 @@ export function unassessedUsStateCapability(state: UsStateCode): RegistryCapabil
     },
     fields: {},
     access: {
-      contractRequired: false,
+      contractRequired: "UNKNOWN",
       credentialKind: "UNKNOWN",
       automatedAccessPermitted: "UNKNOWN",
       automatedAccessSourceUrl: null,

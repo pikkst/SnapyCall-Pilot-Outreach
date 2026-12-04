@@ -281,7 +281,10 @@ export const UK_COMPANIES_HOUSE_REST = defineRegistryCapability({
     crossCompanyPersonIdentifier: "CONDITIONAL",
   },
   access: {
-    contractRequired: false,
+    // The developer hub's terms-of-use page returns HTTP 404, so whether
+    // lawful automated access needs an agreement was never established. A
+    // self-service API key is not evidence that no contract is required.
+    contractRequired: "UNKNOWN",
     credentialKind: "API_KEY",
     // Access is available through the API, but the operator reserves the right
     // to ban applications without notice, so permission is not documented.
@@ -443,7 +446,9 @@ export const EU_BRIS_PORTAL = defineRegistryCapability({
   // interface. Nothing here is UNKNOWN-by-omission.
   fields: {},
   access: {
-    contractRequired: false,
+    // No machine interface is documented, so no access terms were read and the
+    // contract question is unanswered rather than answered "no".
+    contractRequired: "UNKNOWN",
     credentialKind: "NONE",
     automatedAccessPermitted: "UNKNOWN",
     automatedAccessSourceUrl: null,

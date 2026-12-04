@@ -106,10 +106,22 @@ is stripped, no separator is removed. `0001234` and `1234` stay two identities, 
 string is refused in the identifier field.
 
 **B — the fifty-state catalogue.** Exactly one row per state, every one `NOT_ASSESSED`, with no agency
-name, URL, channel, fee, limit, term, licence fact, freshness mode, field support, search operation,
-entity type, exposed personal data or review date. This is **enforced** by
-`defineRegistryCapability`, not merely declared in the file: each of those is a separate rejection
-with its own message. The coverage lifecycle is the only coverage vocabulary — `NOT_ASSESSED`,
+name, URL, channel, fee, limit, contract requirement, credential kind, licence fact, freshness mode,
+field support, search operation, entity type, exposed personal data or review date. This is
+**enforced** by `defineRegistryCapability`, not merely declared in the file: each of those is a
+separate rejection with its own message.
+
+`contractRequired` is a `DocumentedFlag` (`true | false | "UNKNOWN"`), not a boolean, and
+`"UNKNOWN"` is the only value a `NOT_ASSESSED` row may carry — **both** booleans are refused there.
+`false` would assert the negative fact that no agreement is needed for lawful automated access, which
+is a statement about terms nobody has read, and a Phase 3b consumer could read it as assurance that
+nothing stands in the way. The same reasoning moved two assessed rows to `"UNKNOWN"`: the Companies
+House terms-of-use page returns HTTP 404 (a self-service API key is not evidence that no contract is
+required), and BRIS documents no machine interface, so its access terms were never read. Only the
+Estonian open-data files (`false`, the operator permits automated use without an agreement), the
+Estonian REST services (`true`, a signed RIK agreement) and EDGAR (`false`, documented open access)
+keep an explicit answer. The field is inside the digested `access` object, so the Companies House,
+BRIS and all fifty state digests moved and were re-pinned. The coverage lifecycle is the only coverage vocabulary — `NOT_ASSESSED`,
 `DOCUMENTATION_VERIFIED`, `ACCESS_RESTRICTED`, `CONTRACT_REQUIRED`, `IMPLEMENTABLE`, `IMPLEMENTED`,
 `LIVE_VERIFIED`, `NOT_SUPPORTED` — and the last two are refused outright in this phase, since no
 adapter exists and nothing is live. A row is not an adapter: `mayInvokeSource` is `false` for every
@@ -185,6 +197,10 @@ No B2C identity, discovery, email-verification, campaign or approval gate was to
   candidate and never evidence.
 - No coverage state asserts production usability, by construction, and `IMPLEMENTED` / `LIVE_VERIFIED`
   cannot be declared at all in this phase.
+- No legal or access fact is stored as a boolean that could stand in for "not established":
+  `contractRequired`, `automatedAccessPermitted`, `attributionRequired`, `bulkUseRestricted`,
+  `marketingReusePermitted` and `legalRepresentativeCharacterizationSupported` are all tri-states, and
+  an unassessed source must carry `"UNKNOWN"` in every one of them.
 - `test/b2b-offline-isolation.test.js` scans all 4,069 code lines of the sixteen modules: the only
   runtime import anywhere is `node:crypto`, every other import is a sibling `./x.ts`, and no module
   contains `fetch(`, `require(`, `import(`, a filesystem call, `process.env`, a Prisma/database,

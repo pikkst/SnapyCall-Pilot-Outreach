@@ -36,6 +36,10 @@ import {
 } from "../server/b2b/registry-us-state-catalogue.ts";
 import {
   REGISTRY_CAPABILITY_CATALOGUE,
+  EE_ARIREGISTER_OPEN_DATA,
+  EE_ARIREGISTER_REST,
+  EU_BRIS_PORTAL,
+  UK_COMPANIES_HOUSE_REST,
   US_SEC_EDGAR_REST,
   capabilityKey,
 } from "../server/b2b/registry-capability-catalogue.ts";
@@ -44,6 +48,7 @@ import {
   defineRegistryCapability,
   fieldSupport,
   isAssessed,
+  isDocumentedFlag,
   liveAccessDocumentedAsPermitted,
   mayInvokeSource,
   supportsLegalRepresentativeCharacterization,
@@ -160,6 +165,10 @@ test("AI99 #3a US-B: an unassessed state source is supported by nothing", () => 
     assert.equal(entry.access.maxRequestsPerWindow, null);
     assert.equal(entry.access.maxResponsesPerDay, null);
     assert.equal(entry.access.credentialKind, "UNKNOWN");
+    // Whether lawful automated access needs an agreement is unread, not
+    // answered "no": `false` here would be a false assurance to a later
+    // consumer that no contract stands in the way.
+    assert.equal(entry.access.contractRequired, "UNKNOWN");
     assert.equal(entry.licence.name, null);
     assert.equal(entry.licence.marketingReusePermitted, "UNKNOWN");
     assert.equal(entry.freshness.mode, "UNKNOWN");
@@ -195,6 +204,10 @@ test("AI99 #3a US-B: NOT_ASSESSED is enforced, not merely declared", () => {
     [{ access: { ...unassessed.access, monetaryCostCentsPerCall: 0 } }, /cannot declare access facts/],
     [{ access: { ...unassessed.access, maxRequestsPerWindow: 10 } }, /cannot declare access facts/],
     [{ access: { ...unassessed.access, credentialKind: "API_KEY" } }, /cannot declare access facts/],
+    // Both booleans are refused: "no contract required" is as much a claim
+    // about unread terms as "a contract is required" is.
+    [{ access: { ...unassessed.access, contractRequired: false } }, /cannot declare access facts/],
+    [{ access: { ...unassessed.access, contractRequired: true } }, /cannot declare access facts/],
     [{ licence: { ...unassessed.licence, name: "CC BY 4.0" } }, /cannot declare licence facts/],
     [{ licence: { ...unassessed.licence, bulkUseRestricted: false } }, /cannot declare licence facts/],
     [{ freshness: { mode: "REAL_TIME", maxAcceptableAgeSeconds: null } }, /cannot declare freshness/],
@@ -210,6 +223,22 @@ test("AI99 #3a US-B: NOT_ASSESSED is enforced, not merely declared", () => {
       `override ${JSON.stringify(Object.keys(override))} must be rejected`,
     );
   }
+  // "UNKNOWN" is the only admissible value in this lifecycle state.
+  assert.ok(defineRegistryCapability({
+    ...unassessed,
+    access: { ...unassessed.access, contractRequired: "UNKNOWN" },
+  }));
+  // A non-flag value is refused by the shared documented-flag check first.
+  for (const bad of [null, "unknown", 0, "yes"]) {
+    assert.throws(
+      () => defineRegistryCapability({
+        ...unassessed,
+        access: { ...unassessed.access, contractRequired: bad },
+      }),
+      /access\.contractRequired must be true, false or/,
+    );
+  }
+
   // And a row can never claim a built or live adapter in this phase.
   for (const coverage of ["IMPLEMENTED", "LIVE_VERIFIED"]) {
     assert.throws(
@@ -244,4 +273,29 @@ test("AI99 #3a US-B: EDGAR is supplementary and is not state coverage", () => {
     entry => entry.sourceFamily === "STATE_BUSINESS_REGISTRY",
   );
   assert.equal(stateFamilyEntries.length, 50, "EDGAR must not be counted as state coverage");
+});
+
+test("AI99 #3a US-B: the contract requirement is unknown for all fifty states", () => {
+  for (const entry of US_STATE_CAPABILITIES) {
+    assert.equal(
+      entry.access.contractRequired, "UNKNOWN",
+      `${capabilityKey(entry)} must not assert whether a contract is required`,
+    );
+  }
+  // The assessed sources keep an explicit answer only where official
+  // documentation gave one: the Estonian open-data files are documented as
+  // usable without an agreement, the Estonian REST services require a signed
+  // RIK agreement, and the two sources whose terms were never readable stay
+  // unknown rather than assumed open.
+  assert.equal(EE_ARIREGISTER_OPEN_DATA.access.contractRequired, false);
+  assert.equal(EE_ARIREGISTER_REST.access.contractRequired, true);
+  assert.equal(UK_COMPANIES_HOUSE_REST.access.contractRequired, "UNKNOWN");
+  assert.equal(EU_BRIS_PORTAL.access.contractRequired, "UNKNOWN");
+  assert.equal(US_SEC_EDGAR_REST.access.contractRequired, false);
+  for (const entry of REGISTRY_CAPABILITY_CATALOGUE) {
+    assert.ok(
+      isDocumentedFlag(entry.access.contractRequired),
+      `${capabilityKey(entry)} must state the contract requirement as a documented flag`,
+    );
+  }
 });

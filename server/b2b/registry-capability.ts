@@ -134,7 +134,14 @@ export interface RegistrySearchCapability {
 }
 
 export interface RegistryAccessPolicy {
-  readonly contractRequired: boolean;
+  /**
+   * Whether lawful automated access needs a signed agreement with the
+   * operator. A tri-state, like every other legal/access fact here: an
+   * unassessed source has read no terms, and `false` would assert the
+   * negative fact that no contract is required. Only an explicit `true` or
+   * `false` backed by official documentation is admissible.
+   */
+  readonly contractRequired: DocumentedFlag;
   readonly credentialKind: "NONE" | "API_KEY" | "USERNAME_PASSWORD" | "BEARER_TOKEN" | "UNKNOWN";
   readonly automatedAccessPermitted: DocumentedFlag;
   /** The operator statement that establishes the line above. Never inferred. */
@@ -291,7 +298,7 @@ export function defineRegistryCapability(input: RegistryCapability): RegistryCap
     // A FieldStatus value here is exactly the §16.2 correction-1 mistake.
     fields[key] = support;
   }
-  for (const flag of ["automatedAccessPermitted"] as const) {
+  for (const flag of ["contractRequired", "automatedAccessPermitted"] as const) {
     if (!isDocumentedFlag(input.access?.[flag])) {
       throw new TypeError(`access.${flag} must be true, false or "UNKNOWN"`);
     }
@@ -301,8 +308,7 @@ export function defineRegistryCapability(input: RegistryCapability): RegistryCap
       throw new TypeError(`licence.${flag} must be true, false or "UNKNOWN"`);
     }
   }
-  if (typeof input.access?.contractRequired !== "boolean" ||
-      !["NONE", "API_KEY", "USERNAME_PASSWORD", "BEARER_TOKEN", "UNKNOWN"].includes(input.access?.credentialKind)) {
+  if (!["NONE", "API_KEY", "USERNAME_PASSWORD", "BEARER_TOKEN", "UNKNOWN"].includes(input.access?.credentialKind)) {
     throw new TypeError("An access policy with contractRequired and credentialKind is required");
   }
   if (!["REAL_TIME", "DAILY_BATCH", "PERIODIC", "UNKNOWN"].includes(input.freshness?.mode)) {
@@ -342,7 +348,9 @@ export function defineRegistryCapability(input: RegistryCapability): RegistryCap
     }
     if (input.access.automatedAccessPermitted !== "UNKNOWN" ||
         input.access.automatedAccessSourceUrl !== null ||
-        input.access.contractRequired !== false ||
+        // Not `false`: that would assert that no contract is required, which
+        // is a fact about terms nobody has read.
+        input.access.contractRequired !== "UNKNOWN" ||
         input.access.credentialKind !== "UNKNOWN" ||
         input.access.maxRequestsPerWindow !== null || input.access.windowSeconds !== null ||
         input.access.maxConcurrentRequests !== null || input.access.maxResponsesPerDay !== null ||
