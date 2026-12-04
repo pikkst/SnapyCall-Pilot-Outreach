@@ -1,6 +1,11 @@
 # AI99 — B2B Company and Decision-Maker Engine: Architecture Decision Record
 
-**Status:** proposed; awaiting CTO acceptance of the architecture gate.
+**Status:** audit record. Its Phase 1 comparison (§1) and Phase 2 audit (§2) stand; its decision
+sections (§3, §6) are superseded by
+[AI99 B2B Organization architecture proposal](AI99_B2B_ORGANIZATION_ARCHITECTURE_PROPOSAL.md),
+which generalizes "company" to "organization" under the confirmed business scope and adds the
+directory boundary, decision-maker relationship contract, provider reuse matrix and budget design.
+Read that proposal for the decisions; read this record for the evidence behind them.
 **Scope of this document:** CTO directive Phase 1 (LeadScout architecture comparison) and
 Phase 2 (SnapyCall implementation-level audit). Read-only; no runtime code changes.
 **SnapyCall baseline inspected:** `79de8dccca0f9dfee6882a802df78bbcb608becd` (branch `main`).
