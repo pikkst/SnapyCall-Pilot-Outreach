@@ -677,3 +677,57 @@ The following decisions are now closed:
 - Phase 3a: requires Phase 2R source feasibility and architecture acceptance first.
 
 **Current authorization:** Phase 2R read-only registry feasibility audit is authorized. No runtime, schema, live source access or spend authorization is granted.
+
+
+---
+
+## 13. Phase 2R findings incorporated
+
+Read-only registry source research was completed on 2026-12-04 under the §12.8 Phase 2R
+authorization. Full evidence, official documentation URLs, field matrices, the adapter interface and
+the normalized record contract are in
+[AI99 Phase 2R registry feasibility](AI99_PHASE2R_REGISTRY_FEASIBILITY.md). The findings that change
+or confirm sections of this proposal:
+
+**Confirms §12.1 (registry-first) with one sequencing constraint.** Estonian open data is the only
+examined path that is simultaneously contract-free, explicitly automation-permitted, licensed
+(CC BY 4.0) and carrying registry-card representatives with roles, dates and representation-rights
+text. The Estonian REST and XML services need a signed RIK agreement first, because RIK's terms of
+use clause 2.3 prohibits "automated scripts, programs or tools" outside four named exceptions, and
+the General Conditions clause 10.3 allow a contractual penalty of up to €10 000 per violation.
+Reading the Estonian portal with our public-page reader is therefore not an available access path at
+all.
+
+**Confirms §12.2 (registry identity first).** Every examined register issues a stable identifier
+(`ariregistri_kood`, `company_number`, `CIK`); none guarantees cross-register uniqueness. The
+composite key stands.
+
+**Narrows §12.6 (global coverage).** BRIS has **no documented machine interface** — it is a
+Commission-run search layer over national registers with a human document-basket workflow, so EU
+coverage must be built register by register. SEC EDGAR is a disclosure system for SEC-reporting
+filers with **no structured officers or directors dataset**, so a separate state-level adapter would
+be required for any broader US coverage, and US coverage must be recorded as `NOT_SUPPORTED` rather
+than implied.
+
+**Sharpens §3 (email contract).** No examined register classifies a mailbox as departmental, so the
+§3.2 mailbox gate remains entirely our own work. Companies House and EDGAR expose **no email field
+at all**. Estonia exposes a company-level email, and is the only source anywhere with a
+person-level `email` field — whose semantics are UNKNOWN and which therefore cannot satisfy the
+named-email gate until resolved.
+
+**Adds a transport requirement not previously identified.** Neither existing HTTP path can carry
+registry access: `pinnedHttps` is GET-only with no authorization header and a `text/html`
+content-type gate, and `trustedResearchPost` is JSON-only with no DNS pinning or host allowlist. A
+third, separately security-reviewed transport is required, and it belongs in its own PR.
+
+**Refines §12.7 (budget and quota).** Registry calls are not provider-billable, so they cannot be
+expressed as spend reservations at all — `reserveOwnerSpend` requires `worstCaseCents >= 1`. They
+need non-monetary count ceilings in the approval envelope, and per-register rather than per-workspace
+pacing: Estonia's documented limit of **one concurrent query per contract partner** cannot be met by
+workspace-level concurrency of 5, and the existing 35-second minimum dispatch interval would make
+Companies House's 600 requests per 5 minutes unreachable.
+
+**One legal gate remains open.** No examined operator page authorizes marketing reuse of registry
+personal data. Public availability of a director's name is not a lawful basis for contacting them,
+and this research found no operator statement supplying one. That is a gate before the first
+accepted registry-sourced contact.

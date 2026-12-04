@@ -6,6 +6,9 @@ sections (§3, §6) are superseded by
 which generalizes "company" to "organization" under the confirmed business scope and adds the
 directory boundary, decision-maker relationship contract, provider reuse matrix and budget design.
 Read that proposal for the decisions; read this record for the evidence behind them.
+Source-backed registry findings, which change the organization identity key from a website host
+to a jurisdiction-qualified registry identity, are in
+[AI99 Phase 2R registry feasibility](AI99_PHASE2R_REGISTRY_FEASIBILITY.md).
 **Scope of this document:** CTO directive Phase 1 (LeadScout architecture comparison) and
 Phase 2 (SnapyCall implementation-level audit). Read-only; no runtime code changes.
 **SnapyCall baseline inspected:** `79de8dccca0f9dfee6882a802df78bbcb608becd` (branch `main`).
