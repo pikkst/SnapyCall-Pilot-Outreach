@@ -27,9 +27,15 @@ import {
   valueOr,
   itemsOr,
   isWellFormedField,
+  isWellFormedCollection,
   collectionItemsDigest,
+  fieldIntegrityFailure,
+  verifyFieldEvidence,
+  collectionIntegrityFailure,
+  verifyCollectionEvidence,
 } from "../server/b2b/registry-field.ts";
 import { canonicalBytes, isSha256Hex } from "../server/b2b/registry-canonical.ts";
+import { US_STATE_CODES } from "../server/b2b/registry-jurisdiction.ts";
 
 const OBSERVED_AT = "2026-01-02T03:04:05.678Z";
 
@@ -410,4 +416,288 @@ test("AI99 #3a slice1: a collection digest is a bounded, order-sensitive fold", 
   assert.notEqual(digestOf([]), digestOf([""]));
   assert.equal(digestOf(["a", "b"]), digestOf(["a", "b"]));
   assert.throws(() => collectionItemsDigest(["a"], () => 1), /serializer must return a string/);
+});
+
+// ---------------------------------------------------------------------------
+// P1-01 — jurisdiction provenance
+// ---------------------------------------------------------------------------
+
+test("AI99 #3a P1-01: field provenance accepts state-qualified US jurisdictions", () => {
+  // The whole US path was previously unreachable from this module: the local
+  // /^[A-Z]{2}$/ accepted "EE" and refused every "US-XX" the catalogue builds.
+  for (const state of US_STATE_CODES) {
+    const field = verifiedValue("organizationName", "Fixture", text, provenance({
+      jurisdiction: `US-${state}`,
+      registerCode: `US_${state}_STATE_REGISTER`,
+      channel: "UNKNOWN",
+    }));
+    assert.equal(field.provenance.jurisdiction, `US-${state}`);
+    assert.ok(isWellFormedField(field));
+    assert.ok(verifyFieldEvidence(field, text));
+  }
+  // The three codes the directive names, and the two pre-existing countries.
+  for (const [jurisdiction, registerCode] of [
+    ["US-CA", "US_CA_STATE_REGISTER"],
+    ["US-DE", "US_DE_STATE_REGISTER"],
+    ["US-NY", "US_NY_STATE_REGISTER"],
+    ["EE", "EE_ARIREGISTER"],
+    ["GB", "UK_COMPANIES_HOUSE"],
+  ]) {
+    assert.ok(verifiedValue("organizationName", "Fixture", text, provenance({
+      jurisdiction, registerCode, channel: "UNKNOWN",
+    })));
+  }
+
+  // Malformed subdivisions and unsupported jurisdiction values.
+  for (const jurisdiction of [
+    "US-DC", "US-PR", "US-ZZ", "US-CAL", "US-0", "US-", "-CA",
+    "EE-XX", "GB-ENG", "us-ca", "USCA", "US_CA", "US-CA-X", "", null, undefined, 42,
+  ]) {
+    assert.throws(
+      () => verifiedValue("organizationName", "Fixture", text, provenance({
+        jurisdiction, registerCode: "US_CA_STATE_REGISTER", channel: "UNKNOWN",
+      })),
+      /Jurisdiction, register code, channel and observedAt|does not issue for/,
+      `jurisdiction ${String(jurisdiction)} must be rejected`,
+    );
+  }
+
+  // Register/jurisdiction mismatch: the exact case from the finding.
+  assert.throws(
+    () => verifiedValue("organizationName", "Fixture", text, provenance({
+      jurisdiction: "US-CA", registerCode: "US_NY_STATE_REGISTER", channel: "UNKNOWN",
+    })),
+    /states a jurisdiction its register does not issue for/,
+  );
+  assert.throws(
+    () => verifiedValue("organizationName", "Fixture", text, provenance({
+      jurisdiction: "GB", registerCode: "EE_ARIREGISTER",
+    })),
+    /states a jurisdiction its register does not issue for/,
+  );
+  assert.throws(
+    () => verifiedValue("organizationName", "Fixture", text, provenance({
+      jurisdiction: "US", registerCode: "US_CA_STATE_REGISTER", channel: "UNKNOWN",
+    })),
+    /states a jurisdiction its register does not issue for/,
+  );
+  // A register with no established owner constrains nothing, so EDGAR's own
+  // country-only capability row still produces observations.
+  assert.ok(verifiedValue("organizationName", "Fixture", text, provenance({
+    jurisdiction: "US", registerCode: "US_SEC_EDGAR", channel: "REGISTRY_REST",
+  })));
+});
+
+// ---------------------------------------------------------------------------
+// P2-01 — the restriction source URL is part of the claim
+// ---------------------------------------------------------------------------
+
+test("AI99 #3a P2-01: the restriction source URL changes the evidence digest", () => {
+  const withRestriction = sourceUrl => withheld("nationalIdentityCode", provenance({
+    restriction: { code: RESTRICTION.code, sourceUrl },
+  }));
+  const first = withRestriction("https://example.invalid/fixtures/access-policy");
+  const second = withRestriction("https://example.invalid/fixtures/other-policy");
+  // Identical inputs produce identical digests.
+  assert.equal(
+    withRestriction("https://example.invalid/fixtures/access-policy").provenance.evidenceDigest,
+    first.provenance.evidenceDigest,
+  );
+  // A different attributed statement is different evidence.
+  assert.notEqual(second.provenance.evidenceDigest, first.provenance.evidenceDigest);
+  // The code still participates too, independently of the URL.
+  assert.notEqual(
+    withheld("nationalIdentityCode", provenance({
+      restriction: { code: "OTHER_RESTRICTION", sourceUrl: RESTRICTION.sourceUrl },
+    })).provenance.evidenceDigest,
+    withheld("nationalIdentityCode", provenance({ restriction: RESTRICTION }))
+      .provenance.evidenceDigest,
+  );
+  // And it is covered for a collection as well as a field.
+  assert.notEqual(
+    absentCollection("alternativeNames", "WITHHELD", provenance({
+      restriction: { code: RESTRICTION.code, sourceUrl: "https://example.invalid/a" },
+    })).provenance.evidenceDigest,
+    absentCollection("alternativeNames", "WITHHELD", provenance({
+      restriction: { code: RESTRICTION.code, sourceUrl: "https://example.invalid/b" },
+    })).provenance.evidenceDigest,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// P1-05 — evidence digest integrity, one mutation category at a time
+// ---------------------------------------------------------------------------
+
+test("AI99 #3a P1-05: a verified field's digest validates against its own value", () => {
+  const field = verifiedValue("organizationName", "Fixture Organization OÜ", text, provenance());
+  assert.equal(fieldIntegrityFailure(field, text), null);
+  assert.ok(verifyFieldEvidence(field, text));
+  // Every absent status is verifiable too.
+  for (const status of ["VERIFIED_EMPTY", "UNAVAILABLE", "STALE", "NOT_SUPPORTED"]) {
+    assert.ok(verifyFieldEvidence(absentField("organizationName", status, provenance()), text));
+  }
+  assert.ok(verifyFieldEvidence(
+    withheld("nationalIdentityCode", provenance({ restriction: RESTRICTION })), text,
+  ));
+  // A serializer other than the one the field was built with does not verify:
+  // the digest covers the value's canonical form, not an arbitrary rendering.
+  assert.equal(fieldIntegrityFailure(field, value => `x${value}`), "EVIDENCE_DIGEST_MISMATCH");
+  // A serializer that is not a function, or throws, or returns a non-string.
+  assert.equal(fieldIntegrityFailure(field, null), "FIELD_MALFORMED");
+  assert.equal(fieldIntegrityFailure(field, () => { throw new Error("no"); }), "VALUE_NOT_SERIALIZABLE");
+  assert.equal(fieldIntegrityFailure(field, () => 42), "VALUE_NOT_SERIALIZABLE");
+});
+
+test("AI99 #3a P1-05: every mutation category is rejected", () => {
+  const field = verifiedValue("organizationName", "Fixture Organization OÜ", text, provenance());
+  const restricted = withheld("nationalIdentityCode", provenance({ restriction: RESTRICTION }));
+  const mutate = (base, changes) => ({ ...base, ...changes });
+  const mutateProvenance = (base, changes) => ({
+    ...base, provenance: { ...base.provenance, ...changes },
+  });
+
+  // 1. VALUE mutation with the stored digest left alone.
+  assert.equal(
+    fieldIntegrityFailure(mutate(field, { value: "Another Organization OÜ" }), text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  // The empty string is a different value from the observed one, not an absence.
+  assert.equal(
+    fieldIntegrityFailure(mutate(field, { value: "" }), text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+
+  // 2. STATUS mutation. Downgrading a verified value to an absent status, and
+  // promoting an absent field to VERIFIED_VALUE, are both detected.
+  assert.equal(
+    fieldIntegrityFailure(mutate(field, { status: "STALE", value: null }), text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  const unavailableField = absentField("organizationName", "UNAVAILABLE", provenance());
+  assert.equal(
+    fieldIntegrityFailure(
+      mutate(unavailableField, { status: "VERIFIED_VALUE", value: "Invented" }), text,
+    ),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  // VERIFIED_EMPTY and UNAVAILABLE are different claims and do not share a digest.
+  assert.equal(
+    fieldIntegrityFailure(mutate(unavailableField, { status: "VERIFIED_EMPTY" }), text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+
+  // 3. PROVENANCE mutation, member by member.
+  for (const changes of [
+    { jurisdiction: "GB", registerCode: "UK_COMPANIES_HOUSE" },
+    { registerCode: "UK_COMPANIES_HOUSE", jurisdiction: "GB" },
+    { channel: "REGISTRY_REST" },
+    { sourceLocator: "https://example.invalid/fixtures/other.json" },
+    { sourceLocator: null },
+    { observedAt: "2026-01-02T03:04:05.679Z" },
+    { registerAsOf: "2026-01-01T00:00:00.000Z" },
+    { fieldKey: "legalName" },
+  ]) {
+    assert.equal(
+      fieldIntegrityFailure(mutateProvenance(field, changes), text),
+      "EVIDENCE_DIGEST_MISMATCH",
+      `provenance mutation ${JSON.stringify(changes)} must be rejected`,
+    );
+  }
+
+  // 4. RESTRICTION mutation: the code, the attributed statement, and removal.
+  assert.equal(
+    fieldIntegrityFailure(mutateProvenance(restricted, {
+      restriction: { code: "OTHER_RESTRICTION", sourceUrl: RESTRICTION.sourceUrl },
+    }), text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  assert.equal(
+    fieldIntegrityFailure(mutateProvenance(restricted, {
+      restriction: { code: RESTRICTION.code, sourceUrl: "https://example.invalid/other" },
+    }), text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  // Dropping the restriction from a WITHHELD field fails the shape check first:
+  // WITHHELD without its imposing statement is not a well-formed field at all.
+  assert.equal(
+    fieldIntegrityFailure(mutateProvenance(restricted, { restriction: null }), text),
+    "FIELD_MALFORMED",
+  );
+  // Adding a restriction where none was observed is also detected.
+  assert.equal(
+    fieldIntegrityFailure(mutateProvenance(field, { restriction: RESTRICTION }), text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+
+  // 5. The digest itself, replaced with a well-shaped lie. This is the case
+  //    every consumer previously accepted, because it only checked the shape.
+  assert.equal(
+    fieldIntegrityFailure(mutateProvenance(field, { evidenceDigest: "0".repeat(64) }), text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  assert.equal(
+    fieldIntegrityFailure(mutateProvenance(field, { evidenceDigest: "nope" }), text),
+    "FIELD_MALFORMED",
+  );
+});
+
+test("AI99 #3a P1-05: a collection's items and completeness claim are both covered", () => {
+  const items = ["Fixture Alias One", "Fixture Alias Two"];
+  const collection = verifiedCollection("alternativeNames", items, text, provenance(), {
+    completeAsserted: true,
+  });
+  assert.ok(verifyCollectionEvidence(collection, text));
+  assert.ok(isWellFormedCollection(collection));
+
+  // Items mutated, digest untouched.
+  assert.equal(
+    collectionIntegrityFailure({ ...collection, items: ["Fixture Alias One"] }, text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  assert.equal(
+    collectionIntegrityFailure({ ...collection, items: [...items].reverse() }, text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  // The completeness CLAIM is part of the evidence: flipping it must not leave
+  // the digest valid, because "this is the whole set" is itself an assertion.
+  assert.equal(
+    collectionIntegrityFailure({ ...collection, completeAsserted: false }, text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  assert.notEqual(
+    verifiedCollection("alternativeNames", items, text, provenance(), { completeAsserted: false })
+      .provenance.evidenceDigest,
+    collection.provenance.evidenceDigest,
+  );
+  // Including on an explicitly empty answer.
+  assert.notEqual(
+    emptyCollection("alternativeNames", provenance(), { completeAsserted: true })
+      .provenance.evidenceDigest,
+    emptyCollection("alternativeNames", provenance(), { completeAsserted: false })
+      .provenance.evidenceDigest,
+  );
+  assert.equal(
+    collectionIntegrityFailure({
+      ...emptyCollection("alternativeNames", provenance(), { completeAsserted: true }),
+      completeAsserted: false,
+    }, text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  // An unanswered collection cannot be promoted into an answered one.
+  const unanswered = absentCollection("alternativeNames", "UNAVAILABLE", provenance());
+  assert.ok(verifyCollectionEvidence(unanswered, text));
+  assert.equal(
+    collectionIntegrityFailure({
+      ...unanswered, status: "VERIFIED_VALUE", items: ["Invented"], completeAsserted: false,
+    }, text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  assert.equal(
+    collectionIntegrityFailure({ ...unanswered, status: "VERIFIED_EMPTY", items: [] }, text),
+    "EVIDENCE_DIGEST_MISMATCH",
+  );
+  // And the shape rules still hold independently of the digest.
+  assert.equal(isWellFormedCollection({ ...unanswered, items: [] }), false);
+  assert.equal(isWellFormedCollection({ ...unanswered, completeAsserted: true }), false);
+  assert.equal(isWellFormedCollection(null), false);
 });

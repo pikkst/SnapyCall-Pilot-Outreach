@@ -41,6 +41,9 @@ import { isSha256Hex } from "../server/b2b/registry-canonical.ts";
 import {
   EE_IDENTITY,
   FIXTURE_OBSERVED_AT,
+  FIXTURE_ORGANIZATION_HOST,
+  fixtureDocumentPersonKey,
+  fixtureOrganizationDocument,
   fixtureProvenance,
   fixtureRepresentative,
 } from "./helpers/b2b-registry-fixtures.js";
@@ -49,13 +52,31 @@ import { organizationRegistryKey } from "../server/b2b/registry-identity.ts";
 const ORGANIZATION_KEY = organizationRegistryKey(EE_IDENTITY);
 const SOURCE = "urn:b2b-fixture:ee-open-data:row-1";
 
-/** A person record with a chosen verbatim role code and effective dates. */
-function personWithRole(roleCode, { text = "Fixture role wording", terminated = null } = {}) {
-  const fields = { ...fixtureRepresentative({ roleCode, roleText: text, terminated }) };
-  delete fields.personVersion;
-  delete fields.evidenceDigest;
-  return buildRegistryPersonRecord(fields);
+/**
+ * A person record with a chosen verbatim role code and effective dates,
+ * observed from a chosen register.
+ *
+ * The register is explicit because a person record now carries the one register
+ * all fourteen of its fields came from, and `readSourcePersonRole` requires
+ * that register to be the one whose capability interprets the role: the
+ * capability IS the vocabulary, so reading an Estonian record in California's
+ * vocabulary is a provenance error rather than a classification result.
+ */
+function personWithRole(roleCode, {
+  text = "Fixture role wording",
+  terminated = null,
+  jurisdiction = "EE",
+  registerCode = "EE_ARIREGISTER",
+} = {}) {
+  return fixtureRepresentative({
+    roleCode, roleText: text, terminated, jurisdiction, registerCode,
+  });
 }
+
+/** The same, observed from one US state's register. */
+const statePersonWithRole = (state, roleCode, options = {}) => personWithRole(roleCode, {
+  ...options, jurisdiction: `US-${state}`, registerCode: `US_${state}_STATE_REGISTER`,
+});
 
 test("AI99 #3a US-D: the role categories are closed and keep every role apart", () => {
   assert.deepEqual([...PERSON_ROLE_CATEGORIES], [
@@ -112,7 +133,9 @@ test("AI99 #3a US-D: an unmapped role code stays unknown, never guessed", () => 
 });
 
 test("AI99 #3a US-D: source role labels and effective dates survive normalization", () => {
-  const person = personWithRole("REGISTERED AGENT", { text: "Registered Agent (commercial)" });
+  const person = statePersonWithRole("CA", "REGISTERED AGENT", {
+    text: "Registered Agent (commercial)",
+  });
   const read = readSourcePersonRole({ capability: findUsStateCapability("CA"), person });
   assert.equal(read.ok, true);
   const role = read.role;
@@ -129,7 +152,7 @@ test("AI99 #3a US-D: source role labels and effective dates survive normalizatio
   // Effective dates survive, both ends.
   const terminated = readSourcePersonRole({
     capability: findUsStateCapability("CA"),
-    person: personWithRole("MANAGER", { terminated: "2024-05-06" }),
+    person: statePersonWithRole("CA", "MANAGER", { terminated: "2024-05-06" }),
   }).role;
   assert.equal(terminated.effectiveTo, "2024-05-06");
   assert.equal(typeof terminated.effectiveFrom, "string");
@@ -139,32 +162,57 @@ test("AI99 #3a US-D: source role labels and effective dates survive normalizatio
   assert.notEqual(
     readSourcePersonRole({
       capability: findUsStateCapability("CA"),
-      person: personWithRole("MANAGER"),
+      person: statePersonWithRole("CA", "MANAGER"),
     }).role.roleDigest,
     terminated.roleDigest,
   );
 
   // No verified role code means no role at all, which is a different fact from
   // a role we could not classify.
-  const fields = { ...fixtureRepresentative() };
+  const caProvenance = key => fixtureProvenance(key, {
+    jurisdiction: "US-CA", registerCode: "US_CA_STATE_REGISTER",
+  });
+  const fields = { ...statePersonWithRole("CA", "MANAGER") };
   delete fields.personVersion;
   delete fields.evidenceDigest;
+  delete fields.sourceJurisdiction;
+  delete fields.sourceRegisterCode;
   const roleless = buildRegistryPersonRecord({
     ...fields,
     registeredRoleCode: absentField("registeredRoleCode", "UNAVAILABLE",
-      fixtureProvenance("registeredRoleCode")),
+      caProvenance("registeredRoleCode")),
   });
   assert.equal(
     readSourcePersonRole({ capability: findUsStateCapability("CA"), person: roleless }).reason,
     "NO_SOURCE_ROLE_CODE",
   );
   assert.equal(readSourcePersonRole({ capability: null, person }).reason, "CAPABILITY_UNUSABLE");
+
+  // P1-04: a record observed from one register, read with another register's
+  // capability, is refused rather than reclassified in the wrong vocabulary.
+  assert.equal(
+    readSourcePersonRole({ capability: findUsStateCapability("NY"), person }).reason,
+    "PERSON_FROM_ANOTHER_REGISTER",
+  );
+  assert.equal(
+    readSourcePersonRole({ capability: EE_ARIREGISTER_OPEN_DATA, person }).reason,
+    "PERSON_FROM_ANOTHER_REGISTER",
+  );
+  // A record that never went through the person builder has no derived source
+  // register at all, so it cannot be interpreted either.
+  assert.equal(
+    readSourcePersonRole({
+      capability: findUsStateCapability("CA"),
+      person: { ...person, sourceRegisterCode: undefined },
+    }).reason,
+    "PERSON_FROM_ANOTHER_REGISTER",
+  );
 });
 
 test("AI99 #3a US-D: a registered agent or organizer satisfies no authority gate", () => {
   const capability = findUsStateCapability("DE");
   for (const code of ["REGISTERED AGENT", "INCORPORATOR", "ORGANIZER", "PRESIDENT"]) {
-    const person = personWithRole(code);
+    const person = statePersonWithRole("DE", code);
     const role = readSourcePersonRole({ capability, person }).role;
     // The category refuses it first, so the refusal does not depend on the
     // capability flag being set correctly.
@@ -180,7 +228,24 @@ test("AI99 #3a US-D: a registered agent or organizer satisfies no authority gate
     assert.equal(roleMayEstablishExecutiveAuthority(role), false);
     assert.equal(roleMayEstablishCommercialDecisionMaking(role), false);
     // And the evidence contract refuses it, so nothing downstream sees it as a
-    // legal representative.
+    // legal representative. Three independent refusals, each on its own
+    // ground, and none of them reachable past:
+    //
+    //   1. Read with its OWN state capability: Delaware is NOT_ASSESSED, so its
+    //      channel is UNKNOWN and no evidence can be drawn from it at all.
+    assert.equal(
+      buildLegalRepresentativeEvidence({
+        organizationRegistryKey: ORGANIZATION_KEY,
+        capability,
+        representative: person,
+        sourceLocator: SOURCE,
+        observedAt: FIXTURE_OBSERVED_AT,
+      }).reason,
+      "CHANNEL_NOT_AUTOMATABLE",
+      `${code} must not satisfy the legal-representative contract`,
+    );
+    //   2. Read with another register's capability: refused on provenance,
+    //      before any role judgement is reached.
     assert.equal(
       buildLegalRepresentativeEvidence({
         organizationRegistryKey: ORGANIZATION_KEY,
@@ -189,8 +254,22 @@ test("AI99 #3a US-D: a registered agent or organizer satisfies no authority gate
         sourceLocator: SOURCE,
         observedAt: FIXTURE_OBSERVED_AT,
       }).reason,
+      "PERSON_FROM_ANOTHER_REGISTER",
+      `${code} from Delaware must not be read in Estonia's vocabulary`,
+    );
+    //   3. The same role code OBSERVED FROM an automatable register, read with
+    //      that register's own capability: refused on the role itself. This is
+    //      the refusal that does not depend on the state rows being unassessed.
+    assert.equal(
+      buildLegalRepresentativeEvidence({
+        organizationRegistryKey: ORGANIZATION_KEY,
+        capability: EE_ARIREGISTER_OPEN_DATA,
+        representative: personWithRole(code),
+        sourceLocator: SOURCE,
+        observedAt: FIXTURE_OBSERVED_AT,
+      }).reason,
       "ROLE_NEVER_IMPLIES_AUTHORITY",
-      `${code} must not satisfy the legal-representative contract`,
+      `${code} must be refused on the role itself, not only on the channel`,
     );
   }
 });
@@ -270,17 +349,30 @@ test("AI99 #3a US-D: the commercial dimension stays separately evidenced", () =>
   assert.equal(roleMayEstablishCommercialDecisionMaking(role), false);
   assert.equal(roleMayEstablishExecutiveAuthority(role), false);
   // Commercial evidence takes no registry role: its input is a document served
-  // by the organization's own host, and there is no parameter for a role.
+  // by the organization's own host, and there is no parameter for a role — nor
+  // for a person's name or title, which are read out of that document.
   const commercial = buildCommercialRoleEvidence({
     roleDimension: "COMMERCIAL_DECISION_MAKER",
-    organizationHost: "fixture-organization.example.invalid",
-    personName: "Fixture Ostujuht",
-    jobTitle: "Head of Procurement",
-    affiliationSourceUrl: "https://fixture-organization.example.invalid/about/team",
-    matchedForm: "LABELED_NAME_AND_TITLE",
+    organizationHost: FIXTURE_ORGANIZATION_HOST,
+    document: fixtureOrganizationDocument(),
+    personComparisonKey: fixtureDocumentPersonKey("Fixture Ostujuht"),
     observedAt: FIXTURE_OBSERVED_AT,
   });
   assert.equal(commercial.ok, true);
+  assert.equal(commercial.evidence.jobTitle, "Head of Procurement");
   assert.equal("registeredRoleCode" in commercial.evidence, false);
   assert.equal("roleCategory" in commercial.evidence, false);
+  // There is no parameter a registry role could be supplied through: passing
+  // one changes nothing about the evidence produced.
+  const withRoleAttempt = buildCommercialRoleEvidence({
+    roleDimension: "COMMERCIAL_DECISION_MAKER",
+    organizationHost: FIXTURE_ORGANIZATION_HOST,
+    document: fixtureOrganizationDocument(),
+    personComparisonKey: fixtureDocumentPersonKey("Fixture Ostujuht"),
+    observedAt: FIXTURE_OBSERVED_AT,
+    registeredRoleCode: role.sourceRoleCode,
+    roleCategory: role.category,
+  });
+  assert.equal(withRoleAttempt.evidence.evidenceDigest, commercial.evidence.evidenceDigest);
+  assert.equal("registeredRoleCode" in withRoleAttempt.evidence, false);
 });

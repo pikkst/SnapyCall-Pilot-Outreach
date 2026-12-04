@@ -18,6 +18,10 @@
 //
 // This module performs no I/O and holds no state.
 import { canonicalDigest, isCanonicalInstant, isSha256Hex } from "./registry-canonical.ts";
+import {
+  isSupportedJurisdictionCode,
+  registerMatchesJurisdiction,
+} from "./registry-jurisdiction.ts";
 
 /** The six observation states. Exactly one applies to any observed field. */
 export const FIELD_STATUSES = Object.freeze([
@@ -132,7 +136,12 @@ export function isRegistryAccessChannel(value: unknown): value is RegistryAccess
     (REGISTRY_ACCESS_CHANNELS as readonly string[]).includes(value);
 }
 
-const JURISDICTION = /^[A-Z]{2}$/;
+// There is deliberately no local jurisdiction regex here. The previous
+// /^[A-Z]{2}$/ accepted "EE" and "GB" but refused every state-qualified US
+// code, so a capability row the catalogue builds as "US-CA" could not produce a
+// single field observation: the entire US path, which is the primary market,
+// was unreachable from this module. The canonical validator in
+// registry-jurisdiction.ts is now the only answer to this question.
 const REGISTER_CODE = /^[A-Z][A-Z0-9_]{2,47}$/;
 
 /** Inputs a caller must supply to describe one observation's provenance. */
@@ -190,6 +199,11 @@ export function fieldEvidenceDigest(input: {
     input.provenance.observedAt,
     input.provenance.registerAsOf ?? null,
     input.provenance.restriction?.code ?? null,
+    // The statement that imposes the restriction is part of the claim: a
+    // WITHHELD field attributed to one operator policy is different evidence
+    // from the same field attributed to another, and covering only the code
+    // would let the attributed source be swapped without changing the digest.
+    input.provenance.restriction?.sourceUrl ?? null,
   ]);
 }
 
@@ -205,11 +219,18 @@ function buildProvenance(
   if (input?.fieldKey !== undefined && input.fieldKey !== fieldKey) {
     throw new TypeError("A provenance input states a different field key");
   }
-  if (!JURISDICTION.test(input?.jurisdiction ?? "") ||
+  if (!isSupportedJurisdictionCode(input?.jurisdiction) ||
       !REGISTER_CODE.test(input?.registerCode ?? "") ||
       !isRegistryAccessChannel(input?.channel) ||
       !isCanonicalInstant(input?.observedAt)) {
     throw new TypeError("Jurisdiction, register code, channel and observedAt are required");
+  }
+  if (!registerMatchesJurisdiction(input.registerCode, input.jurisdiction)) {
+    // A register whose jurisdiction we know, paired with a different one, is a
+    // contradiction: the observation would claim California's register answered
+    // for New York. Accepting it would put an unfalsifiable provenance behind a
+    // digest that looks sound.
+    throw new TypeError("A field provenance states a jurisdiction its register does not issue for");
   }
   const locator = input.sourceLocator ?? null;
   if (locator !== null &&
@@ -334,6 +355,31 @@ export function collectionItemsDigest<T>(
   return accumulator;
 }
 
+/**
+ * The serialized claim an ANSWERED collection carries into its evidence digest.
+ *
+ * `completeAsserted` is folded in here rather than left outside the preimage.
+ * It is a claim about the register's answer — "this is the whole set" — and an
+ * unanswered-for claim is exactly what the evidence digest exists to pin down:
+ * flipping it on a stored collection must not leave the digest still valid.
+ *
+ * VERIFIED_EMPTY encodes distinctly from VERIFIED_VALUE over an empty list,
+ * which cannot arise anyway because `verifiedCollection` routes an empty array
+ * to the explicit empty claim.
+ */
+function answeredCollectionClaim<T>(
+  kind: "items" | "empty",
+  items: readonly T[],
+  completeAsserted: boolean,
+  serialize: ValueSerializer<T>,
+): string {
+  const itemsPart = kind === "empty" ? "empty" : collectionItemsDigest(items, serialize);
+  return canonicalDigest(COLLECTION_FOLD_DOMAIN, [
+    itemsPart,
+    completeAsserted ? "complete-asserted" : "completeness-not-asserted",
+  ]);
+}
+
 export function verifiedCollection<T>(
   fieldKey: string,
   items: readonly T[],
@@ -348,7 +394,7 @@ export function verifiedCollection<T>(
     // An empty array is only expressible as an explicit VERIFIED_EMPTY claim.
     return emptyCollection<T>(fieldKey, provenance, { completeAsserted });
   }
-  const serialized = collectionItemsDigest(items, serialize);
+  const serialized = answeredCollectionClaim("items", items, completeAsserted, serialize);
   return Object.freeze({
     status: "VERIFIED_VALUE" as const,
     items: Object.freeze([...items]),
@@ -362,11 +408,14 @@ export function emptyCollection<T>(
   provenance: ProvenanceInput,
   { completeAsserted = false }: { completeAsserted?: boolean } = {},
 ): RegistryCollection<T> {
+  const serialized = answeredCollectionClaim<T>(
+    "empty", [], completeAsserted, () => "",
+  );
   return Object.freeze({
     status: "VERIFIED_EMPTY" as const,
     items: Object.freeze([]) as readonly [],
     completeAsserted,
-    provenance: buildProvenance(fieldKey, "VERIFIED_EMPTY", null, provenance),
+    provenance: buildProvenance(fieldKey, "VERIFIED_EMPTY", serialized, provenance),
   });
 }
 
@@ -420,7 +469,12 @@ export function itemsOr<T, F>(collection: RegistryCollection<T>, fallback: F): r
   return fallback;
 }
 
-/** A field observation is well-formed: used by record validators and tests. */
+/**
+ * A field observation is well-formed. This is a SHAPE check only: it says the
+ * members are present and internally plausible, and it deliberately says
+ * nothing about whether the stored digest actually covers them. Verifying that
+ * requires the value serializer, and is `fieldIntegrityFailure` below.
+ */
 export function isWellFormedField<T>(field: RegistryField<T>): boolean {
   if (!field || !isFieldStatus(field.status)) return false;
   if (field.status === "VERIFIED_VALUE") {
@@ -432,5 +486,152 @@ export function isWellFormedField<T>(field: RegistryField<T>): boolean {
     isSha256Hex(provenance.evidenceDigest) &&
     isCanonicalInstant(provenance.observedAt) &&
     isRegistryAccessChannel(provenance.channel) &&
+    isSupportedJurisdictionCode(provenance.jurisdiction) &&
+    REGISTER_CODE.test(provenance.registerCode ?? "") &&
+    registerMatchesJurisdiction(provenance.registerCode, provenance.jurisdiction) &&
     (field.status !== "WITHHELD" || provenance.restriction !== null);
+}
+
+// ---------------------------------------------------------------------------
+// Evidence digest integrity
+//
+// `provenance.evidenceDigest` is a claim about the field, and until now nothing
+// could check it: every consumer asserted only that the string had the SHAPE of
+// a SHA-256 digest. A caller could therefore take a VERIFIED_VALUE field,
+// replace its value, its status, its register or the restriction behind a
+// WITHHELD claim, and the result still presented a well-formed 64-hex digest
+// that no builder questioned.
+//
+// Recomputing the digest closes that. It needs the same serializer that
+// produced the value's canonical form, because the preimage covers the value
+// itself and not an opaque rendering of it; so integrity is verified where the
+// value's type is known — at the record builders, which own the serializers —
+// rather than by a type-erased helper that would have to guess.
+// ---------------------------------------------------------------------------
+
+export type FieldIntegrityFailure =
+  /** Members missing, mistyped or contradicting the status discriminant. */
+  | "FIELD_MALFORMED"
+  /** The serializer did not return a string for the stored value. */
+  | "VALUE_NOT_SERIALIZABLE"
+  /** Every member is well formed, and the stored digest does not cover them. */
+  | "EVIDENCE_DIGEST_MISMATCH";
+
+/** The provenance inputs exactly as they were canonicalized, read back off the field. */
+function provenanceClaim(provenance: FieldProvenance): ProvenanceInput {
+  return {
+    jurisdiction: provenance.jurisdiction,
+    registerCode: provenance.registerCode,
+    channel: provenance.channel,
+    sourceLocator: provenance.sourceLocator,
+    observedAt: provenance.observedAt,
+    registerAsOf: provenance.registerAsOf,
+    restriction: provenance.restriction,
+  };
+}
+
+/**
+ * Why a field's stored evidence digest does not cover the field, or null when
+ * it does. The serializer must be the one the field was built with.
+ */
+export function fieldIntegrityFailure<T>(
+  field: RegistryField<T>,
+  serialize: ValueSerializer<T>,
+): FieldIntegrityFailure | null {
+  if (!isWellFormedField(field) || typeof serialize !== "function") {
+    return "FIELD_MALFORMED";
+  }
+  let serializedValue: string | null = null;
+  if (field.status === "VERIFIED_VALUE") {
+    try {
+      serializedValue = serialize(field.value);
+    } catch {
+      return "VALUE_NOT_SERIALIZABLE";
+    }
+    if (typeof serializedValue !== "string") return "VALUE_NOT_SERIALIZABLE";
+  }
+  let recomputed: string;
+  try {
+    recomputed = fieldEvidenceDigest({
+      fieldKey: field.provenance.fieldKey,
+      status: field.status,
+      serializedValue,
+      provenance: provenanceClaim(field.provenance),
+    });
+  } catch {
+    return "FIELD_MALFORMED";
+  }
+  return recomputed === field.provenance.evidenceDigest ? null : "EVIDENCE_DIGEST_MISMATCH";
+}
+
+/** True only when the field's stored digest actually covers its value and provenance. */
+export function verifyFieldEvidence<T>(
+  field: RegistryField<T>,
+  serialize: ValueSerializer<T>,
+): boolean {
+  return fieldIntegrityFailure(field, serialize) === null;
+}
+
+/** A collection observation is well-formed. Shape only, as for `isWellFormedField`. */
+export function isWellFormedCollection<T>(collection: RegistryCollection<T>): boolean {
+  if (!collection || !isFieldStatus(collection.status)) return false;
+  if (collection.status === "VERIFIED_VALUE") {
+    if (!Array.isArray(collection.items) || collection.items.length === 0 ||
+        collection.items.length > MAX_COLLECTION_ITEMS) return false;
+  } else if (collection.status === "VERIFIED_EMPTY") {
+    if (!Array.isArray(collection.items) || collection.items.length !== 0) return false;
+  } else if (collection.items !== null || collection.completeAsserted !== false) return false;
+  if (typeof collection.completeAsserted !== "boolean") return false;
+  const provenance = collection.provenance;
+  return !!provenance &&
+    typeof provenance.fieldKey === "string" && provenance.fieldKey.length > 0 &&
+    isSha256Hex(provenance.evidenceDigest) &&
+    isCanonicalInstant(provenance.observedAt) &&
+    isRegistryAccessChannel(provenance.channel) &&
+    isSupportedJurisdictionCode(provenance.jurisdiction) &&
+    REGISTER_CODE.test(provenance.registerCode ?? "") &&
+    registerMatchesJurisdiction(provenance.registerCode, provenance.jurisdiction) &&
+    (collection.status !== "WITHHELD" || provenance.restriction !== null);
+}
+
+/** The collection counterpart of `fieldIntegrityFailure`. */
+export function collectionIntegrityFailure<T>(
+  collection: RegistryCollection<T>,
+  serialize: ValueSerializer<T>,
+): FieldIntegrityFailure | null {
+  if (!isWellFormedCollection(collection) || typeof serialize !== "function") {
+    return "FIELD_MALFORMED";
+  }
+  let serializedValue: string | null = null;
+  if (collection.status === "VERIFIED_VALUE" || collection.status === "VERIFIED_EMPTY") {
+    try {
+      serializedValue = answeredCollectionClaim(
+        collection.status === "VERIFIED_EMPTY" ? "empty" : "items",
+        collection.items ?? [],
+        collection.completeAsserted,
+        serialize,
+      );
+    } catch {
+      return "VALUE_NOT_SERIALIZABLE";
+    }
+  }
+  let recomputed: string;
+  try {
+    recomputed = fieldEvidenceDigest({
+      fieldKey: collection.provenance.fieldKey,
+      status: collection.status,
+      serializedValue,
+      provenance: provenanceClaim(collection.provenance),
+    });
+  } catch {
+    return "FIELD_MALFORMED";
+  }
+  return recomputed === collection.provenance.evidenceDigest ? null : "EVIDENCE_DIGEST_MISMATCH";
+}
+
+export function verifyCollectionEvidence<T>(
+  collection: RegistryCollection<T>,
+  serialize: ValueSerializer<T>,
+): boolean {
+  return collectionIntegrityFailure(collection, serialize) === null;
 }

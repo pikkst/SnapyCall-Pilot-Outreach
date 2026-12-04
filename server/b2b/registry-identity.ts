@@ -38,9 +38,9 @@ import { canonicalDigest, comparableText } from "./registry-canonical.ts";
 import {
   type UsStateCode,
   US_STATE_REGISTER_CODES,
-  isJurisdictionCode,
+  isSupportedJurisdictionCode,
   isUsStateCode,
-  usStateJurisdictionCode,
+  jurisdictionOwningRegisterCode,
   usStateOfRegisterCode,
 } from "./registry-jurisdiction.ts";
 
@@ -77,11 +77,6 @@ export const NON_IDENTITY_REGISTER_CODES: readonly { readonly code: string; read
       reason: "A federal tax identifier; never a state registry identity or a cross-state merge key.",
     }),
   ]);
-
-const NATIONAL_REGISTER_JURISDICTION: Readonly<Record<NationalRegisterCode, string>> = Object.freeze({
-  EE_ARIREGISTER: "EE",
-  UK_COMPANIES_HOUSE: "GB",
-});
 
 /** Every register code that may supply an identity: the 50 states plus nationals. */
 export const IDENTITY_REGISTER_CODES: readonly string[] = Object.freeze([
@@ -127,11 +122,21 @@ export function nonIdentityRegisterReason(value: unknown): string | null {
   return NON_IDENTITY_REGISTER_CODES.find(entry => entry.code === value)?.reason ?? null;
 }
 
-/** The jurisdiction a register code issues for, or null if it issues none. */
+/**
+ * The jurisdiction a register code issues an IDENTITY for, or null if it issues
+ * none.
+ *
+ * Register-to-jurisdiction ownership itself is answered once, in
+ * registry-jurisdiction.ts, so field provenance, capability rows and identity
+ * digests cannot drift apart on it. This function narrows that answer to the
+ * identity question: a register that is not identity-bearing issues no identity
+ * jurisdiction, which is why SEC EDGAR and the EIN namespace stay null here
+ * even though EDGAR's capability row legitimately carries the country code
+ * "US".
+ */
 export function jurisdictionOfRegisterCode(registerCode: unknown): string | null {
-  if (isNationalRegisterCode(registerCode)) return NATIONAL_REGISTER_JURISDICTION[registerCode];
-  const state = usStateOfRegisterCode(registerCode);
-  return state === null ? null : usStateJurisdictionCode(state);
+  if (!isIdentityRegisterCode(registerCode)) return null;
+  return jurisdictionOwningRegisterCode(registerCode);
 }
 
 /**
@@ -215,12 +220,32 @@ export function organizationRegistryKey(identity: {
   readonly normalizedIdentifier: string;
 }): string {
   const { jurisdiction, registerCode, entityType, normalizedIdentifier } = identity;
-  if (!isJurisdictionCode(jurisdiction) ||
+  if (!isSupportedJurisdictionCode(jurisdiction) ||
       !/^[A-Z][A-Z0-9_]{2,47}$/.test(registerCode) ||
       typeof entityType !== "string" || entityType.length < 1 || entityType.length > 32 ||
       typeof normalizedIdentifier !== "string" ||
       normalizedIdentifier.length < 1 || normalizedIdentifier.length > 64) {
     throw new TypeError("A complete normalized registry identity is required");
+  }
+  // Syntactic validity is not enough. Two semantic errors were reachable here
+  // even though `normalizeRegistryIdentity` refuses both, because this function
+  // is exported and is what `buildNormalizedRegistryRecord` keys records by:
+  //
+  //   1. A non-identity register. `{ jurisdiction: "US", registerCode:
+  //      "US_SEC_EDGAR" }` produced a registry key, which is exactly the
+  //      state-identity-versus-disclosure-filer confusion the v2 policy bump
+  //      records as a deliberate breaking change.
+  //   2. A register paired with a jurisdiction it does not issue for.
+  //      `{ jurisdiction: "US-CA", registerCode: "US_NY_STATE_REGISTER" }`
+  //      produced a stable, plausible-looking key for an organization that
+  //      cannot exist, and two such keys would never collide with the real
+  //      ones, so nothing downstream would ever notice.
+  const owning = jurisdictionOfRegisterCode(registerCode);
+  if (owning === null) {
+    throw new TypeError("A registry key requires a register that issues identities");
+  }
+  if (owning !== jurisdiction) {
+    throw new TypeError("A registry identity states a jurisdiction its register does not issue for");
   }
   return canonicalDigest(REGISTRY_IDENTITY_DOMAIN, [
     jurisdiction, registerCode, entityType, normalizedIdentifier,

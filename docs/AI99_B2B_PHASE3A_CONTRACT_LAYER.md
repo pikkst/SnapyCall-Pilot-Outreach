@@ -1,14 +1,44 @@
 # AI99 Phase 3a — deterministic offline registry contract layer
 
-**Status:** implementation plus the bounded US-jurisdiction correction, submitted for CTO review. Offline only.
+## Status
+
+Five separate gates. Each is a distinct decision by a distinct party, and none of them implies the
+next. They are listed separately because conflating them is how unreviewed work reaches production.
+
+| Gate | State | Decided by / on |
+| --- | --- | --- |
+| Architecture acceptance | **ACCEPTED in principle** | CTO, 2026-12-04 (USA-first, all-fifty-state registry-first architecture) |
+| Phase 3a implementation | **CORRECTED, resubmitted for review** | Engineering, 2026-12-05 — the five P1 and three P2 findings below are corrected |
+| CTO acceptance of the implementation | **NOT GRANTED** | Pending fresh review of the corrected exact HEAD. The prior review returned REQUEST CHANGES |
+| Founder merge authorization | **NOT GRANTED** | PR #217 stays open; no merge is authorized |
+| Production / staging authorization | **NOT GRANTED** | Separate gates, unchanged; see §6 |
+
 **Scope authority:** the USA-first, all-fifty-state architecture accepted 2026-12-04
 ([Phase 2R feasibility report](AI99_PHASE2R_REGISTRY_FEASIBILITY.md) §17, §16.2 corrections and §16.3
 authorization; [organization architecture proposal](AI99_B2B_ORGANIZATION_ARCHITECTURE_PROPOSAL.md) §13;
 [architecture decision record](AI99_B2B_ARCHITECTURE_DECISION_RECORD.md) §8).
 
-This layer is types, pure functions and deterministic tests. It performs no I/O, holds no state,
-touches no database, and is not wired into any route, worker or campaign. Nothing in it can make a
-network request: no module takes a URL, path, stream or client parameter.
+**Delivery location.** The implementation is delivered in **PR #217**, on branch
+`ai99/b2b-architecture-decision-record`, together with the Phase 2 architecture documents that PR
+opened with. That is a recorded fact about where the code is, not a claim that it is accepted. Note
+that [the proposal's §11](AI99_B2B_ORGANIZATION_ARCHITECTURE_PROPOSAL.md) records, correctly for the
+date it was written, that the repository then contained no B2B runtime code; §11a there records when
+that ceased to be true. Neither statement is deleted.
+
+This layer is types, pure functions and deterministic tests. It performs no I/O, touches no database,
+and is not wired into any route, worker or campaign. Nothing in it can make a network request.
+
+Two precise qualifications, because the earlier blanket phrasing ("holds no state", "no module takes
+a URL") was not accurate and a reviewer should not have to discover that:
+
+- **URLs are accepted as text, and are never fetched.** `sourceLocator` on a field provenance,
+  `officialSourceUrl` on a capability, `restriction.sourceUrl`, and `documentUrl` on a parsed
+  organization document are all recorded strings. No module resolves a host, opens a socket or reads
+  a path; the Organization JSON-LD parser takes a document body the caller already holds.
+- **One module holds one piece of state.** `b2b-organization-jsonld.ts` keeps a `WeakSet` of the
+  documents it produced, so the commercial-role contract can distinguish a parsed document from an
+  object literal that resembles one. It is weakly held, holds no document content, and is observable
+  only through `isParserProducedDocument`. Every other module holds no state.
 
 ## 1. Modules
 
@@ -67,9 +97,9 @@ directly; tests are plain `.js` under `test/`, which the existing bare `node --t
    member.
 7. **Fixtures are synthetic only.** See §4.
 
-All seven remain in force after the US correction; §3 lists the invariants a reviewer can check, and
-the full suite (182 tests) includes the pre-existing Estonian, UK and §16.2 regression tests unchanged
-in intent.
+All seven remain in force after the US correction and the P1/P2 corrections; §3 lists the invariants
+a reviewer can check, and the full suite (197 tests) includes the pre-existing Estonian, UK and §16.2
+regression tests unchanged in intent.
 
 ## 2a. The US-first correction
 
@@ -201,10 +231,59 @@ No B2C identity, discovery, email-verification, campaign or approval gate was to
   `contractRequired`, `automatedAccessPermitted`, `attributionRequired`, `bulkUseRestricted`,
   `marketingReusePermitted` and `legalRepresentativeCharacterizationSupported` are all tri-states, and
   an unassessed source must carry `"UNKNOWN"` in every one of them.
-- `test/b2b-offline-isolation.test.js` scans all 4,069 code lines of the sixteen modules: the only
+- `test/b2b-offline-isolation.test.js` scans all 4,619 code lines of the sixteen modules: the only
   runtime import anywhere is `node:crypto`, every other import is a sibling `./x.ts`, and no module
   contains `fetch(`, `require(`, `import(`, a filesystem call, `process.env`, a Prisma/database,
   provider, HTTP-client, Express or campaign/sending reference.
+
+## 3a. The P1 / P2 evidence-integrity correction (2026-12-05)
+
+The first CTO review of this implementation returned **REQUEST CHANGES** with five P1 correctness
+findings and three P2 contract-integrity findings. The architecture was accepted in principle; the
+implementation was not accepted for merge. Each finding is corrected below, in the existing PR, with
+no redesign and no competing implementation.
+
+| Finding | Defect | Correction |
+| --- | --- | --- |
+| **P1-01** | `registry-field.ts` validated jurisdictions with a local `/^[A-Z]{2}$/`, which accepted `EE` and `GB` and refused every state-qualified `US-CA`. The entire US path — the primary market — could not produce a single field observation from a catalogue row | The local regex is gone. `isSupportedJurisdictionCode` in `registry-jurisdiction.ts` is now the one answer: country-only codes unchanged, a subdivision admitted only from that country's closed set, which for `US` is exactly the fifty states. `registerMatchesJurisdiction` additionally refuses a register paired with a jurisdiction it does not issue for |
+| **P1-02** | `classifyDecisionMakerEvidence` derived presence with `roles?.commercialRoleEvidence !== null`, which is **true for `undefined`**. `roles` missing, `roles: null` and `roles: {}` each reported BOTH columns present, so with a qualified mailbox on a matching domain the function returned `QUALIFIED_EVIDENCE` for a person with no role evidence at all | Fail-closed and structural. Each column is `PRESENT` / `ABSENT` / `MISSING` / `MALFORMED`, validated against the full evidence shape, not a dimension tag. Missing and malformed inputs reject with distinct reason codes; an explicit `null` stays the ordinary absence the legal-only path depends on. The mailbox verdict must be a real boolean |
+| **P1-03** | `organizationRegistryKey` checked only syntax. `{ jurisdiction: "US-CA", registerCode: "US_NY_STATE_REGISTER" }` produced a stable, plausible key for an organization that cannot exist, and `US_SEC_EDGAR` produced a key at all — bypassing the v2 policy's deliberate removal of CIK-derived identity | The register must be identity-bearing, and its owning jurisdiction must equal the stated one. `buildNormalizedRegistryRecord` inherits this, because it derives the record's key through the same function. The four pinned identity vectors are unchanged |
+| **P1-04** | `buildRegistryPersonRecord` checked each of the fourteen fields against its own key only. A record could mix one register's name with another's role and a third's dates, and `readSourcePersonRole` then interpreted the whole of it in whichever capability's vocabulary it was handed | A person record now derives and carries `sourceJurisdiction` / `sourceRegisterCode` from its fields, all fourteen must agree, and the pair must be self-consistent. `readSourcePersonRole` and `buildLegalRepresentativeEvidence` refuse a record whose register is not the capability's, with `PERSON_FROM_ANOTHER_REGISTER`. Provenance is never inferred |
+| **P1-05** | Every consumer asserted only that `evidenceDigest` had the SHAPE of a SHA-256 digest. A field whose value, status, provenance or restriction had been edited after construction still presented a well-formed 64-hex digest that no builder questioned | `fieldIntegrityFailure` / `collectionIntegrityFailure` recompute the digest from the field's own value and provenance. Both record builders run them for every member with that member's own serializer, and re-verify each registered person record in full. `isWellFormedField` is documented as a shape check only |
+| **P2-01** | `restriction.sourceUrl` was outside the field digest preimage, so the operator statement attributed to a `WITHHELD` claim could be swapped without changing the digest | The restriction source URL is now part of the preimage, for fields and collections alike |
+| **P2-02** | `buildRegistrationRelationship` took a bare 64-hex key and a six-character jurisdiction string as independent parameters. Nothing connected them, so a Delaware key could be recorded against `US-CA`, or against Estonia, or against nothing | Both sides now require a `NormalizedRegistryIdentifier`. The key is derived through `organizationRegistryKey`, both jurisdictions must be distinct US states, and a key the caller also supplies is a cross-check that must match. Both keys are still retained and the relationship still never merges |
+| **P2-03** | `buildCommercialRoleEvidence` took `personName`, `jobTitle`, `affiliationSourceUrl` and `matchedForm` as caller-supplied strings. Nothing tied the name to the document, so an invented person and title on a real host URL canonicalized into evidence indistinguishable from extracted evidence | The parser now produces an `ExtractedOrganizationDocument` carrying the document URL, host, a digest over the exact body, and a parser-produced brand. The contract takes that document plus a comparison key, reads the name and verbatim title out of it, derives the matched form from the extractor, and binds the evidence to the document digest. There is no parameter a name or title can enter through |
+
+### Related integrity gap closed in the same change
+
+A collection's `completeAsserted` — the claim "this is the whole set" — was also outside its evidence
+digest, so flipping it on a stored collection left the digest valid. It is now folded into the
+answered-collection claim. This was not a numbered finding; it is reported here because leaving a
+demonstrable undetectable-mutation hole while declaring P1-05 corrected would have been misleading.
+
+### Digest vectors that moved, and why
+
+Three preimage changes alter digests for affected observations. The identity vectors and the
+canonical-encoding vectors are **unchanged**; the record and person vectors moved and were recomputed
+once and re-pinned as constants in `test/b2b-registry-record.test.js`:
+
+| Change | Effect |
+| --- | --- |
+| P2-01 restriction source URL in the field preimage | any `WITHHELD` field's digest |
+| P1-05 `completeAsserted` in the answered-collection claim | any `VERIFIED_VALUE` / `VERIFIED_EMPTY` collection's digest |
+| P1-04 source register in the person preimage | every `RegistryPersonRecord.evidenceDigest` |
+
+No persisted data exists to migrate: this layer has no persistence, and Phase 3b is not started.
+
+### Contract changes a caller would notice
+
+Three signatures changed. All three are inside this unmerged PR, and nothing outside `server/b2b/`
+and `test/` calls them:
+
+- `buildCommercialRoleEvidence` takes `{ roleDimension, organizationHost, document, personComparisonKey, observedAt }`.
+- `buildRegistrationRelationship` takes `statingIdentity` / `relatedIdentity` instead of bare keys and
+  jurisdiction strings; the keys remain accepted as optional cross-checks.
+- `RegistryPersonRecord` gains `sourceJurisdiction` and `sourceRegisterCode`, both derived.
 
 ## 4. Fixture provenance
 

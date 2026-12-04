@@ -141,7 +141,14 @@ export const PERSON_ROLE_DIGEST_DOMAIN = "b2b.registry.person-role";
 
 export type RoleReadResult =
   | { readonly ok: true; readonly role: SourcePersonRole }
-  | { readonly ok: false; readonly reason: "NO_SOURCE_ROLE_CODE" | "CAPABILITY_UNUSABLE" };
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "NO_SOURCE_ROLE_CODE"
+        | "CAPABILITY_UNUSABLE"
+        /** The record was observed from a register other than the capability's. */
+        | "PERSON_FROM_ANOTHER_REGISTER";
+    };
 
 /**
  * Read the role a register published for one person.
@@ -150,6 +157,13 @@ export type RoleReadResult =
  * and derives nothing else. A record without a verified role code yields no
  * role at all rather than an empty one, because "no role stated" and "a role
  * we could not classify" are different facts.
+ *
+ * The capability is the vocabulary the role is read IN, so the record must
+ * actually have come from the register that capability describes. Previously
+ * nothing tied the two together: a person observed from one state's register,
+ * passed with another state's capability, was classified in the second state's
+ * vocabulary and stamped with its jurisdiction, and the resulting role digest
+ * named a register that had never published the role.
  */
 export function readSourcePersonRole(input: {
   readonly capability: RegistryCapability;
@@ -160,6 +174,17 @@ export function readSourcePersonRole(input: {
   if (!capability || typeof capability.registerCode !== "string" ||
       typeof capability.jurisdiction !== "string" || !person) {
     return Object.freeze({ ok: false as const, reason: "CAPABILITY_UNUSABLE" as const });
+  }
+  if (typeof person.sourceRegisterCode !== "string" ||
+      typeof person.sourceJurisdiction !== "string") {
+    // A record without a derived source register was not built by
+    // `buildRegistryPersonRecord`, so its fields were never checked for
+    // agreeing on one register at all.
+    return Object.freeze({ ok: false as const, reason: "PERSON_FROM_ANOTHER_REGISTER" as const });
+  }
+  if (person.sourceRegisterCode !== capability.registerCode ||
+      person.sourceJurisdiction !== capability.jurisdiction) {
+    return Object.freeze({ ok: false as const, reason: "PERSON_FROM_ANOTHER_REGISTER" as const });
   }
   if (person.registeredRoleCode?.status !== "VERIFIED_VALUE") {
     return Object.freeze({ ok: false as const, reason: "NO_SOURCE_ROLE_CODE" as const });

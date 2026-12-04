@@ -28,14 +28,34 @@ import { isSha256Hex } from "../server/b2b/registry-canonical.ts";
 import {
   EE_IDENTITY,
   FIXTURE_OBSERVED_AT,
+  FIXTURE_ORGANIZATION_HOST,
+  FIXTURE_TEAM_PAGE_URL,
+  fixtureDocumentPersonKey,
+  fixtureOrganizationDocument,
   fixtureProvenance,
   fixtureRepresentative,
 } from "./helpers/b2b-registry-fixtures.js";
 import { organizationRegistryKey } from "../server/b2b/registry-identity.ts";
+import { extractOrganizationDocument } from "../server/b2b/b2b-organization-jsonld.ts";
 
 const ORGANIZATION_KEY = organizationRegistryKey(EE_IDENTITY);
 const SOURCE = "urn:b2b-fixture:ee-open-data:row-1";
-const HOST = "fixture-organization.example.invalid";
+const HOST = FIXTURE_ORGANIZATION_HOST;
+const PROCUREMENT = fixtureDocumentPersonKey("Fixture Ostujuht");
+
+/**
+ * A minimal synthetic team page, so a test can vary one detail — a missing job
+ * title, an unnamed person, a different host — without a fixture file per case.
+ * Nothing here was downloaded; every value is written by hand.
+ */
+function syntheticTeamPage(people) {
+  return `<!doctype html><html><head><script type="application/ld+json">${JSON.stringify({
+    "@context": "https://schema.org",
+    "@type": "Organization",
+    name: "Fixture Organization OÜ",
+    employee: people,
+  })}</script></head><body></body></html>`;
+}
 
 function legalEvidence(overrides = {}) {
   return buildLegalRepresentativeEvidence({
@@ -48,16 +68,27 @@ function legalEvidence(overrides = {}) {
   });
 }
 
+/**
+ * The commercial contract no longer accepts a name, a title, a URL or a matched
+ * form from its caller: all four are read out of a parser-produced document. A
+ * test varies the DOCUMENT, which is the point of the correction.
+ */
 function commercialEvidence(overrides = {}) {
+  const { documentUrl, html, ...rest } = overrides;
+  const document = "document" in overrides
+    ? overrides.document
+    : fixtureOrganizationDocument({
+        ...(html === undefined ? {} : { html }),
+        ...(documentUrl === undefined ? {} : { documentUrl }),
+      });
+  delete rest.document;
   return buildCommercialRoleEvidence({
     roleDimension: "COMMERCIAL_DECISION_MAKER",
     organizationHost: HOST,
-    personName: "Fixture Ostujuht",
-    jobTitle: "Head of Procurement",
-    affiliationSourceUrl: `https://${HOST}/about/team`,
-    matchedForm: "LABELED_NAME_AND_TITLE",
+    document,
+    personComparisonKey: PROCUREMENT,
     observedAt: FIXTURE_OBSERVED_AT,
-    ...overrides,
+    ...rest,
   });
 }
 
@@ -108,12 +139,27 @@ test("AI99 #3a slice7: a register without rights wording is recorded, not filled
 });
 
 test("AI99 #3a slice7: a role code is read in its own register's vocabulary only", () => {
-  // The fixture role code "JUHL" is Estonian. Presented against the UK
-  // register it classifies as UNKNOWN_ROLE, because role semantics belong to
-  // the register that published them and are never inherited by spelling.
+  // The role code "JUHL" is Estonian. OBSERVED FROM the UK register and read
+  // with the UK capability it classifies as UNKNOWN_ROLE, because role
+  // semantics belong to the register that published them and are never
+  // inherited by spelling.
+  const asUkRecord = fixtureRepresentative({
+    jurisdiction: "GB", registerCode: "UK_COMPANIES_HOUSE", channel: "REGISTRY_REST",
+  });
+  assert.equal(
+    legalEvidence({ capability: UK_COMPANIES_HOUSE_REST, representative: asUkRecord }).reason,
+    "ROLE_NEVER_IMPLIES_AUTHORITY",
+  );
+  // An Estonian record read with the UK capability is a different failure and
+  // must not be answered as a role judgement at all: the capability is the
+  // vocabulary, so the record has to have come from the register it describes.
   assert.equal(
     legalEvidence({ capability: UK_COMPANIES_HOUSE_REST }).reason,
-    "ROLE_NEVER_IMPLIES_AUTHORITY",
+    "PERSON_FROM_ANOTHER_REGISTER",
+  );
+  assert.equal(
+    legalEvidence({ capability: EE_ARIREGISTER_OPEN_DATA, representative: asUkRecord }).reason,
+    "PERSON_FROM_ANOTHER_REGISTER",
   );
   // The same code against its own register is accepted, and the derived
   // category is carried alongside the verbatim code, never instead of it.
@@ -166,29 +212,134 @@ test("AI99 #3a slice7: commercial evidence requires the organization's own host"
   assert.equal(ok.evidence.organizationHost, HOST);
   assert.equal(ok.evidence.jobTitle, "Head of Procurement");
 
+  assert.equal(ok.evidence.affiliationSourceUrl, FIXTURE_TEAM_PAGE_URL);
+  // The evidence is bound to the exact document it was read out of.
+  const document = fixtureOrganizationDocument();
+  assert.equal(ok.evidence.documentDigest, document.documentDigest);
+  assert.equal(ok.evidence.documentContentDigest, document.contentDigest);
+  // The form is the parser's, not the caller's.
+  assert.equal(ok.evidence.matchedForm, "JSONLD_PERSON");
+
   // A directory, aggregator or marketplace page fails the host check, so bulk
-  // extraction of directory members has no path through this contract.
+  // extraction of directory members has no path through this contract. The same
+  // body served from another host is still that other host's page.
   for (const url of [
     "https://experts-directory.example.invalid/members/fixture-ostujuht",
     "https://marketplace.example.invalid/company/fixture",
     "https://social.example.invalid/in/fixture-ostujuht",
-    `https://fixture-organization.example.invalid.evil.invalid/team`,
+    "https://fixture-organization.example.invalid.evil.invalid/team",
   ]) {
-    const result = commercialEvidence({ affiliationSourceUrl: url });
+    const result = commercialEvidence({ documentUrl: url });
     assert.equal(result.ok, false, `${url} must be refused`);
     assert.equal(result.reason, "SOURCE_NOT_ORGANIZATION_HOST");
   }
   // The www/apex pair of one site is the same site.
+  assert.equal(commercialEvidence({ documentUrl: `https://www.${HOST}/about/team` }).ok, true);
+  // Plain http is not an admissible source: the parser refuses to produce a
+  // document for one at all, so there is nothing to build evidence from.
   assert.equal(
-    commercialEvidence({ affiliationSourceUrl: `https://www.${HOST}/about/team` }).ok,
-    true,
+    extractOrganizationDocument({
+      html: syntheticTeamPage([]), documentUrl: `http://${HOST}/about/team`,
+    }),
+    null,
   );
-  // Plain http is not an admissible source.
   assert.equal(
-    commercialEvidence({ affiliationSourceUrl: `http://${HOST}/about/team` }).reason,
-    "SOURCE_URL_UNUSABLE",
+    extractOrganizationDocument({ html: syntheticTeamPage([]), documentUrl: "not a url" }),
+    null,
   );
-  assert.equal(commercialEvidence({ affiliationSourceUrl: "not a url" }).reason, "SOURCE_URL_UNUSABLE");
+});
+
+test("AI99 #3a P2-03: commercial evidence is bound to a parser-produced document", () => {
+  const document = fixtureOrganizationDocument();
+  // A caller cannot assert a name or a title: there is no parameter for either.
+  const accepted = commercialEvidence();
+  assert.equal(accepted.evidence.personName, "Fixture Ostujuht");
+  assert.equal(accepted.evidence.jobTitle, "Head of Procurement");
+  for (const key of ["personName", "jobTitle", "affiliationSourceUrl", "matchedForm"]) {
+    const result = buildCommercialRoleEvidence({
+      roleDimension: "COMMERCIAL_DECISION_MAKER",
+      organizationHost: HOST,
+      document,
+      personComparisonKey: PROCUREMENT,
+      observedAt: FIXTURE_OBSERVED_AT,
+      // An unsupported value supplied under the old parameter name is simply
+      // not read: the evidence still carries what the document said.
+      [key]: "Chief Executive Officer",
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.evidence.personName, "Fixture Ostujuht");
+    assert.equal(result.evidence.jobTitle, "Head of Procurement");
+    assert.equal(result.evidence.affiliationSourceUrl, FIXTURE_TEAM_PAGE_URL);
+    assert.equal(result.evidence.matchedForm, "JSONLD_PERSON");
+  }
+
+  // A hand-built object that merely looks like a document is refused, even with
+  // a digest that recomputes correctly: a digest proves consistency, not origin.
+  const forged = {
+    ...document,
+    organizations: [{
+      ...document.organizations[0],
+      people: [{
+        name: "Fabricated Person",
+        comparisonKey: fixtureDocumentPersonKey("Fabricated Person"),
+        jobTitle: "Chief Executive Officer",
+        mailbox: null,
+        affiliationProperty: "employee",
+      }],
+    }],
+  };
+  assert.equal(
+    buildCommercialRoleEvidence({
+      roleDimension: "COMMERCIAL_DECISION_MAKER",
+      organizationHost: HOST,
+      document: forged,
+      personComparisonKey: fixtureDocumentPersonKey("Fabricated Person"),
+      observedAt: FIXTURE_OBSERVED_AT,
+    }).reason,
+    "DOCUMENT_NOT_PARSER_PRODUCED",
+  );
+  for (const notADocument of [null, undefined, {}, "https://x.invalid/team"]) {
+    assert.equal(
+      commercialEvidence({ document: notADocument }).reason,
+      "DOCUMENT_NOT_PARSER_PRODUCED",
+    );
+  }
+
+  // A person the document does not name produces no evidence.
+  assert.equal(
+    commercialEvidence({ personComparisonKey: fixtureDocumentPersonKey("Absent Person") }).reason,
+    "PERSON_NOT_IN_DOCUMENT",
+  );
+  assert.equal(commercialEvidence({ personComparisonKey: null }).reason, "PERSON_NOT_IN_DOCUMENT");
+
+  // Two organization nodes naming the same person: which affiliation applies is
+  // the question, so the lookup refuses rather than picking one.
+  const twice = `<!doctype html><html><head>` +
+    `<script type="application/ld+json">${JSON.stringify({
+      "@context": "https://schema.org", "@type": "Organization", name: "Fixture One",
+      employee: [{ "@type": "Person", name: "Fixture Ostujuht", jobTitle: "Head of Procurement" }],
+    })}</script>` +
+    `<script type="application/ld+json">${JSON.stringify({
+      "@context": "https://schema.org", "@type": "Organization", name: "Fixture Two",
+      employee: [{ "@type": "Person", name: "Fixture Ostujuht", jobTitle: "Head of Sales" }],
+    })}</script></head><body></body></html>`;
+  assert.equal(
+    commercialEvidence({ html: twice }).reason,
+    "PERSON_AMBIGUOUS_IN_DOCUMENT",
+  );
+
+  // Changing the body changes the document digest, and so the evidence digest,
+  // even when the extracted person and title are identical.
+  const other = fixtureOrganizationDocument({
+    html: syntheticTeamPage([
+      { "@type": "Person", name: "Fixture Ostujuht", jobTitle: "Head of Procurement" },
+    ]),
+  });
+  assert.notEqual(other.contentDigest, document.contentDigest);
+  assert.notEqual(
+    commercialEvidence({ document: other }).evidence.evidenceDigest,
+    accepted.evidence.evidenceDigest,
+  );
 });
 
 test("AI99 #3a slice7: commercial evidence needs a verbatim name, title and form", () => {
@@ -198,11 +349,33 @@ test("AI99 #3a slice7: commercial evidence needs a verbatim name, title and form
   assert.deepEqual([...COMMERCIAL_ROLE_DIMENSIONS], [
     "COMMERCIAL_DECISION_MAKER", "OPERATIONAL_DECISION_MAKER",
   ]);
-  assert.equal(commercialEvidence({ personName: "" }).reason, "NO_IDENTIFIED_PERSON");
-  assert.equal(commercialEvidence({ jobTitle: "" }).reason, "NO_VERBATIM_TITLE");
-  assert.equal(commercialEvidence({ jobTitle: "<b>Head</b>" }).reason, "NO_VERBATIM_TITLE");
-  assert.equal(commercialEvidence({ matchedForm: "GUESSED" }).reason, "MATCHED_FORM_UNUSABLE");
+  // A person the document names without a job title is not commercial evidence:
+  // the title is the affiliation, and there is no way to supply a missing one.
+  assert.equal(
+    commercialEvidence({
+      html: syntheticTeamPage([{ "@type": "Person", name: "Fixture Ostujuht" }]),
+    }).reason,
+    "NO_VERBATIM_TITLE",
+  );
+  // Markup in a title means the value was never plain text.
+  assert.equal(
+    commercialEvidence({
+      html: syntheticTeamPage([
+        { "@type": "Person", name: "Fixture Ostujuht", jobTitle: "<b>Head</b>" },
+      ]),
+    }).reason,
+    "NO_VERBATIM_TITLE",
+  );
+  // A person the parser refused for want of a name is not in the document, so
+  // there is nothing to look up.
+  assert.equal(
+    commercialEvidence({
+      html: syntheticTeamPage([{ "@type": "Person", jobTitle: "Head of Procurement" }]),
+    }).reason,
+    "PERSON_NOT_IN_DOCUMENT",
+  );
   assert.equal(commercialEvidence({ roleDimension: "LEGAL_REPRESENTATIVE" }).reason, "MATCHED_FORM_UNUSABLE");
+  assert.equal(commercialEvidence({ roleDimension: "GUESSED" }).reason, "MATCHED_FORM_UNUSABLE");
   assert.equal(commercialEvidence({ observedAt: "2026-06-01" }).reason, "OBSERVATION_TIME_UNUSABLE");
 });
 
@@ -249,12 +422,25 @@ test("AI99 #3a slice7: neither role can be promoted into the other", () => {
   assert.equal(canPromoteLegalRoleToCommercialRole(), false);
   assert.equal(canPromoteCommercialTitleToLegalAuthority(), false);
   // A registry role text is not admissible as a commercial title, because the
-  // commercial contract requires a document on the organization's own host.
+  // commercial contract reads its title out of a document on the organization's
+  // own host and has no parameter a registry role could enter through.
+  const registryRoleText = legalEvidence().evidence.registeredRoleText;
+  assert.equal(registryRoleText, "Board member");
   const fromRegistry = commercialEvidence({
-    jobTitle: legalEvidence().evidence.registeredRoleText,
-    affiliationSourceUrl: SOURCE.replace("urn:", "https://"),
+    document: fixtureOrganizationDocument({
+      html: syntheticTeamPage([
+        { "@type": "Person", name: "Fixture Esindaja", jobTitle: registryRoleText },
+      ]),
+    }),
+    personComparisonKey: PROCUREMENT,
   });
+  // The register's person is not in the organization's own document, so the
+  // registry role cannot be carried across.
   assert.equal(fromRegistry.ok, false);
+  assert.equal(fromRegistry.reason, "PERSON_NOT_IN_DOCUMENT");
+  // Even the registry source locator cannot stand in for the document URL:
+  // there is no parameter for one.
+  assert.equal(SOURCE.startsWith("urn:"), true);
 });
 
 test("AI99 #3a slice7: the four stages stay distinct and acceptance is not machine-reachable", () => {
@@ -335,6 +521,132 @@ test("AI99 #3a slice7: the machine verdict never exceeds qualified evidence", ()
   for (const outcome of outcomes) {
     assert.equal(["CONTACT_ACCEPTED", "SEND_ELIGIBLE"].includes(outcome), false);
   }
+});
+
+test("AI99 #3a P1-02: no malformed or incomplete role input can qualify", () => {
+  const legal = legalEvidence().evidence;
+  const commercial = commercialEvidence().evidence;
+  // The mailbox inputs are held at their most permissive: a qualified named
+  // mailbox on a matching domain. Those two say nothing about a role, so if any
+  // of these inputs qualifies, it qualifies on no role evidence at all.
+  const classify = roles => classifyDecisionMakerEvidence({
+    roles,
+    namedMailboxQualified: true,
+    mailboxDomainMatchesOrganizationHost: true,
+  });
+
+  // `roles` absent entirely, and explicitly null. Both previously reported BOTH
+  // columns present, because `undefined !== null` is true.
+  assert.deepEqual(classify(undefined), {
+    outcome: "REJECTED", reasonCode: "ROLE_EVIDENCE_MISSING",
+  });
+  assert.deepEqual(classify(null), {
+    outcome: "REJECTED", reasonCode: "ROLE_EVIDENCE_NULL",
+  });
+  // An empty object states neither column.
+  assert.deepEqual(classify({}), {
+    outcome: "REJECTED", reasonCode: "ROLE_EVIDENCE_INCOMPLETE",
+  });
+  // One column stated, the other missing, in both directions.
+  assert.equal(
+    classify({ legalRepresentativeEvidence: legal }).reasonCode,
+    "ROLE_EVIDENCE_INCOMPLETE",
+  );
+  assert.equal(
+    classify({ commercialRoleEvidence: commercial }).reasonCode,
+    "ROLE_EVIDENCE_INCOMPLETE",
+  );
+  // Explicitly undefined is missing, not absent.
+  assert.equal(
+    classify({ legalRepresentativeEvidence: legal, commercialRoleEvidence: undefined }).reasonCode,
+    "ROLE_EVIDENCE_INCOMPLETE",
+  );
+  // Explicit nulls are a real, stated absence: no role evidence.
+  assert.deepEqual(
+    classify({ legalRepresentativeEvidence: null, commercialRoleEvidence: null }),
+    { outcome: "REJECTED", reasonCode: "NO_ROLE_EVIDENCE" },
+  );
+
+  // Values that are not evidence at all, in either column.
+  for (const notEvidence of [
+    "COMMERCIAL_DECISION_MAKER",
+    true,
+    42,
+    {},
+    { roleDimension: "COMMERCIAL_DECISION_MAKER" },
+    { ...commercial, evidenceDigest: "nope" },
+    { ...commercial, documentDigest: undefined },
+    { ...legal, roleDimension: "COMMERCIAL_DECISION_MAKER" },
+  ]) {
+    assert.equal(
+      classify({ legalRepresentativeEvidence: null, commercialRoleEvidence: notEvidence }).reasonCode,
+      "ROLE_EVIDENCE_MALFORMED",
+      `${JSON.stringify(notEvidence)} must not count as commercial evidence`,
+    );
+  }
+  for (const notEvidence of [
+    { ...legal, evidenceVersion: "forged" },
+    { ...legal, organizationRegistryKey: "nope" },
+    { ...legal, personName: "" },
+    { ...commercial, roleDimension: "LEGAL_REPRESENTATIVE" },
+  ]) {
+    assert.equal(
+      classify({ legalRepresentativeEvidence: notEvidence, commercialRoleEvidence: null }).reasonCode,
+      "ROLE_EVIDENCE_MALFORMED",
+    );
+  }
+
+  // A named mailbox without any role evidence stays rejected.
+  assert.equal(
+    classifyDecisionMakerEvidence({
+      roles: personRoleEvidence({}),
+      namedMailboxQualified: true,
+      mailboxDomainMatchesOrganizationHost: true,
+    }).reasonCode,
+    "NO_ROLE_EVIDENCE",
+  );
+  // The mailbox gate's own verdict must be a real boolean, and the domain
+  // relationship a boolean or null: a truthy string is not a verdict.
+  for (const verdict of [undefined, null, "QUALIFIED", 1]) {
+    assert.equal(
+      classifyDecisionMakerEvidence({
+        roles: personRoleEvidence({
+          legalRepresentativeEvidence: legal, commercialRoleEvidence: commercial,
+        }),
+        namedMailboxQualified: verdict,
+        mailboxDomainMatchesOrganizationHost: true,
+      }).reasonCode,
+      "MAILBOX_GATE_VERDICT_MALFORMED",
+    );
+  }
+  assert.equal(
+    classifyDecisionMakerEvidence({
+      roles: personRoleEvidence({
+        legalRepresentativeEvidence: legal, commercialRoleEvidence: commercial,
+      }),
+      namedMailboxQualified: true,
+      mailboxDomainMatchesOrganizationHost: "yes",
+    }).reasonCode,
+    "MAILBOX_DOMAIN_RELATIONSHIP_MALFORMED",
+  );
+  assert.equal(
+    classifyDecisionMakerEvidence(null).reasonCode,
+    "ROLE_EVIDENCE_INPUT_MALFORMED",
+  );
+
+  // Legal-only and commercial-only separation is preserved exactly.
+  assert.equal(
+    classify(personRoleEvidence({
+      legalRepresentativeEvidence: legal, commercialRoleEvidence: null,
+    })).reasonCode,
+    "LEGAL_ROLE_WITHOUT_COMMERCIAL_AFFILIATION",
+  );
+  assert.deepEqual(
+    classify(personRoleEvidence({
+      legalRepresentativeEvidence: null, commercialRoleEvidence: commercial,
+    })),
+    { outcome: "QUALIFIED_EVIDENCE", reasonCode: "COMMERCIAL_AFFILIATION_AND_NAMED_MAILBOX" },
+  );
 });
 
 test("AI99 #3a slice7: a registry person email never becomes named-mailbox evidence", () => {

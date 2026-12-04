@@ -22,8 +22,18 @@
 //     has already corroborated; nothing in the document can change it.
 //   - It never infers a mailbox from a name, and never consults DNS or MX.
 //
-// This module performs no I/O and holds no state.
-import { comparableText, comparisonKey } from "./registry-canonical.ts";
+// This module performs no I/O. It holds exactly one piece of state, and the
+// exception is deliberate: a WeakSet of the documents it produced, so the
+// commercial-role contract can tell a parsed document from an object literal
+// that resembles one. It is weakly held, carries no document content, and is
+// not observable except through `isParserProducedDocument`.
+import {
+  canonicalDigest,
+  comparableText,
+  comparisonKey,
+  contentDigest,
+  isSha256Hex,
+} from "./registry-canonical.ts";
 import {
   type ClassifiedMailbox,
   type MailboxClass,
@@ -332,6 +342,165 @@ export function extractOrganizationJsonLd(html: unknown): JsonLdExtractionResult
     organizations: Object.freeze(organizations),
     rejections: Object.freeze(rejections),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Document evidence
+//
+// `extractOrganizationJsonLd` returns what a document contained, which is not
+// the same thing as evidence ABOUT a document. The commercial-role contract
+// needs the latter: a person's name and job title are only evidence if they can
+// be traced back to a specific document, served by a specific host, whose exact
+// body is pinned.
+//
+// So this layer wraps an extraction with the three facts that make it citable —
+// the document URL, its host, and a digest over the exact body parsed — and
+// brands the result as parser-produced. Nothing here fetches: the caller still
+// supplies the body it already holds, and this module still never resolves a
+// host or opens a socket.
+// ---------------------------------------------------------------------------
+
+export const ORGANIZATION_DOCUMENT_DIGEST_DOMAIN = "b2b.organization.document";
+
+/**
+ * How a document's people were matched. Only the JSON-LD extractor exists in
+ * this phase, so `JSONLD_PERSON` is the only value a document can carry; the
+ * member is on the document rather than passed by a caller precisely so a
+ * later extractor has to declare its own form instead of a caller claiming one.
+ */
+export type DocumentExtractorForm = "JSONLD_PERSON";
+
+export interface ExtractedOrganizationDocument {
+  readonly parserVersion: typeof ORGANIZATION_JSONLD_PARSER_VERSION;
+  readonly extractorForm: DocumentExtractorForm;
+  /** The https URL whose body the caller supplied. */
+  readonly documentUrl: string;
+  readonly documentHost: string;
+  /** SHA-256 over the exact body that was parsed. */
+  readonly contentDigest: string;
+  /** Canonical digest over the parser version, the URL and the body digest. */
+  readonly documentDigest: string;
+  readonly organizations: readonly ExtractedOrganization[];
+  readonly rejections: readonly JsonLdRejection[];
+}
+
+/**
+ * Documents this module actually produced.
+ *
+ * A digest a caller can recompute proves internal consistency, not origin: an
+ * object literal with a matching digest looks identical. This set is the origin
+ * check, and it is deliberately not serializable — evidence is built in the
+ * same process that parsed the document, and a claim arriving as detached data
+ * has to be re-parsed rather than believed.
+ */
+const parserProducedDocuments = new WeakSet<ExtractedOrganizationDocument>();
+
+export function isParserProducedDocument(value: unknown): value is ExtractedOrganizationDocument {
+  return typeof value === "object" && value !== null &&
+    parserProducedDocuments.has(value as ExtractedOrganizationDocument);
+}
+
+function httpsHost(value: string): string | null {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:") return null;
+    return url.hostname.toLocaleLowerCase("en-US");
+  } catch {
+    return null;
+  }
+}
+
+export function organizationDocumentDigest(input: {
+  readonly documentUrl: string;
+  readonly contentDigest: string;
+}): string {
+  return canonicalDigest(ORGANIZATION_DOCUMENT_DIGEST_DOMAIN, [
+    ORGANIZATION_JSONLD_PARSER_VERSION,
+    input.documentUrl,
+    input.contentDigest,
+  ]);
+}
+
+/**
+ * Parse one document the caller already holds, and return citable evidence
+ * about it. Returns null for an unusable URL or body rather than inventing a
+ * document: there is no partial form of "this document said so".
+ */
+export function extractOrganizationDocument(input: {
+  readonly html: unknown;
+  readonly documentUrl: unknown;
+}): ExtractedOrganizationDocument | null {
+  const html = input?.html;
+  if (typeof html !== "string" || Buffer.byteLength(html, "utf8") > MAX_HTML_BYTES) return null;
+  const documentUrl = comparableText(input?.documentUrl, 2048);
+  if (documentUrl === null) return null;
+  const documentHost = httpsHost(documentUrl);
+  if (documentHost === null) return null;
+  const { organizations, rejections } = extractOrganizationJsonLd(html);
+  const body = contentDigest(html);
+  const document: ExtractedOrganizationDocument = Object.freeze({
+    parserVersion: ORGANIZATION_JSONLD_PARSER_VERSION,
+    extractorForm: "JSONLD_PERSON" as const,
+    documentUrl,
+    documentHost,
+    contentDigest: body,
+    documentDigest: organizationDocumentDigest({ documentUrl, contentDigest: body }),
+    organizations,
+    rejections,
+  });
+  parserProducedDocuments.add(document);
+  return document;
+}
+
+/** The document's own digest covers the URL and body digest it carries. */
+export function verifyOrganizationDocument(
+  document: ExtractedOrganizationDocument,
+): boolean {
+  if (!document || document.parserVersion !== ORGANIZATION_JSONLD_PARSER_VERSION) return false;
+  if (!isSha256Hex(document.contentDigest) || !isSha256Hex(document.documentDigest)) return false;
+  if (typeof document.documentUrl !== "string" ||
+      httpsHost(document.documentUrl) !== document.documentHost) return false;
+  return organizationDocumentDigest({
+    documentUrl: document.documentUrl,
+    contentDigest: document.contentDigest,
+  }) === document.documentDigest;
+}
+
+export type DocumentPersonLookup =
+  | { readonly ok: true; readonly person: ExtractedPerson }
+  | {
+      readonly ok: false;
+      readonly reason: "PERSON_NOT_IN_DOCUMENT" | "PERSON_AMBIGUOUS_IN_DOCUMENT";
+    };
+
+/**
+ * Find the one person a document names under a comparison key.
+ *
+ * Two organization nodes on one page naming the same person is not a match to
+ * pick between: which node's affiliation applies is exactly the question, so
+ * the lookup refuses. The per-organization extractor already rejects a repeated
+ * name within one node as a namesake conflict.
+ */
+export function findDocumentPerson(
+  document: ExtractedOrganizationDocument,
+  personComparisonKey: unknown,
+): DocumentPersonLookup {
+  const key = typeof personComparisonKey === "string" ? personComparisonKey : null;
+  const matches: ExtractedPerson[] = [];
+  if (key !== null) {
+    for (const organization of document?.organizations ?? []) {
+      for (const person of organization.people) {
+        if (person.comparisonKey === key) matches.push(person);
+      }
+    }
+  }
+  if (matches.length === 0) {
+    return Object.freeze({ ok: false as const, reason: "PERSON_NOT_IN_DOCUMENT" as const });
+  }
+  if (matches.length > 1) {
+    return Object.freeze({ ok: false as const, reason: "PERSON_AMBIGUOUS_IN_DOCUMENT" as const });
+  }
+  return Object.freeze({ ok: true as const, person: matches[0]! });
 }
 
 // ---------------------------------------------------------------------------

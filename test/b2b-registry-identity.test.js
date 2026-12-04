@@ -29,6 +29,10 @@ import {
 import {
   US_STATE_CODES,
   US_STATE_REGISTER_CODES,
+  isSupportedJurisdictionCode,
+  isUsStateJurisdictionCode,
+  jurisdictionOwningRegisterCode,
+  registerMatchesJurisdiction,
   usStateRegisterCode,
 } from "../server/b2b/registry-jurisdiction.ts";
 import { canonicalDigest, isSha256Hex } from "../server/b2b/registry-canonical.ts";
@@ -142,31 +146,136 @@ test("AI99 #3a slice2: all four identity parts participate in the key", () => {
     registerCode: "US_CA_STATE_REGISTER", entityType: "LLC", sourceIdentifier: "202512345678",
   };
   const key = ok(base).registryKey;
-  // 1. jurisdiction and 2. issuing register move together for a state slot, so
-  // each is varied against a case where the other is held fixed.
+  // 1. jurisdiction and 2. issuing register. They are a single axis now: a
+  // register owns exactly one jurisdiction, so varying either varies both.
   assert.notEqual(
     ok({ ...base, registerCode: "US_NV_STATE_REGISTER" }).registryKey, key,
     "a different state is a different identity",
   );
   assert.notEqual(
-    organizationRegistryKey({
-      jurisdiction: "US-CA", registerCode: "US_CA_SECOND_REGISTER",
-      entityType: "LLC", normalizedIdentifier: "202512345678",
-    }),
+    ok({ registerCode: "EE_ARIREGISTER", entityType: "LLC", sourceIdentifier: "11000001" })
+      .registryKey,
     key,
-    "a second register within one state is a different identity",
-  );
-  assert.notEqual(
-    organizationRegistryKey({
-      jurisdiction: "US", registerCode: "US_CA_STATE_REGISTER",
-      entityType: "LLC", normalizedIdentifier: "202512345678",
-    }),
-    key,
-    "an unqualified US jurisdiction is not the California identity",
+    "a different register is a different identity",
   );
   // 3. entity type and 4. identifier.
   assert.notEqual(ok({ ...base, entityType: "CORP" }).registryKey, key);
   assert.notEqual(ok({ ...base, sourceIdentifier: "202512345679" }).registryKey, key);
+});
+
+test("AI99 #3a P1-03: a syntactically valid but inconsistent identity yields no key", () => {
+  const california = {
+    jurisdiction: "US-CA", registerCode: "US_CA_STATE_REGISTER",
+    entityType: "LLC", normalizedIdentifier: "202512345678",
+  };
+  // The consistent identity is unchanged and still keys.
+  assert.equal(
+    organizationRegistryKey(california),
+    ok({
+      registerCode: "US_CA_STATE_REGISTER", entityType: "LLC", sourceIdentifier: "202512345678",
+    }).registryKey,
+  );
+
+  // A jurisdiction the register does not issue for. Each of these previously
+  // produced a stable, plausible key for an organization that cannot exist.
+  for (const jurisdiction of ["US-NY", "US-DE", "US", "EE", "GB"]) {
+    assert.throws(
+      () => organizationRegistryKey({ ...california, jurisdiction }),
+      /does not issue for|register that issues identities|complete normalized registry identity/,
+      `${jurisdiction} must not key the California register`,
+    );
+  }
+  // Specifically the California/New York pair named in the finding.
+  assert.throws(
+    () => organizationRegistryKey({ ...california, registerCode: "US_NY_STATE_REGISTER" }),
+    /does not issue for/,
+  );
+
+  // A register that issues no identity at all, however well formed the rest is.
+  for (const registerCode of [
+    "US_SEC_EDGAR",       // a disclosure filer identifier, not a state identity
+    "US_IRS_EIN",         // a federal tax identifier
+    "EU_BRIS",            // a search layer over other registers
+    "US_CA_SECOND_REGISTER", // a register slot nothing has established
+    "US_DC_STATE_REGISTER",  // outside the fifty-state scope
+    "US_ZZ_STATE_REGISTER",  // not a state at all
+  ]) {
+    assert.throws(
+      () => organizationRegistryKey({ ...california, registerCode }),
+      /register that issues identities/,
+      `${registerCode} must not supply a registry key`,
+    );
+  }
+  // A malformed subdivision is refused before ownership is even consulted.
+  for (const jurisdiction of ["US-", "US-CALIF", "US-ZZ", "US-0", "EE-XX", "usca", "US_CA"]) {
+    assert.throws(
+      () => organizationRegistryKey({ ...california, jurisdiction }),
+      /complete normalized registry identity|does not issue for/,
+      `${jurisdiction} must not be a jurisdiction`,
+    );
+  }
+  // And the separation the v2 policy records is intact: EDGAR stays a
+  // supplementary reference with no path to a key.
+  assert.equal(jurisdictionOfRegisterCode("US_SEC_EDGAR"), null);
+  assert.equal(normalizeRegistryIdentity({
+    registerCode: "US_SEC_EDGAR", entityType: "CORP", sourceIdentifier: "0000320193",
+  }).reason, "REGISTER_NOT_IDENTITY_BEARING");
+});
+
+test("AI99 #3a P1-01: every one of the fifty states keys, and nothing else does", () => {
+  const keys = new Set();
+  for (const state of US_STATE_CODES) {
+    const result = normalizeRegistryIdentity({
+      registerCode: `US_${state}_STATE_REGISTER`,
+      entityType: "LLC",
+      sourceIdentifier: "202512345678",
+    });
+    assert.equal(result.ok, true, `${state} must normalize`);
+    assert.equal(result.identity.jurisdiction, `US-${state}`);
+    assert.equal(isSupportedJurisdictionCode(`US-${state}`), true, `US-${state} must be supported`);
+    assert.equal(isUsStateJurisdictionCode(`US-${state}`), true);
+    keys.add(result.registryKey);
+  }
+  // Fifty states, fifty distinct identities for one identifier string.
+  assert.equal(keys.size, 50);
+  // The three named vectors from the directive, spelled out.
+  for (const state of ["CA", "DE", "NY"]) {
+    assert.equal(isSupportedJurisdictionCode(`US-${state}`), true);
+  }
+  // Country-only codes are untouched, which is what keeps the EE/GB and the
+  // EDGAR/BRIS capability rows byte-identical to the previous revision.
+  for (const code of ["EE", "GB", "US", "EU"]) {
+    assert.equal(isSupportedJurisdictionCode(code), true, `${code} must stay supported`);
+    assert.equal(isUsStateJurisdictionCode(code), false);
+  }
+  // Unsupported subdivisions and malformed codes.
+  for (const code of [
+    "US-DC", "US-PR", "US-VI", "US-GU", "US-AS", "US-MP", // real, out of scope
+    "US-ZZ", "US-XY", "US-CAL", "US-0", "US-1",           // not states
+    "EE-XX", "GB-ENG", "EU-DE",                            // no subdivision set
+    "US-", "-CA", "usca", "US_CA", "US-CA-X", "", "  ",    // malformed
+  ]) {
+    assert.equal(
+      isSupportedJurisdictionCode(code), false, `${code} must not be a supported jurisdiction`,
+    );
+  }
+  for (const value of [null, undefined, 42, {}, ["US-CA"]]) {
+    assert.equal(isSupportedJurisdictionCode(value), false);
+  }
+  // Register ownership is a closed answer, not a guess.
+  assert.equal(jurisdictionOwningRegisterCode("US_CA_STATE_REGISTER"), "US-CA");
+  assert.equal(jurisdictionOwningRegisterCode("EE_ARIREGISTER"), "EE");
+  assert.equal(jurisdictionOwningRegisterCode("UK_COMPANIES_HOUSE"), "GB");
+  assert.equal(jurisdictionOwningRegisterCode("US_SEC_EDGAR"), null);
+  assert.equal(jurisdictionOwningRegisterCode("US_DC_STATE_REGISTER"), null);
+  // A register with no established owner constrains nothing; one with an owner
+  // constrains exactly its own jurisdiction.
+  assert.equal(registerMatchesJurisdiction("US_SEC_EDGAR", "US"), true);
+  assert.equal(registerMatchesJurisdiction("US_CA_STATE_REGISTER", "US-CA"), true);
+  assert.equal(registerMatchesJurisdiction("US_CA_STATE_REGISTER", "US-NY"), false);
+  assert.equal(registerMatchesJurisdiction("US_CA_STATE_REGISTER", "US"), false);
+  assert.equal(registerMatchesJurisdiction("EE_ARIREGISTER", "GB"), false);
+  assert.equal(registerMatchesJurisdiction("US_CA_STATE_REGISTER", "US-ZZ"), false);
 });
 
 test("AI99 #3a slice2: the key is derived only from the four identity parts", () => {

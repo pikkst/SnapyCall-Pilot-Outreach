@@ -26,9 +26,14 @@ import {
   isSha256Hex,
 } from "./registry-canonical.ts";
 import {
+  type FieldIntegrityFailure,
   type FieldStatus,
   type RegistryAccessChannel,
+  type RegistryCollection,
   type RegistryField,
+  type ValueSerializer,
+  collectionIntegrityFailure,
+  fieldIntegrityFailure,
   isRegistryAccessChannel,
 } from "./registry-field.ts";
 import {
@@ -41,6 +46,7 @@ import {
 } from "./registry-observation.ts";
 import type { NormalizedRegistryIdentifier } from "./registry-identity.ts";
 import { organizationRegistryKey } from "./registry-identity.ts";
+import { registerMatchesJurisdiction } from "./registry-jurisdiction.ts";
 import type { RegistryFieldKey } from "./registry-capability.ts";
 
 export const REGISTRY_RECORD_VERSION = "b2b-registry-record-v1";
@@ -142,6 +148,17 @@ export const serializeNameElements = (value: PersonNameElements): string =>
  */
 export interface RegistryPersonRecord {
   readonly personVersion: typeof REGISTRY_PERSON_VERSION;
+  /**
+   * The one register every field on this record was observed from, derived from
+   * the fields themselves and never accepted from a caller.
+   *
+   * It exists because a person record is the unit that the role contracts
+   * interpret, and interpreting it requires knowing whose vocabulary applies.
+   * Without these two members a consumer had to pick one field's provenance and
+   * hope the rest agreed, and nothing checked that they did.
+   */
+  readonly sourceJurisdiction: string;
+  readonly sourceRegisterCode: string;
   readonly fullName: RegistryField<string>;
   readonly nameElements: RegistryField<PersonNameElements>;
   /** Verbatim registered role. Never rewritten, never mapped away. */
@@ -184,14 +201,78 @@ export type RegistryPersonFields = {
 };
 
 /**
+ * A serializer for an arbitrary field value.
+ *
+ * The cast is the deliberate narrow point where a value-object serializer is
+ * used through a type-erased map. Every entry in the two maps below is paired
+ * with the field whose declared type it serializes, and `RegistryPersonFields`
+ * / `NormalizedRegistryRecord` fix those types, so the erasure cannot be wrong
+ * for a field the builders accept.
+ */
+const erased = <T>(serialize: ValueSerializer<T>): ValueSerializer<unknown> =>
+  serialize as unknown as ValueSerializer<unknown>;
+
+/**
+ * The serializer each person field's value was canonicalized with.
+ *
+ * Verifying a stored evidence digest means recomputing it over the value, and
+ * that needs the exact serializer the value was built with. Holding the map
+ * here — beside the field order the digest already depends on — is what lets
+ * `buildRegistryPersonRecord` check integrity rather than merely check that a
+ * digest-shaped string is present.
+ */
+const PERSON_FIELD_SERIALIZERS: Readonly<Record<RegistryPersonFieldName, ValueSerializer<unknown>>> =
+  Object.freeze({
+    fullName: erased(serializeText),
+    nameElements: erased(serializeNameElements),
+    registeredRoleCode: erased(serializeText),
+    registeredRoleText: erased(serializeText),
+    representationRights: erased(serializeRepresentationRights),
+    appointedOn: erased(serializeText),
+    terminatedOn: erased(serializeText),
+    dateOfBirth: erased(serializePartialDateOfBirth),
+    nationality: erased(serializeText),
+    countryOfResidence: erased(serializeText),
+    serviceAddress: erased(serializePostalAddress),
+    nationalIdentityCode: erased(serializeText),
+    crossCompanyPersonIdentifier: erased(serializeText),
+    registryPersonEmail: erased(serializeText),
+  });
+
+/** Human-readable cause for an integrity failure, for a thrown TypeError. */
+const integrityReason = (failure: FieldIntegrityFailure): string =>
+  failure === "EVIDENCE_DIGEST_MISMATCH"
+    ? "carries an evidence digest that does not cover its own value, status and provenance"
+    : failure === "VALUE_NOT_SERIALIZABLE"
+      ? "carries a value that cannot be canonicalized"
+      : "is not a well-formed observed registry field";
+
+/**
  * Build a representative record. Every field must be supplied explicitly, in a
  * declared status: there is no default, because a defaulted field would be an
- * unobserved claim. The digest covers all fourteen, in a fixed order.
+ * unobserved claim. The digest covers all fourteen, in a fixed order, together
+ * with the single register they were all observed from.
+ *
+ * Three checks run per field, and each closes a distinct way an unsound record
+ * could previously be assembled:
+ *
+ *   1. The field key must match the slot. (Unchanged.)
+ *   2. The stored evidence digest must actually cover the field's value, status
+ *      and provenance. Previously any 64-hex string was accepted, so a field
+ *      whose value had been replaced after construction, or whose status or
+ *      restriction had been edited, was indistinguishable from a sound one.
+ *   3. Every field must come from ONE register. Previously the fourteen fields
+ *      were checked only for their own key, so a record could mix a California
+ *      name with a New York role and a third register's dates, and the role
+ *      contracts would then interpret the whole thing in whichever register's
+ *      vocabulary the capability happened to name.
  */
 export function buildRegistryPersonRecord(
   fields: RegistryPersonFields,
 ): RegistryPersonRecord {
   const parts: (string | null)[] = [];
+  let sourceJurisdiction: string | null = null;
+  let sourceRegisterCode: string | null = null;
   for (const name of PERSON_FIELD_ORDER) {
     const field = (fields as Record<string, RegistryField<unknown>>)[name];
     if (!field || typeof field.status !== "string" || !field.provenance) {
@@ -200,17 +281,69 @@ export function buildRegistryPersonRecord(
     if (field.provenance.fieldKey !== name) {
       throw new TypeError(`Representative field ${name} carries provenance for another field`);
     }
+    const failure = fieldIntegrityFailure(field, PERSON_FIELD_SERIALIZERS[name]);
+    if (failure !== null) {
+      throw new TypeError(`Representative field ${name} ${integrityReason(failure)}`);
+    }
+    if (sourceJurisdiction === null) {
+      sourceJurisdiction = field.provenance.jurisdiction;
+      sourceRegisterCode = field.provenance.registerCode;
+    } else if (field.provenance.jurisdiction !== sourceJurisdiction ||
+               field.provenance.registerCode !== sourceRegisterCode) {
+      throw new TypeError(
+        `Representative field ${name} was observed from a different register than the record`,
+      );
+    }
     parts.push(field.status, field.provenance.evidenceDigest);
+  }
+  if (sourceJurisdiction === null || sourceRegisterCode === null ||
+      !registerMatchesJurisdiction(sourceRegisterCode, sourceJurisdiction)) {
+    throw new TypeError("A representative record requires one consistent source register");
   }
   const evidenceDigest = canonicalDigest(REGISTRY_PERSON_DIGEST_DOMAIN, [
     REGISTRY_PERSON_VERSION,
+    sourceJurisdiction,
+    sourceRegisterCode,
     ...parts,
   ]);
   return Object.freeze({
     personVersion: REGISTRY_PERSON_VERSION,
+    sourceJurisdiction,
+    sourceRegisterCode,
     ...fields,
     evidenceDigest,
   }) as RegistryPersonRecord;
+}
+
+/**
+ * Re-verify a person record that was built elsewhere: every field's digest, the
+ * one-register rule, and the record digest over all of it.
+ *
+ * `buildRegistryPersonRecord` enforces this at construction, but a record that
+ * arrives as data — from a collection item, a test, or any caller that
+ * assembled the object literally — has never been through it.
+ */
+export function verifyRegistryPersonRecord(person: RegistryPersonRecord): boolean {
+  if (!person || person.personVersion !== REGISTRY_PERSON_VERSION) return false;
+  if (!isSha256Hex(person.evidenceDigest)) return false;
+  const parts: (string | null)[] = [];
+  for (const name of PERSON_FIELD_ORDER) {
+    const field = (person as unknown as Record<string, RegistryField<unknown>>)[name];
+    if (!field?.provenance || field.provenance.fieldKey !== name) return false;
+    if (fieldIntegrityFailure(field, PERSON_FIELD_SERIALIZERS[name]) !== null) return false;
+    if (field.provenance.jurisdiction !== person.sourceJurisdiction ||
+        field.provenance.registerCode !== person.sourceRegisterCode) return false;
+    parts.push(field.status, field.provenance.evidenceDigest);
+  }
+  if (!registerMatchesJurisdiction(person.sourceRegisterCode, person.sourceJurisdiction)) {
+    return false;
+  }
+  return canonicalDigest(REGISTRY_PERSON_DIGEST_DOMAIN, [
+    REGISTRY_PERSON_VERSION,
+    person.sourceJurisdiction,
+    person.sourceRegisterCode,
+    ...parts,
+  ]) === person.evidenceDigest;
 }
 
 export const serializeRegistryPerson = (value: RegistryPersonRecord): string =>
@@ -268,6 +401,27 @@ const RECORD_COLLECTION_NAMES = Object.freeze([
 
 export type RecordFieldName = (typeof RECORD_FIELD_NAMES)[number];
 export type RecordCollectionName = (typeof RECORD_COLLECTION_NAMES)[number];
+
+/** The serializer each organization-level member's value was canonicalized with. */
+const RECORD_FIELD_SERIALIZERS: Readonly<Record<RecordFieldName, ValueSerializer<unknown>>> =
+  Object.freeze({
+    organizationName: erased(serializeText),
+    legalForm: erased(serializeCodedValue),
+    entityStatus: erased(serializeCodedValue),
+    registeredAddress: erased(serializePostalAddress),
+    incorporationDate: erased(serializeText),
+    vatIdentifier: erased(serializeText),
+    organizationEmail: erased(serializeText),
+    organizationPhone: erased(serializeText),
+    declaredWebsite: erased(serializeText),
+  });
+
+const RECORD_COLLECTION_SERIALIZERS: Readonly<Record<RecordCollectionName, ValueSerializer<unknown>>> =
+  Object.freeze({
+    alternativeNames: erased(serializeText),
+    activityClassification: erased(serializeActivityCode),
+    registeredPersons: erased(serializeRegistryPerson),
+  });
 
 export const REGISTRY_RECORD_DIGEST_DOMAIN = "b2b.registry.record";
 
@@ -375,6 +529,41 @@ export function buildNormalizedRegistryRecord(
     }
     if (provenance.channel !== retrieval.channel) {
       throw new TypeError(`Record member ${name} was observed through a different channel`);
+    }
+  }
+
+  // Every member's stored evidence digest must actually cover its own current
+  // observation. Without this the record digest is a digest OF digests that
+  // nothing had checked: tampering with a member's value left the member's
+  // digest, and so the whole record digest, still self-consistent.
+  for (const name of RECORD_FIELD_NAMES) {
+    const envelope = input[name] as ObservedField<unknown>;
+    const failure = fieldIntegrityFailure(envelope.current, RECORD_FIELD_SERIALIZERS[name]);
+    if (failure !== null) {
+      throw new TypeError(`Record field ${name} ${integrityReason(failure)}`);
+    }
+  }
+  for (const name of RECORD_COLLECTION_NAMES) {
+    const envelope = input[name] as ObservedCollection<unknown>;
+    const failure = collectionIntegrityFailure(
+      envelope.current as RegistryCollection<unknown>,
+      RECORD_COLLECTION_SERIALIZERS[name],
+    );
+    if (failure !== null) {
+      throw new TypeError(`Record collection ${name} ${integrityReason(failure)}`);
+    }
+  }
+
+  // A registered person is itself an evidence record, and the collection fold
+  // only covers each person's own digest claim. Re-verify the fourteen fields
+  // behind that claim, so a person object assembled literally — bypassing
+  // `buildRegistryPersonRecord` — cannot be filed on an organization record.
+  const persons = (input.registeredPersons as ObservedCollection<RegistryPersonRecord>).current;
+  if (persons.status === "VERIFIED_VALUE") {
+    for (const person of persons.items) {
+      if (!verifyRegistryPersonRecord(person)) {
+        throw new TypeError("A registered person record failed its own evidence verification");
+      }
     }
   }
 

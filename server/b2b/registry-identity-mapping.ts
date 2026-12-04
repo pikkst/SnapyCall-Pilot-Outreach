@@ -33,7 +33,12 @@ import {
   isCanonicalInstant,
   isSha256Hex,
 } from "./registry-canonical.ts";
-import { looksLikeEin } from "./registry-identity.ts";
+import type { NormalizedRegistryIdentifier } from "./registry-identity.ts";
+import { looksLikeEin, organizationRegistryKey } from "./registry-identity.ts";
+import {
+  isUsStateJurisdictionCode,
+  jurisdictionOwningRegisterCode,
+} from "./registry-jurisdiction.ts";
 
 export const IDENTITY_MAPPING_VERSION = "b2b-registry-identity-mapping-v1";
 
@@ -365,6 +370,50 @@ export interface RegistrationRelationship {
 }
 
 /**
+ * Verify one side of a relationship and return its key and jurisdiction.
+ *
+ * Both sides must be a NORMALIZED IDENTITY, not a bare key with a jurisdiction
+ * label beside it. Previously the two were independent parameters, so nothing
+ * connected them: any 64-hex string paired with any six-character text was
+ * accepted, and the relationship recorded "US-CA" against a key that had been
+ * issued for Delaware, or for Estonia, or for nothing at all. The key is now
+ * DERIVED from the identity, which also routes it through
+ * `organizationRegistryKey`'s own register/jurisdiction consistency check.
+ *
+ * `expectedKey` is an optional caller cross-check, in the same spirit as a
+ * field provenance stating its own field key: a caller that already holds a key
+ * can assert it, and a mismatch is an error rather than a silent correction.
+ */
+function relationshipSide(
+  side: "stating" | "related",
+  identity: NormalizedRegistryIdentifier,
+  expectedKey: string | undefined,
+): { readonly key: string; readonly jurisdiction: string } {
+  if (!identity || typeof identity !== "object") {
+    throw new TypeError(`A registration relationship requires the ${side} registry identity`);
+  }
+  if (jurisdictionOwningRegisterCode(identity.registerCode) !== identity.jurisdiction) {
+    throw new TypeError(
+      `The ${side} registry identity states a jurisdiction its register does not issue for`,
+    );
+  }
+  if (!isUsStateJurisdictionCode(identity.jurisdiction)) {
+    // A foreign qualification, a domestic formation reference and a conversion
+    // are all US state-register concepts. No national register's documentation
+    // has been read for an equivalent, so admitting one here would be an
+    // invention rather than an extension.
+    throw new TypeError(`The ${side} registry identity must name one of the fifty US states`);
+  }
+  // Throws for an identity whose register, jurisdiction, entity type or
+  // identifier is missing, inconsistent or not identity-bearing.
+  const key = organizationRegistryKey(identity);
+  if (expectedKey !== undefined && expectedKey !== key) {
+    throw new TypeError(`The ${side} registry key does not match the ${side} registry identity`);
+  }
+  return { key, jurisdiction: identity.jurisdiction };
+}
+
+/**
  * Build a cross-state registration relationship.
  *
  * SHARED_STATUTORY_IDENTIFIER is not admissible here: a foreign qualification
@@ -372,13 +421,18 @@ export interface RegistrationRelationship {
  * share a number. The two jurisdictions must differ, because a relationship
  * between two registrations in the same state is a different question that no
  * verified source answers yet.
+ *
+ * Both sides must be independently verified US state registry identities. The
+ * relationship still never merges them: both keys are retained and labelled by
+ * role, and `relationshipPermitsMerge` is a constant false.
  */
 export function buildRegistrationRelationship(input: {
   readonly relationship: StateRegistrationRelationship;
-  readonly statingOrganizationRegistryKey: string;
-  readonly statingJurisdiction: string;
-  readonly relatedOrganizationRegistryKey: string;
-  readonly relatedJurisdiction: string;
+  readonly statingIdentity: NormalizedRegistryIdentifier;
+  readonly relatedIdentity: NormalizedRegistryIdentifier;
+  /** Optional cross-checks: a key a caller already holds for either side. */
+  readonly statingOrganizationRegistryKey?: string;
+  readonly relatedOrganizationRegistryKey?: string;
   readonly evidenceKind: RegistrationRelationship["evidenceKind"];
   readonly sourceLocator: string;
   readonly reviewedBy?: string | null;
@@ -391,21 +445,21 @@ export function buildRegistrationRelationship(input: {
   if (!isStateRegistrationRelationship(input.relationship)) {
     throw new TypeError("A known state registration relationship is required");
   }
-  const stating = input.statingOrganizationRegistryKey;
-  const related = input.relatedOrganizationRegistryKey;
-  if (!isSha256Hex(stating) || !isSha256Hex(related)) {
-    throw new TypeError("A registration relationship requires two organization registry keys");
-  }
+  const statingSide = relationshipSide(
+    "stating", input.statingIdentity, input.statingOrganizationRegistryKey,
+  );
+  const relatedSide = relationshipSide(
+    "related", input.relatedIdentity, input.relatedOrganizationRegistryKey,
+  );
+  const stating = statingSide.key;
+  const related = relatedSide.key;
   if (stating === related) {
     // Identical keys are already the same organization; a relationship between
     // a registration and itself would be a disguised merge.
     throw new TypeError("A registration relationship relates two distinct registrations");
   }
-  const statingJurisdiction = comparableText(input.statingJurisdiction, 6);
-  const relatedJurisdiction = comparableText(input.relatedJurisdiction, 6);
-  if (statingJurisdiction === null || relatedJurisdiction === null) {
-    throw new TypeError("A registration relationship requires both jurisdictions");
-  }
+  const statingJurisdiction = statingSide.jurisdiction;
+  const relatedJurisdiction = relatedSide.jurisdiction;
   if (statingJurisdiction === relatedJurisdiction) {
     throw new TypeError("A cross-state relationship requires two different jurisdictions");
   }

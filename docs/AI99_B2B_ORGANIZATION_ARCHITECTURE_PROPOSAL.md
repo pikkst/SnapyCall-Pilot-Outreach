@@ -536,6 +536,27 @@ CTO review before runtime implementation, that work was **removed from the repos
 part of any pull request**. The repository contains no B2B runtime code, no schema change and no
 migration. This proposal and the audit record are documentation only.
 
+## 11a. Supersession of §11 (recorded 2026-12-05)
+
+§11 above is **historically accurate for the date it was written** and is kept unaltered. It no
+longer describes the repository, and the difference matters to a reviewer reading either document on
+its own.
+
+What changed, and what did not:
+
+- **Changed.** Phase 3a was subsequently authorized as a deterministic, offline, synthetic-fixture
+  implementation ([feasibility report](AI99_PHASE2R_REGISTRY_FEASIBILITY.md) §16.3, §17.7). That
+  implementation now exists in the repository, in PR #217, as `server/b2b/` plus its tests and
+  fixtures. The statement "the repository contains no B2B runtime code" is therefore superseded as of
+  the Phase 3a implementation commits.
+- **Unchanged.** There is still **no schema change and no migration**. Prisma, Candidate and the B2C
+  runtime are untouched, and the layer is not reachable from any route, worker, provider or campaign.
+  The second and third clauses of §11 remain true.
+- **Unchanged.** Nothing about the above is an acceptance. The implementation's own status, the five
+  separate gates it sits behind, and the P1/P2 corrections made after the first CTO review are
+  recorded in [the Phase 3a contract-layer document](AI99_B2B_PHASE3A_CONTRACT_LAYER.md). PR #217 is
+  open and unmerged.
+
 
 ---
 

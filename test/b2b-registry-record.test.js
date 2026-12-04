@@ -19,6 +19,7 @@ import {
   boundedActivityCode,
   boundedPartialDateOfBirth,
   serializeText,
+  verifyRegistryPersonRecord,
 } from "../server/b2b/registry-record.ts";
 import {
   verifiedValue,
@@ -37,9 +38,11 @@ import { isSha256Hex } from "../server/b2b/registry-canonical.ts";
 import {
   EE_IDENTITY,
   FIXTURE_OBSERVED_AT,
+  FIXTURE_RESTRICTION,
   fixtureProvenance,
   fixtureRecord,
   fixtureRepresentative,
+  fixtureStateRepresentative,
 } from "./helpers/b2b-registry-fixtures.js";
 
 const LATER = "2026-07-01T12:00:00.000Z";
@@ -219,10 +222,23 @@ test("AI99 #3a slice4: a changed digest for one key is a change event", () => {
   assert.equal(registryRecordDigest(fixtureRecord()), first.recordDigest);
 });
 
+// The two pinned vectors below MOVED in the P1/P2 evidence-integrity
+// correction, and the move is deliberate rather than incidental. Three preimage
+// changes contribute:
+//
+//   P2-01  a field's restriction SOURCE URL now enters its evidence digest, so
+//          the WITHHELD personal-identifier field hashes differently.
+//   P1-05  a collection's `completeAsserted` claim now enters its evidence
+//          digest, so the registered-persons and empty-name collections do too.
+//   P1-04  a person record's digest now covers the one register its fourteen
+//          fields were observed from.
+//
+// Each vector is still a constant, recomputed once and pinned, so a later
+// unintended change to the canonicalization still fails here.
 test("AI99 #3a slice4: the record digest is pinned and covers every member", () => {
   assert.equal(
     fixtureRecord().recordDigest,
-    "da3b578e6d7f36aa0446dd06fd90ec34495d77767730506da9d4094d0230fa40",
+    "349ae03b837c9bbfc2885868018dc86fa7ead40b8d6362fe908d74d493a99289",
   );
   const base = fixtureRecord();
   for (const variant of [
@@ -244,8 +260,11 @@ test("AI99 #3a slice4: a representative states all fourteen fields explicitly", 
   assert.equal(representative.personVersion, REGISTRY_PERSON_VERSION);
   assert.equal(
     representative.evidenceDigest,
-    "c73a5f29cb590c80b84370235385e6d9492b68a88575fb2b92e56e064d8ffadd",
+    "31706cc8bfb576b47c58b3b3891ae6fc134dbe7168175d37f8b35b1637ed8950",
   );
+  // The record names the one register all fourteen fields came from.
+  assert.equal(representative.sourceJurisdiction, "EE");
+  assert.equal(representative.sourceRegisterCode, "EE_ARIREGISTER");
   assert.ok(hasValue(representative.fullName));
   // The registered role is verbatim and is never rewritten.
   assert.equal(valueOr(representative.registeredRoleCode, null), "JUHL");
@@ -377,4 +396,269 @@ test("AI99 #3a slice4: the record observedAt and member observedAt stay consiste
   assert.equal(record.retrieval.observedAt, FIXTURE_OBSERVED_AT);
   assert.equal(record.organizationName.current.provenance.observedAt, FIXTURE_OBSERVED_AT);
   assert.equal(record.retrieval.registerAsOf, "2026-06-01T00:00:00.000Z");
+});
+
+// ---------------------------------------------------------------------------
+// P1-04 — person-record provenance consistency
+// ---------------------------------------------------------------------------
+
+/** The fourteen declared fields of a representative, without the derived members. */
+function personFields(representative) {
+  const fields = { ...representative };
+  delete fields.personVersion;
+  delete fields.evidenceDigest;
+  delete fields.sourceJurisdiction;
+  delete fields.sourceRegisterCode;
+  return fields;
+}
+
+test("AI99 #3a P1-04: a person record requires one consistent source register", () => {
+  const representative = fixtureRepresentative();
+  assert.equal(representative.sourceJurisdiction, "EE");
+  assert.equal(representative.sourceRegisterCode, "EE_ARIREGISTER");
+  assert.ok(verifyRegistryPersonRecord(representative));
+
+  // A state record derives its own register, and the fifty states all work.
+  for (const state of ["CA", "DE", "NY"]) {
+    const person = fixtureStateRepresentative(state);
+    assert.equal(person.sourceJurisdiction, `US-${state}`);
+    assert.equal(person.sourceRegisterCode, `US_${state}_STATE_REGISTER`);
+    assert.ok(verifyRegistryPersonRecord(person));
+  }
+
+  const fields = personFields(representative);
+  const otherRegister = key => fixtureProvenance(key, {
+    jurisdiction: "GB", registerCode: "UK_COMPANIES_HOUSE", channel: "REGISTRY_REST",
+  });
+  const otherState = key => fixtureProvenance(key, {
+    jurisdiction: "US-NY", registerCode: "US_NY_STATE_REGISTER",
+  });
+
+  // Cross-register field injection: one field from another register, for every
+  // one of the fourteen slots in turn. Previously each field was checked only
+  // against its own key, so a record could be assembled from several registers
+  // and the role contracts would interpret the whole of it in one vocabulary.
+  const names = Object.keys(fields);
+  assert.equal(names.length, 14, "all fourteen person fields are covered");
+  for (const name of names) {
+    // An UNAVAILABLE observation needs no serializer, so one shape of injected
+    // field covers all fourteen slots whatever their value type.
+    assert.throws(
+      () => buildRegistryPersonRecord({
+        ...fields,
+        [name]: absentField(name, "UNAVAILABLE", otherRegister(name)),
+      }),
+      /observed from a different register than the record/,
+      `${name} from another register must be rejected`,
+    );
+  }
+  // And with a real verified value on a string field, so the rejection is not
+  // an artefact of the absent status.
+  assert.throws(
+    () => buildRegistryPersonRecord({
+      ...fields,
+      fullName: verifiedValue("fullName", "Fixture Esindaja", serializeText,
+        otherRegister("fullName")),
+    }),
+    /observed from a different register than the record/,
+  );
+  // A WITHHELD field from another register, with its own restriction, is also
+  // refused: a valid restriction does not make foreign provenance admissible.
+  assert.throws(
+    () => buildRegistryPersonRecord({
+      ...fields,
+      nationalIdentityCode: absentField("nationalIdentityCode", "WITHHELD",
+        fixtureProvenance("nationalIdentityCode", {
+          jurisdiction: "GB", registerCode: "UK_COMPANIES_HOUSE",
+          channel: "REGISTRY_REST", restriction: FIXTURE_RESTRICTION,
+        })),
+    }),
+    /observed from a different register than the record/,
+  );
+
+  // Cross-jurisdiction injection within the US: a California record with one
+  // New York field. Both sides are individually valid, which is precisely why
+  // the per-field check alone could not catch it.
+  const caFields = personFields(fixtureStateRepresentative("CA"));
+  assert.throws(
+    () => buildRegistryPersonRecord({
+      ...caFields,
+      registeredRoleCode: verifiedValue(
+        "registeredRoleCode", "MANAGER", serializeText, otherState("registeredRoleCode"),
+      ),
+    }),
+    /observed from a different register than the record/,
+  );
+  // The consistent California record is accepted.
+  assert.ok(buildRegistryPersonRecord(caFields));
+
+  // Provenance is never inferred: a field whose provenance is missing or not a
+  // field observation at all is refused rather than defaulted.
+  for (const broken of [undefined, null, {}, "VERIFIED_VALUE", { status: "VERIFIED_VALUE" }]) {
+    assert.throws(
+      () => buildRegistryPersonRecord({ ...fields, nationality: broken }),
+      /must be an observed registry field/,
+    );
+  }
+  assert.throws(
+    () => buildRegistryPersonRecord({
+      ...fields,
+      nationality: verifiedValue("countryOfResidence", "EE", serializeText,
+        fixtureProvenance("countryOfResidence")),
+    }),
+    /carries provenance for another field/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// P1-05 — the builders validate field integrity, not digest shape
+// ---------------------------------------------------------------------------
+
+test("AI99 #3a P1-05: a person builder rejects every tampered field", () => {
+  const fields = personFields(fixtureRepresentative());
+  const tamperedValue = {
+    ...fields.fullName,
+    value: "Someone Else",
+  };
+  const tamperedStatus = {
+    ...fields.fullName,
+    status: "UNAVAILABLE",
+    value: null,
+  };
+  const tamperedProvenance = {
+    ...fields.fullName,
+    provenance: { ...fields.fullName.provenance, observedAt: "2026-07-01T12:00:00.000Z" },
+  };
+  const tamperedRestriction = {
+    ...fields.nationalIdentityCode,
+    provenance: {
+      ...fields.nationalIdentityCode.provenance,
+      restriction: { code: "OTHER_RESTRICTION", sourceUrl: FIXTURE_RESTRICTION.sourceUrl },
+    },
+  };
+  const tamperedDigest = {
+    ...fields.fullName,
+    provenance: { ...fields.fullName.provenance, evidenceDigest: "0".repeat(64) },
+  };
+
+  for (const [name, field] of [
+    ["fullName", tamperedValue],
+    ["fullName", tamperedStatus],
+    ["fullName", tamperedProvenance],
+    ["nationalIdentityCode", tamperedRestriction],
+    ["fullName", tamperedDigest],
+  ]) {
+    assert.throws(
+      () => buildRegistryPersonRecord({ ...fields, [name]: field }),
+      /does not cover its own value, status and provenance/,
+      `a tampered ${name} must be rejected`,
+    );
+  }
+  // A well-shaped digest string is no longer sufficient on its own.
+  assert.ok(isSha256Hex(tamperedDigest.provenance.evidenceDigest));
+
+  // A complex value object is covered the same way as a string.
+  assert.throws(
+    () => buildRegistryPersonRecord({
+      ...fields,
+      representationRights: {
+        ...fields.representationRights,
+        value: { ...fields.representationRights.value, soleRepresentation: true },
+      },
+    }),
+    /does not cover its own value, status and provenance/,
+  );
+});
+
+test("AI99 #3a P1-05: verifyRegistryPersonRecord re-checks a record built elsewhere", () => {
+  const person = fixtureRepresentative();
+  assert.ok(verifyRegistryPersonRecord(person));
+  // The record digest covers the derived source register.
+  assert.equal(verifyRegistryPersonRecord({ ...person, sourceJurisdiction: "GB" }), false);
+  assert.equal(
+    verifyRegistryPersonRecord({ ...person, sourceRegisterCode: "UK_COMPANIES_HOUSE" }),
+    false,
+  );
+  // And every field behind it.
+  assert.equal(
+    verifyRegistryPersonRecord({
+      ...person,
+      fullName: { ...person.fullName, value: "Someone Else" },
+    }),
+    false,
+  );
+  assert.equal(
+    verifyRegistryPersonRecord({ ...person, evidenceDigest: "0".repeat(64) }),
+    false,
+  );
+  for (const broken of [null, undefined, {}, { personVersion: "other" }]) {
+    assert.equal(verifyRegistryPersonRecord(broken), false);
+  }
+});
+
+test("AI99 #3a P1-05: the record builder validates every member's own digest", () => {
+  const base = fixtureRecord();
+  const tamper = (member, changes) => {
+    const envelope = base[member];
+    return {
+      ...base[member],
+      current: { ...envelope.current, ...changes },
+    };
+  };
+  const rebuild = overrides => {
+    const input = {
+      identity: base.identity,
+      retrieval: base.retrieval,
+    };
+    for (const name of [
+      "organizationName", "alternativeNames", "legalForm", "entityStatus", "registeredAddress",
+      "activityClassification", "incorporationDate", "vatIdentifier", "organizationEmail",
+      "organizationPhone", "declaredWebsite", "registeredPersons",
+    ]) {
+      input[name] = base[name];
+    }
+    return buildNormalizedRegistryRecord({ ...input, ...overrides });
+  };
+  assert.ok(rebuild({}));
+
+  // A field value replaced after construction.
+  assert.throws(
+    () => rebuild({ organizationName: tamper("organizationName", { value: "Invented OÜ" }) }),
+    /does not cover its own value, status and provenance/,
+  );
+  // A status promoted from "not obtained" to a verified answer.
+  assert.throws(
+    () => rebuild({
+      vatIdentifier: tamper("vatIdentifier", { status: "VERIFIED_VALUE", value: "EE100000000" }),
+    }),
+    /does not cover its own value, status and provenance/,
+  );
+  // A collection's completeness claim flipped.
+  assert.throws(
+    () => rebuild({
+      registeredPersons: tamper("registeredPersons", { completeAsserted: false }),
+    }),
+    /does not cover its own value, status and provenance/,
+  );
+  // A person inside the collection whose own fields no longer verify. The
+  // collection fold covers each person's digest CLAIM, so without the
+  // per-person re-verification this passed.
+  const [person] = base.registeredPersons.current.items;
+  const forgedPerson = { ...person, fullName: { ...person.fullName, value: "Someone Else" } };
+  assert.equal(verifyRegistryPersonRecord(forgedPerson), false);
+  assert.throws(
+    () => rebuild({
+      registeredPersons: tamper("registeredPersons", { items: [forgedPerson] }),
+    }),
+    /does not cover its own value, status and provenance|failed its own evidence verification/,
+  );
+  // A person object that never went through the person builder at all.
+  assert.throws(
+    () => rebuild({
+      registeredPersons: tamper("registeredPersons", {
+        items: [{ personVersion: REGISTRY_PERSON_VERSION, evidenceDigest: "0".repeat(64) }],
+      }),
+    }),
+    /does not cover its own value, status and provenance|failed its own evidence verification/,
+  );
 });

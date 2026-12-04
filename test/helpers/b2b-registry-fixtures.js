@@ -18,6 +18,10 @@ import {
   observeField,
 } from "../../server/b2b/registry-observation.ts";
 import { normalizeRegistryIdentity } from "../../server/b2b/registry-identity.ts";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { extractOrganizationDocument } from "../../server/b2b/b2b-organization-jsonld.ts";
+import { comparisonKey } from "../../server/b2b/registry-canonical.ts";
 import {
   boundedCodedValue,
   boundedPostalAddress,
@@ -65,7 +69,17 @@ export function fixtureProvenance(fieldKey, overrides = {}) {
   };
 }
 
-/** A representative with every field explicitly observed, as the contract requires. */
+/**
+ * A representative with every field explicitly observed, as the contract
+ * requires.
+ *
+ * `jurisdiction` and `registerCode` move together and default to the Estonian
+ * reference register. They are parameters because a person record now carries
+ * the one register all fourteen of its fields were observed from, and the role
+ * contracts require that register to be the one whose capability interprets it:
+ * a test that reads a person with a US state capability must build the person
+ * from that state's register.
+ */
 export function fixtureRepresentative({
   fullName = "Fixture Esindaja",
   roleCode = "JUHL",
@@ -74,8 +88,10 @@ export function fixtureRepresentative({
   terminated = null,
   personEmail = null,
   channel = "OPEN_DATA_BULK",
+  jurisdiction = "EE",
+  registerCode = "EE_ARIREGISTER",
 } = {}) {
-  const at = key => fixtureProvenance(key, { observedAt, channel });
+  const at = key => fixtureProvenance(key, { observedAt, channel, jurisdiction, registerCode });
   return buildRegistryPersonRecord({
     fullName: verifiedValue("fullName", fullName, serializeText, at("fullName")),
     nameElements: verifiedValue("nameElements", {
@@ -101,7 +117,9 @@ export function fixtureRepresentative({
     // Removed from the open-data files: the channel does not carry it, and the
     // restriction that imposes that is recorded.
     nationalIdentityCode: absentField("nationalIdentityCode", "WITHHELD",
-      fixtureProvenance("nationalIdentityCode", { observedAt, channel, restriction: FIXTURE_RESTRICTION })),
+      fixtureProvenance("nationalIdentityCode", {
+        observedAt, channel, jurisdiction, registerCode, restriction: FIXTURE_RESTRICTION,
+      })),
     crossCompanyPersonIdentifier: absentField(
       "crossCompanyPersonIdentifier", "NOT_SUPPORTED", at("crossCompanyPersonIdentifier"),
     ),
@@ -187,6 +205,47 @@ export function fixtureRecord({
       adapterPolicyVersion: "b2b-registry-adapter-policy-v1",
     },
   });
+}
+
+/**
+ * A person record observed from one US state's register, for the tests that
+ * read a role in a state capability's vocabulary.
+ */
+export function fixtureStateRepresentative(state, options = {}) {
+  return fixtureRepresentative({
+    jurisdiction: `US-${state}`,
+    registerCode: `US_${state}_STATE_REGISTER`,
+    channel: "OPEN_DATA_BULK",
+    ...options,
+  });
+}
+
+const fixtureHtml = name => readFileSync(
+  fileURLToPath(new URL(`../fixtures/b2b/${name}`, import.meta.url)),
+  "utf8",
+);
+
+export const FIXTURE_ORGANIZATION_HOST = "fixture-organization.example.invalid";
+export const FIXTURE_TEAM_PAGE_URL =
+  `https://${FIXTURE_ORGANIZATION_HOST}/about/team`;
+
+/**
+ * The parser-produced document the commercial-role contract reads evidence out
+ * of. Built from the labeled synthetic team page, never fetched: the parser
+ * takes a body the caller already holds.
+ */
+export function fixtureOrganizationDocument({
+  html = fixtureHtml("organization-positive.html"),
+  documentUrl = FIXTURE_TEAM_PAGE_URL,
+} = {}) {
+  const document = extractOrganizationDocument({ html, documentUrl });
+  if (document === null) throw new Error("fixture document must parse");
+  return document;
+}
+
+/** The parser's own comparison key for a person the fixture document names. */
+export function fixtureDocumentPersonKey(name) {
+  return comparisonKey(name);
 }
 
 export { serializeActivityCode };

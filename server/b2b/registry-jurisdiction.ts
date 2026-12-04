@@ -114,6 +114,59 @@ export function isJurisdictionCode(value: unknown): value is string {
   return parseJurisdictionCode(value) !== null;
 }
 
+/**
+ * Countries for which a subdivision-qualified jurisdiction is meaningful, with
+ * the closed set of subdivisions each one admits.
+ *
+ * This is the single place that answers "is US-CA a jurisdiction we support?".
+ * `parseJurisdictionCode` answers only the shape question, and shape alone would
+ * admit "US-ZZ", "US-999" and "EE-XX" — three different kinds of nonsense, each
+ * of which would then flow into a field provenance, a capability row and an
+ * identity digest as though it named a real register.
+ *
+ * A country absent from this map admits no subdivision at all, which is why
+ * "EE", "GB", "US" and "EU" keep working unchanged while "EE-XX" is refused:
+ * no Estonian subnational business register has been established, so a
+ * subdivision there would be an invention.
+ */
+const SUBDIVIDED_COUNTRIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  // The fifty states, and only the fifty states. DC and the territories are
+  // deliberately absent for the reason given at US_STATE_CODES: a completeness
+  // check over "the 50 states" must not be satisfiable by padding the list.
+  US: US_STATE_CODES,
+});
+
+/**
+ * A jurisdiction code we actually support, as opposed to one that merely has a
+ * valid shape.
+ *
+ * Country-only codes are accepted exactly as before, so every pre-existing
+ * Estonian, UK, US-national and EU capability row and identity digest is
+ * unchanged. A subdivision is accepted only where it is a member of that
+ * country's closed subdivision set.
+ */
+export function isSupportedJurisdictionCode(value: unknown): value is string {
+  const jurisdiction = parseJurisdictionCode(value);
+  if (jurisdiction === null) return false;
+  if (jurisdiction.subdivision === null) return true;
+  const admitted = SUBDIVIDED_COUNTRIES[jurisdiction.country];
+  return admitted !== undefined && admitted.includes(jurisdiction.subdivision);
+}
+
+/** True only for one of the fifty state jurisdiction codes, for example "US-CA". */
+export function isUsStateJurisdictionCode(value: unknown): value is string {
+  const jurisdiction = parseJurisdictionCode(value);
+  return jurisdiction !== null && jurisdiction.country === "US" &&
+    isUsStateCode(jurisdiction.subdivision);
+}
+
+/** The US state a state jurisdiction code names, or null. */
+export function usStateOfJurisdictionCode(value: unknown): UsStateCode | null {
+  const jurisdiction = parseJurisdictionCode(value);
+  if (jurisdiction === null || jurisdiction.country !== "US") return null;
+  return isUsStateCode(jurisdiction.subdivision) ? jurisdiction.subdivision : null;
+}
+
 /** The jurisdiction code of one US state, for example "US-CA". */
 export function usStateJurisdictionCode(state: UsStateCode): string {
   if (!isUsStateCode(state)) throw new TypeError("A US state code is required");
@@ -145,6 +198,62 @@ export function usStateOfRegisterCode(registerCode: unknown): UsStateCode | null
   const match = /^US_([A-Z]{2})_STATE_REGISTER$/.exec(registerCode);
   const state = match?.[1];
   return isUsStateCode(state) ? state : null;
+}
+
+/**
+ * The jurisdiction each NATIONAL register issues for.
+ *
+ * This map and `usStateOfRegisterCode` together are the single source of truth
+ * for register-to-jurisdiction OWNERSHIP, which is a different question from
+ * whether a jurisdiction code is well formed. It lives here, in the module that
+ * has no dependencies, so field provenance, capability rows, identity digests
+ * and cross-state relationships all answer it the same way instead of each
+ * re-deciding it.
+ *
+ * Deliberately absent: US_SEC_EDGAR and EU_BRIS. EDGAR is a federal disclosure
+ * system and BRIS a search layer over other registers; neither issues an
+ * identity, so neither owns a jurisdiction here. Their capability rows still
+ * carry the country-only codes "US" and "EU", and the consistency checks below
+ * impose no constraint on a register they do not know, so those rows are
+ * unaffected.
+ */
+const NATIONAL_REGISTER_JURISDICTIONS: Readonly<Record<string, string>> = Object.freeze({
+  EE_ARIREGISTER: "EE",
+  UK_COMPANIES_HOUSE: "GB",
+});
+
+/**
+ * The jurisdiction a register code issues for, or null where the register is
+ * unknown to us or issues no identity of its own.
+ *
+ * Null means "we have established no ownership", never "any jurisdiction is
+ * fine": a caller that needs a fail-closed answer must treat null as a refusal
+ * for its own purpose, which `organizationRegistryKey` does.
+ */
+export function jurisdictionOwningRegisterCode(registerCode: unknown): string | null {
+  if (typeof registerCode !== "string") return null;
+  const national = NATIONAL_REGISTER_JURISDICTIONS[registerCode];
+  if (national !== undefined) return national;
+  const state = usStateOfRegisterCode(registerCode);
+  return state === null ? null : usStateJurisdictionCode(state);
+}
+
+/**
+ * Whether a (jurisdiction, register) pair is self-consistent.
+ *
+ * A register whose ownership is established must be paired with exactly its own
+ * jurisdiction: "US-CA" with the New York register is a contradiction, not a
+ * near-miss. For a register with no established ownership the pair carries no
+ * claim to contradict, so it is not refused here; the callers that require an
+ * identity-bearing register refuse it on that stronger ground instead.
+ */
+export function registerMatchesJurisdiction(
+  registerCode: unknown,
+  jurisdiction: unknown,
+): boolean {
+  if (!isSupportedJurisdictionCode(jurisdiction)) return false;
+  const owning = jurisdictionOwningRegisterCode(registerCode);
+  return owning === null || owning === jurisdiction;
 }
 
 /**

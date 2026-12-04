@@ -89,6 +89,22 @@ export function comparisonKey(value: string): string {
     .trim();
 }
 
+/**
+ * SHA-256 over a whole text body, outside the canonical tuple encoding.
+ *
+ * The canonical encoder bounds each part at MAX_CANONICAL_PART_BYTES because
+ * its parts are field values. A fetched document body is not a field value and
+ * is legitimately far larger, so it is reduced to a digest FIRST and the digest
+ * is what enters a canonical tuple. No domain separator is needed or wanted
+ * here: the result is only ever used as a part inside a domain-separated tuple.
+ */
+export function contentDigest(value: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError("A content digest requires text");
+  }
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
 export function isSha256Hex(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }

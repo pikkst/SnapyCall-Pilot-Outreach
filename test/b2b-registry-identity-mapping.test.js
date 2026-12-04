@@ -26,6 +26,11 @@ import { comparisonKey, isSha256Hex } from "../server/b2b/registry-canonical.ts"
 const OBSERVED_AT = "2026-06-01T12:00:00.000Z";
 const SOURCE = "https://registry.example.invalid/fixtures/cross-reference/1";
 
+const identity = (registerCode, entityType, sourceIdentifier) => {
+  const result = normalizeRegistryIdentity({ registerCode, entityType, sourceIdentifier });
+  assert.equal(result.ok, true);
+  return result.identity;
+};
 const key = (registerCode, entityType, sourceIdentifier) => {
   const result = normalizeRegistryIdentity({ registerCode, entityType, sourceIdentifier });
   assert.equal(result.ok, true);
@@ -34,6 +39,8 @@ const key = (registerCode, entityType, sourceIdentifier) => {
 
 // A business formed in Delaware and qualified to transact business in
 // California: one business, two registrations, two state-issued identifiers.
+const DE_FORMATION_IDENTITY = identity("US_DE_STATE_REGISTER", "LLC", "7654321");
+const CA_QUALIFICATION_IDENTITY = identity("US_CA_STATE_REGISTER", "LLC", "202598765432");
 const DE_FORMATION = key("US_DE_STATE_REGISTER", "LLC", "7654321");
 const CA_QUALIFICATION = key("US_CA_STATE_REGISTER", "LLC", "202598765432");
 // The same identifier string issued by two different state registers.
@@ -291,10 +298,12 @@ test("AI99 #3a US-C: a foreign qualification stays a separate registration", () 
 
   const relationship = buildRegistrationRelationship({
     relationship: "FOREIGN_QUALIFICATION",
+    statingIdentity: CA_QUALIFICATION_IDENTITY,
+    relatedIdentity: DE_FORMATION_IDENTITY,
+    // Optional cross-checks: a caller that already holds the keys may assert
+    // them, and a mismatch is an error rather than a silent correction.
     statingOrganizationRegistryKey: CA_QUALIFICATION,
-    statingJurisdiction: "US-CA",
     relatedOrganizationRegistryKey: DE_FORMATION,
-    relatedJurisdiction: "US-DE",
     evidenceKind: "REGISTER_DECLARED_CROSS_REFERENCE",
     sourceLocator: SOURCE,
     observedAt: OBSERVED_AT,
@@ -321,10 +330,8 @@ test("AI99 #3a US-C: a foreign qualification stays a separate registration", () 
 test("AI99 #3a US-C: a relationship needs a register statement or a named reviewer", () => {
   const valid = {
     relationship: "FOREIGN_QUALIFICATION",
-    statingOrganizationRegistryKey: CA_QUALIFICATION,
-    statingJurisdiction: "US-CA",
-    relatedOrganizationRegistryKey: DE_FORMATION,
-    relatedJurisdiction: "US-DE",
+    statingIdentity: CA_QUALIFICATION_IDENTITY,
+    relatedIdentity: DE_FORMATION_IDENTITY,
     evidenceKind: "REGISTER_DECLARED_CROSS_REFERENCE",
     sourceLocator: SOURCE,
     observedAt: OBSERVED_AT,
@@ -335,11 +342,23 @@ test("AI99 #3a US-C: a relationship needs a register statement or a named review
     // A shared number is not a foreign qualification.
     [{ evidenceKind: "SHARED_STATUTORY_IDENTIFIER" }, /register statement or an attributable review/],
     [{ evidenceKind: "HUMAN_REVIEWED" }, /attributable reviewer and note/],
-    [{ relatedOrganizationRegistryKey: CA_QUALIFICATION }, /two distinct registrations/],
-    [{ relatedJurisdiction: "US-CA" }, /two different jurisdictions/],
+    [{ relatedIdentity: CA_QUALIFICATION_IDENTITY }, /two distinct registrations/],
+    [
+      { relatedIdentity: identity("US_CA_STATE_REGISTER", "LLC", "202500000001") },
+      /two different jurisdictions/,
+    ],
     [{ sourceLocator: "http://registry.invalid/x" }, /https URL or a urn/],
     [{ observedAt: "2026-06-01" }, /canonical observedAt/],
     [{ reviewedBy: "Reviewer" }, /belong only to a human-reviewed relationship/],
+    // A key a caller asserts must be the key the identity actually produces.
+    [
+      { statingOrganizationRegistryKey: DE_FORMATION },
+      /stating registry key does not match/,
+    ],
+    [
+      { relatedOrganizationRegistryKey: CA_QUALIFICATION },
+      /related registry key does not match/,
+    ],
   ];
   for (const [override, expected] of cases) {
     assert.throws(
@@ -357,6 +376,87 @@ test("AI99 #3a US-C: a relationship needs a register statement or a named review
   });
   assert.equal(reviewed.evidenceKind, "HUMAN_REVIEWED");
   assert.equal(relationshipPermitsMerge(reviewed), false);
+});
+
+test("AI99 #3a P2-02: both sides need an independently verified state identity", () => {
+  const valid = {
+    relationship: "FOREIGN_QUALIFICATION",
+    statingIdentity: CA_QUALIFICATION_IDENTITY,
+    relatedIdentity: DE_FORMATION_IDENTITY,
+    evidenceKind: "REGISTER_DECLARED_CROSS_REFERENCE",
+    sourceLocator: SOURCE,
+    observedAt: OBSERVED_AT,
+  };
+  assert.ok(buildRegistrationRelationship(valid));
+
+  // A fabricated identity: a well-formed-looking object whose register does not
+  // issue for the jurisdiction beside it. Previously a bare 64-hex key and a
+  // six-character jurisdiction string were accepted independently, so nothing
+  // connected the key to the jurisdiction it was recorded against.
+  const fabricated = {
+    ...CA_QUALIFICATION_IDENTITY,
+    jurisdiction: "US-NY",
+  };
+  assert.throws(
+    () => buildRegistrationRelationship({ ...valid, statingIdentity: fabricated }),
+    /stating registry identity states a jurisdiction its register does not issue for/,
+  );
+  assert.throws(
+    () => buildRegistrationRelationship({ ...valid, relatedIdentity: fabricated }),
+    /related registry identity states a jurisdiction its register does not issue for/,
+  );
+
+  // A jurisdiction that is not one of the fifty states, on either side. A
+  // foreign qualification is a US state-register concept; no national
+  // register's equivalent has been established.
+  for (const side of ["statingIdentity", "relatedIdentity"]) {
+    for (const other of [
+      identity("EE_ARIREGISTER", "OÜ", "11000001"),
+      identity("UK_COMPANIES_HOUSE", "LTD", "SC123456"),
+    ]) {
+      assert.throws(
+        () => buildRegistrationRelationship({ ...valid, [side]: other }),
+        /must name one of the fifty US states/,
+        `${side} must not accept ${other.jurisdiction}`,
+      );
+    }
+  }
+
+  // Missing, non-object and incomplete identities.
+  for (const bad of [undefined, null, 42, "US-CA", {}, { jurisdiction: "US-CA" }]) {
+    assert.throws(
+      () => buildRegistrationRelationship({ ...valid, statingIdentity: bad }),
+      /stating registry identity/,
+      `${JSON.stringify(bad)} must not be an identity`,
+    );
+  }
+  // An identity whose identifier or entity type is unusable cannot be keyed.
+  assert.throws(
+    () => buildRegistrationRelationship({
+      ...valid,
+      statingIdentity: { ...CA_QUALIFICATION_IDENTITY, normalizedIdentifier: "" },
+    }),
+    /complete normalized registry identity/,
+  );
+  assert.throws(
+    () => buildRegistrationRelationship({
+      ...valid,
+      statingIdentity: { ...CA_QUALIFICATION_IDENTITY, registerCode: "US_SEC_EDGAR" },
+    }),
+    /does not issue for|register that issues identities/,
+  );
+
+  // Both sides verified and distinct: the relationship still never merges, and
+  // both keys stay retained and labelled.
+  const built = buildRegistrationRelationship(valid);
+  assert.equal(built.statingOrganizationRegistryKey, CA_QUALIFICATION);
+  assert.equal(built.relatedOrganizationRegistryKey, DE_FORMATION);
+  assert.equal(built.statingJurisdiction, "US-CA");
+  assert.equal(built.relatedJurisdiction, "US-DE");
+  assert.equal(relationshipPermitsMerge(built), false);
+  assert.equal(mayTreatAsOneOrganization(
+    classifyIdentityCollision(CA_QUALIFICATION, DE_FORMATION, { mappings: [built] }),
+  ), false);
 });
 
 test("AI99 US-C: the same number in two state registers is two identities", () => {
