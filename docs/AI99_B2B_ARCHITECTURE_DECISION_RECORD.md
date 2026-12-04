@@ -383,12 +383,15 @@ Gaps G-1/G-2/G-3 mean the person schema and prompt cannot be widened. New module
 `server/research-company-evidence.js` with a company candidate schema and a company payload builder,
 reusing `publicCitationUrl` and `buildBoundedRetrievalManifest` for integrity.
 
-### D-3. Company identity = independently verified registrable domain; never name similarity
+### D-3. Organization identity = jurisdiction-qualified registry identity; website is secondary
 
-Per directive §6, prefer a reliable business identifier when available. CODE-CONFIRMED: no business
-registry adapter exists in either repo, so Phase 3/4 must key on a strict normalized domain with an
-explicit collision check, and record `REVIEW_REQUIRED` on collision rather than merging. Name
-similarity must never merge (§1.5).
+**Superseded by CTO acceptance of Phase 2R on 2026-12-04.** The primary key is
+`organizationRegistryKey`, derived from jurisdiction, register code, entity type and the
+normalized identifier issued by that register, using the canonical identity encoding specified in
+the Phase 2R review addendum. A registrable domain is only a secondary association and collision
+signal; it is never the organization identity. Where no suitable register or lawful access path
+exists, retain an explicit `UNREGISTERED_OR_REGISTRY_UNAVAILABLE` state. Conflicts across distinct
+registry keys require `REVIEW_REQUIRED`; no name/domain/address similarity merge is allowed.
 
 ### D-4. Department mailboxes must be rejected before any B2B email evidence ships
 
@@ -434,13 +437,27 @@ reachable from B2B code paths in Phase 3.
 - **Reference-repo claims:** all LeadScout statements above are from one shallow clone at a single
   commit. If that repository has since changed, §1 must be re-verified.
 
-## 6. Open CTO decision points
+## 6. CTO decision status — 2026-12-04
 
-1. Accept D-1 (separate B2B tables) versus a discriminator on existing tables.
-2. Accept D-3 (verified registrable domain as the identity key, `REVIEW_REQUIRED` on collision), or
-   require a business-registry adapter before Phase 4.
-3. G-4: add an `Organization` JSON-LD extractor in Phase 3, or defer and accept deterministic
-   text/domain agreement as Phase 3 verification evidence.
-4. G-8: a new `Candidate.kind` value plus company columns for B2B decision-makers, versus a separate
-   B2B contact table.
-5. Confirm that Phase 4-6 await acceptance of this record, as §14 of the directive requires.
+The earlier open-decision list is historical. Decisions now closed:
+
+1. **D-1 accepted:** separate B2B tables and approval envelope; shared infrastructure only.
+2. **D-2 accepted:** sibling company evidence contract; do not widen the B2C `candidateSchema`.
+3. **D-3 superseded:** registry-first identity per Phase 2R §9; verified domain is secondary only.
+4. **G-4 accepted:** deterministic `Organization` JSON-LD extraction is included in Phase 3a.
+5. **G-8 deferred:** Candidate integration remains deferred until the human-acceptance lifecycle audit. Do not change Candidate or introduce a competing contact table in Phase 3a.
+6. **Phase gates accepted:** Phase 3a is offline-only; persistence/API, registry transport, live access, paid execution and staging each require separate authorization.
+7. **B2C isolation accepted:** no changes to existing B2C candidate schemas, pipeline behavior, statistics or provider contracts.
+
+See the Phase 2R review addendum in the feasibility report for accepted source limitations, unresolved legal/access gates and required contract refinements.
+
+
+## 7. CTO Phase 2R acceptance — 2026-12-04
+
+**Decision: ACCEPT PHASE 2R FINDINGS / AUTHORIZE PHASE 3A OFFLINE CONTRACT IMPLEMENTATION WITH REQUIRED DESIGN CORRECTIONS.**
+
+The registry-first identity model supersedes the earlier domain-first D-3 decision. The seven unresolved questions remain explicit capability/legal gates; none may be converted into a positive capability by inference.
+
+Phase 3a is limited to deterministic, offline, synthetic-fixture implementation. It must not access a registry, process real registry personal data, persist data, alter Candidate, or dispatch providers.
+
+The binding corrections and acceptance conditions are recorded in `AI99_PHASE2R_REGISTRY_FEASIBILITY.md` §16. If an implementation decision conflicts with that section, §16 governs this phase.
