@@ -461,3 +461,20 @@ The registry-first identity model supersedes the earlier domain-first D-3 decisi
 Phase 3a is limited to deterministic, offline, synthetic-fixture implementation. It must not access a registry, process real registry personal data, persist data, alter Candidate, or dispatch providers.
 
 The binding corrections and acceptance conditions are recorded in `AI99_PHASE2R_REGISTRY_FEASIBILITY.md` §16. If an implementation decision conflicts with that section, §16 governs this phase.
+
+
+## 8. CTO market decision — USA primary, progressive all-50-state coverage
+
+**Accepted 2026-12-04.** The primary commercial market is the United States. Target coverage is all 50 states delivered progressively. Estonia is a secondary reference jurisdiction; it is not the first commercial-market adapter by default.
+
+The Phase 3a scope is amended by feasibility report §17:
+- all 50 states represented in the offline jurisdiction/capability catalogue;
+- canonical identity is state + issuing agency/register + entity type + state-issued identifier;
+- foreign qualification is a separate state record with evidence-backed cross-state mapping;
+- EIN and SEC CIK are not universal state registry identifiers;
+- registered agents and organizers are not presumed to be decision-makers;
+- management roles retain source-specific semantics;
+- SEC EDGAR is supplementary disclosure data, not a universal business registry;
+- live adapters are rolled out only after official-source feasibility, legal access and commercial priority review.
+
+The 50-state capability matrix is a source-feasibility deliverable. A catalogue entry is not evidence of live coverage. Phase 3a remains offline and synthetic-only. All §16 restrictions remain in force; no real registry access, personal-data ingestion, transport, persistence, migration, paid execution, staging, merge or deployment is authorized.
