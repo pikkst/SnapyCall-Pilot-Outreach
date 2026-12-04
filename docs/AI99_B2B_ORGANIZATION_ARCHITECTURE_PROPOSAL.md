@@ -731,3 +731,51 @@ Companies House's 600 requests per 5 minutes unreachable.
 personal data. Public availability of a director's name is not a lawful basis for contacting them,
 and this research found no operator statement supplying one. That is a gate before the first
 accepted registry-sourced contact.
+
+
+---
+
+## 13. CTO market-priority amendment — USA-first, progressive 50-state coverage
+
+**Accepted by CTO on 2026-12-04.** This section supersedes earlier Estonia-first or Estonia-reference-first rollout language where it conflicts with the primary-market decision. Registry-first identity, global adapter architecture, source-specific legal/access gates and B2C isolation remain unchanged.
+
+### 13.1 Market decision
+
+- Primary commercial market: United States.
+- Required target: all 50 US states, with progressive, evidence-backed rollout.
+- Phase 3a must represent all 50 states in the jurisdiction/capability model, but must not implement 50 live adapters.
+- Estonia is a secondary reference jurisdiction, not the initial commercial priority.
+- EU/UK remain later expansion targets; UK data reuse remains blocked pending licensing clarity.
+- DC and US territories are future jurisdiction extensions, not part of the 50-state acceptance count.
+
+### 13.2 US legal-entity identity
+
+US company formation and qualification records are state-issued. The canonical state registry identity is:
+
+`state + issuingAgency/registerCode + entityType + normalizedStateEntityIdentifier`
+
+Do not treat EIN or SEC CIK as a universal state registry key. Preserve each foreign qualification record separately and map it to another state record only with explicit corroborating evidence. Never merge by name, address, domain, registered agent or inferred EIN alone.
+
+### 13.3 Role semantics
+
+Keep `REGISTERED_AGENT`, `INCORPORATOR_OR_ORGANIZER`, source-defined `OFFICER`, `DIRECTOR`, `MANAGER`, `MEMBER`, `LEGAL_REPRESENTATIVE`, and `COMMERCIAL/OPERATIONAL_DECISION_MAKER` distinct. A registered agent or formation organizer is not automatically a company leader or buyer. Preserve exact source role wording and effective dates.
+
+### 13.4 Rollout policy
+
+The 50-state capability matrix is the prerequisite to choosing the first live adapter. Prioritize using customer demand, source completeness, legal automated-access permission, operating cost, freshness and integration complexity. Every state capability claim must be verified against official agency documentation. Third-party inventories are discovery aids only.
+
+SEC EDGAR is a separate supplementary disclosure source for reporting entities, not a universal US business register. It must not be used as a substitute for state-issued identities.
+
+### 13.5 Phase 3a implementation order
+
+1. US state and issuing-agency jurisdiction primitives.
+2. Canonical state registry identity and fixed hash vectors.
+3. Capability catalogue with all 50 states represented.
+4. Normalized registry record and field-level provenance.
+5. Cross-state foreign-qualification mapping and collision review.
+6. Separate registered-agent, organizer, source-defined management, legal-representative and commercial-decision-maker roles.
+7. Synthetic Organization JSON-LD extraction as secondary website evidence.
+8. Mailbox classification and named-person email evidence gates.
+9. Synthetic-only tests covering all 50 capability entries, unknown states/sources, collisions, role confusion, stale evidence and the existing Phase 2R §16 invariants.
+
+No real registry records, personal data, live endpoints, scraping, bulk downloads, registry transport, persistence, migrations, Candidate changes, provider execution, staging, merge or deployment are authorized in Phase 3a.
