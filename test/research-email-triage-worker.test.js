@@ -17,7 +17,7 @@ function fixture({ status = "RUNNING", discovery = "COMPLETED",
   observed = 5, checking = 0, inspected = 0, expired = false,
   revoked = false, stale = false, prior = false,
   sourceUrl = "https://experts.example.org/ada", sourceUrls = null,
-  sourceEntries = null } = {}) {
+  sourceEntries = null, fullStatus = "DISCOVERY", fullRun = true } = {}) {
   const events = [];
   const tx = {
     $queryRaw: async (parts) => {
@@ -39,6 +39,14 @@ function fixture({ status = "RUNNING", discovery = "COMPLETED",
     researchCampaign: {
       update: async ({ data }) => { events.push("campaign-" + data.emailTriageStatus);
         return data; },
+    },
+    researchFullRun: {
+      findUnique: async () => {
+        events.push("full-run-read");
+        return fullRun
+          ? { status: fullStatus, workspaceId, ownerId }
+          : null;
+      },
     },
     researchCampaignObservation: {
       findMany: async () => sourceEntries ?? (sourceUrls ??
@@ -81,6 +89,59 @@ test("approval is explicit, bounded and uses no provider", async () => {
   assert.equal(result.providerCallsAuthorized, false);
   assert.ok(events.includes("campaign-RUNNING"));
   assert.ok(events.includes("research.campaign.email-triage.approved"));
+});
+
+// A full-run controller reads the charter stage before this transaction, so
+// the approval must re-prove it under the campaign row lock.
+test("full-run initiated approval re-proves the charter stage under the lock", async () => {
+  const { db, events } = fixture({ status: "IDLE", fullStatus: "DISCOVERY" });
+  const result = await approveEmailTriage(db, {
+    ...scope, maxPages: 5, confirmPublicInspection: true,
+  }, { now: () => now, requireFullRunStage: "DISCOVERY" });
+  assert.equal(result.code, "EMAIL_TRIAGE_APPROVED");
+  assert.ok(events.includes("full-run-read"));
+  assert.ok(events.includes("campaign-RUNNING"));
+});
+
+for (const fullStatus of ["NEEDS_REVIEW", "STOPPED", "PARTIAL",
+  "EMAIL_TRIAGE", "SOURCE_RUNNING", "READY_FOR_REVIEW"]) {
+  test(`full-run initiated approval refuses a ${fullStatus} charter`, async () => {
+    const { db, events } = fixture({ status: "IDLE", fullStatus });
+    const result = await approveEmailTriage(db, {
+      ...scope, maxPages: 5, confirmPublicInspection: true,
+    }, { now: () => now, requireFullRunStage: "DISCOVERY" });
+    assert.equal(result.status, 409);
+    assert.equal(result.code, "FULL_RUN_STAGE_CHANGED");
+    assert.equal(events.includes("campaign-RUNNING"), false,
+      "no public inspection is authorized");
+    assert.equal(events.some(e => e.startsWith("research.")), false,
+      "no approval audit event");
+  });
+}
+
+test("full-run initiated approval refuses a missing charter", async () => {
+  const { db, events } = fixture({ status: "IDLE", fullRun: false });
+  const result = await approveEmailTriage(db, {
+    ...scope, maxPages: 5, confirmPublicInspection: true,
+  }, { now: () => now, requireFullRunStage: "DISCOVERY" });
+  assert.equal(result.code, "FULL_RUN_NOT_FOUND");
+  assert.equal(events.includes("campaign-RUNNING"), false);
+});
+
+test("owner initiated approval keeps its existing contract and reads no charter", async () => {
+  const { db, events } = fixture({ status: "IDLE", fullStatus: "NEEDS_REVIEW" });
+  const result = await approveEmailTriage(db, {
+    ...scope, maxPages: 5, confirmPublicInspection: true,
+  }, { now: () => now });
+  assert.equal(result.code, "EMAIL_TRIAGE_APPROVED");
+  assert.equal(events.includes("full-run-read"), false);
+});
+
+test("a non-string full-run stage requirement is rejected", async () => {
+  const { db } = fixture({ status: "IDLE" });
+  await assert.rejects(() => approveEmailTriage(db, {
+    ...scope, maxPages: 5, confirmPublicInspection: true,
+  }, { now: () => now, requireFullRunStage: true }), { name: "TypeError" });
 });
 
 test("no auth, nonterminal campaign and repeated approval are rejected", async () => {
@@ -209,6 +270,93 @@ test("active or expired lease cannot be automatically replayed", async () => {
   assert.equal(blocked.status, "LEASE_REVIEW_REQUIRED");
   assert.ok(events.includes("campaign-PAUSED"));
   assert.equal(events.includes("observation-CHECKING"), false);
+});
+
+// A lease kept by a pause must still become reviewable once it expires.
+// Reporting it is the only thing this path may do while paused.
+test("an expired lease on a paused campaign surfaces review without any write", async () => {
+  const { db, events } = fixture({ status: "PAUSED", checking: 1, stale: true });
+  const result = await claimEmailTriageObservation(db, scope, { now: () => now });
+  assert.equal(result.status, "LEASE_REVIEW_REQUIRED");
+  assert.deepEqual(events, [],
+    "no campaign write, no new claim, no inspection result");
+});
+
+test("a paused campaign never authorizes a new inspection", async () => {
+  for (const [name, options] of [
+    ["a live lease", { checking: 1, stale: false }],
+    ["no lease at all", { checking: 0, stale: false }],
+  ]) {
+    const { db, events } = fixture({ status: "PAUSED", ...options });
+    const result = await claimEmailTriageObservation(db, scope, { now: () => now });
+    assert.equal(result.status, "NOT_RUNNING", name);
+    assert.deepEqual(events, [], name);
+  }
+});
+
+// Reconciliation is scoped to PAUSED. An idle or finished campaign is not
+// awaiting review, so it keeps its existing refusal.
+for (const status of ["IDLE", "COMPLETED"]) {
+  test(`a ${status} campaign with a stale lease still reports NOT_RUNNING`, async () => {
+    const { db, events } = fixture({ status, checking: 1, stale: true });
+    const result = await claimEmailTriageObservation(db, scope, { now: () => now });
+    assert.equal(result.status, "NOT_RUNNING");
+    assert.deepEqual(events, []);
+  });
+}
+
+function tickSelectionDb({ running = null, paused = null } = {}) {
+  const selected = [];
+  const db = {
+    researchCampaign: { findFirst: async ({ where }) => {
+      selected.push(where.emailTriageStatus);
+      if (where.emailTriageStatus === "RUNNING") return running;
+      assert.deepEqual(where.observations.some.emailTriageStatus, "CHECKING");
+      assert.ok(where.observations.some.emailTriageLeaseUntil.lte instanceof Date);
+      return paused;
+    } },
+    $transaction: async fn => fn({
+      $queryRaw: async parts => {
+        const sql = parts.join(" ");
+        if (sql.includes("PartnerMembership")) return [{ revokedAt: null }];
+        if (sql.includes('FROM "ResearchCampaign"')) return [{
+          id: campaignId, emailTriageStatus: "PAUSED",
+          emailTriageExpiresAt: expires, emailTriageMaxPages: 5,
+        }];
+        throw new Error("Unexpected SQL: " + sql);
+      },
+      researchCampaignObservation: { count: async () => 1 },
+    }),
+  };
+  return { db, selected };
+}
+
+// Without this the lease R5 preserves is unreachable: the claim path is only
+// ever pointed at a RUNNING campaign.
+test("the worker reaches an expired lease on a paused campaign", async () => {
+  const { db, selected } = tickSelectionDb({
+    paused: { id: campaignId, workspaceId, ownerId } });
+  const result = await tickEmailTriage(db, { now: () => now,
+    inspect: () => { throw new Error("NO_INSPECTION_WHILE_PAUSED"); } });
+  assert.equal(result.status, "LEASE_REVIEW_REQUIRED");
+  assert.deepEqual(selected, ["RUNNING", "PAUSED"]);
+});
+
+test("an unresolved paused lease never starves an authorized campaign", async () => {
+  const { db, selected } = tickSelectionDb({
+    running: { id: campaignId, workspaceId, ownerId },
+    paused: { id: campaignId, workspaceId, ownerId } });
+  await tickEmailTriage(db, { now: () => now, inspect: async () => ({}) });
+  assert.deepEqual(selected, ["RUNNING"],
+    "authorized selection is unchanged and keeps strict priority");
+});
+
+test("no running campaign and no stale paused lease stays idle", async () => {
+  const { db, selected } = tickSelectionDb();
+  const result = await tickEmailTriage(db, { now: () => now,
+    inspect: () => { throw new Error("NO_INSPECTION_WHEN_IDLE"); } });
+  assert.equal(result.status, "IDLE");
+  assert.deepEqual(selected, ["RUNNING", "PAUSED"]);
 });
 
 test("expired authorization pauses before inspecting any new source", async () => {

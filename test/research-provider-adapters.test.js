@@ -1687,3 +1687,43 @@ test("named-source compaction retains adjacent contact labels crossing the prefi
     assert.deepEqual(fitGemini3RetrievalEvidence(common), prepared);
   }
 });
+
+// --- P1-05: Gemini grounding diagnostics ---
+
+test("Gemini adapter includes grounding diagnostics distinguishing unavailable from zero", async () => {
+  const withSupports = await researchCandidates({
+    provider: "gemini", model: "gemini-2.5-flash",
+    apiKey: "gemini-test-user-key", query,
+  }, { post: async () => ({
+    candidates: [{
+      finishReason: "STOP", content: { parts: [{ text: raw }] },
+      groundingMetadata: {
+        webSearchQueries: ["AI experts"],
+        groundingChunks: [{ web: { uri: source, title: "Expert" } }],
+        groundingSupports: [{ groundingChunkIndices: [0],
+          segment: { text: "Found at " + source } }],
+      },
+    }],
+    usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 155 },
+  }) });
+  assert.equal(withSupports.usage.groundingDiagnostics.groundingChunks, 1);
+  assert.equal(withSupports.usage.groundingDiagnostics.groundingSupports, 1);
+  assert.equal(withSupports.usage.groundingDiagnostics.citations, 1);
+  assert.equal(withSupports.usage.groundingDiagnostics.candidatesAccepted, 1);
+  // Without groundingSupports: null distinguishes unavailable from zero.
+  const withoutSupports = await researchCandidates({
+    provider: "gemini", model: "gemini-2.5-flash",
+    apiKey: "gemini-test-user-key", query,
+  }, { post: async () => ({
+    candidates: [{
+      finishReason: "STOP", content: { parts: [{ text: raw }] },
+      groundingMetadata: {
+        webSearchQueries: ["AI experts"],
+        groundingChunks: [{ web: { uri: source, title: "Expert" } }],
+      },
+    }],
+    usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 155 },
+  }) });
+  assert.equal(withoutSupports.usage.groundingDiagnostics.groundingSupports, null,
+    "null distinguishes unavailable metadata from verified zero");
+});

@@ -30,6 +30,7 @@ export class ResearchStructuredOutputUnavailableError extends Error {
   }
 }
 
+
 const models = {
   openai: /^gpt-[a-zA-Z0-9][a-zA-Z0-9._-]{1,75}$/,
   gemini: /^gemini-(?:2\.5|3(?:\.|-))[a-zA-Z0-9._-]{1,70}$/,
@@ -180,6 +181,14 @@ export async function searchWithGemini({ query, limit, model, apiKey }, post, si
   return envelope(extracted, "gemini", model, {
     inputTokens, outputTokens,
     searchRequests: metadata.webSearchQueries.length,
+    groundingDiagnostics: {
+      groundingChunks: metadata.groundingChunks.length,
+      groundingSupports: Array.isArray(metadata.groundingSupports)
+        ? metadata.groundingSupports.length : null,
+      citations: citations.length,
+      candidatesAccepted: extracted.candidates.length,
+      sourcesAccepted: extracted.sources.length,
+    },
     ...(model === "gemini-2.5-flash" && billingComplete ? {
       groundedPrompts: 1,
       billingEvidence: {
