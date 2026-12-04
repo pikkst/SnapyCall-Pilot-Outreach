@@ -272,6 +272,93 @@ test("active or expired lease cannot be automatically replayed", async () => {
   assert.equal(events.includes("observation-CHECKING"), false);
 });
 
+// A lease kept by a pause must still become reviewable once it expires.
+// Reporting it is the only thing this path may do while paused.
+test("an expired lease on a paused campaign surfaces review without any write", async () => {
+  const { db, events } = fixture({ status: "PAUSED", checking: 1, stale: true });
+  const result = await claimEmailTriageObservation(db, scope, { now: () => now });
+  assert.equal(result.status, "LEASE_REVIEW_REQUIRED");
+  assert.deepEqual(events, [],
+    "no campaign write, no new claim, no inspection result");
+});
+
+test("a paused campaign never authorizes a new inspection", async () => {
+  for (const [name, options] of [
+    ["a live lease", { checking: 1, stale: false }],
+    ["no lease at all", { checking: 0, stale: false }],
+  ]) {
+    const { db, events } = fixture({ status: "PAUSED", ...options });
+    const result = await claimEmailTriageObservation(db, scope, { now: () => now });
+    assert.equal(result.status, "NOT_RUNNING", name);
+    assert.deepEqual(events, [], name);
+  }
+});
+
+// Reconciliation is scoped to PAUSED. An idle or finished campaign is not
+// awaiting review, so it keeps its existing refusal.
+for (const status of ["IDLE", "COMPLETED"]) {
+  test(`a ${status} campaign with a stale lease still reports NOT_RUNNING`, async () => {
+    const { db, events } = fixture({ status, checking: 1, stale: true });
+    const result = await claimEmailTriageObservation(db, scope, { now: () => now });
+    assert.equal(result.status, "NOT_RUNNING");
+    assert.deepEqual(events, []);
+  });
+}
+
+function tickSelectionDb({ running = null, paused = null } = {}) {
+  const selected = [];
+  const db = {
+    researchCampaign: { findFirst: async ({ where }) => {
+      selected.push(where.emailTriageStatus);
+      if (where.emailTriageStatus === "RUNNING") return running;
+      assert.deepEqual(where.observations.some.emailTriageStatus, "CHECKING");
+      assert.ok(where.observations.some.emailTriageLeaseUntil.lte instanceof Date);
+      return paused;
+    } },
+    $transaction: async fn => fn({
+      $queryRaw: async parts => {
+        const sql = parts.join(" ");
+        if (sql.includes("PartnerMembership")) return [{ revokedAt: null }];
+        if (sql.includes('FROM "ResearchCampaign"')) return [{
+          id: campaignId, emailTriageStatus: "PAUSED",
+          emailTriageExpiresAt: expires, emailTriageMaxPages: 5,
+        }];
+        throw new Error("Unexpected SQL: " + sql);
+      },
+      researchCampaignObservation: { count: async () => 1 },
+    }),
+  };
+  return { db, selected };
+}
+
+// Without this the lease R5 preserves is unreachable: the claim path is only
+// ever pointed at a RUNNING campaign.
+test("the worker reaches an expired lease on a paused campaign", async () => {
+  const { db, selected } = tickSelectionDb({
+    paused: { id: campaignId, workspaceId, ownerId } });
+  const result = await tickEmailTriage(db, { now: () => now,
+    inspect: () => { throw new Error("NO_INSPECTION_WHILE_PAUSED"); } });
+  assert.equal(result.status, "LEASE_REVIEW_REQUIRED");
+  assert.deepEqual(selected, ["RUNNING", "PAUSED"]);
+});
+
+test("an unresolved paused lease never starves an authorized campaign", async () => {
+  const { db, selected } = tickSelectionDb({
+    running: { id: campaignId, workspaceId, ownerId },
+    paused: { id: campaignId, workspaceId, ownerId } });
+  await tickEmailTriage(db, { now: () => now, inspect: async () => ({}) });
+  assert.deepEqual(selected, ["RUNNING"],
+    "authorized selection is unchanged and keeps strict priority");
+});
+
+test("no running campaign and no stale paused lease stays idle", async () => {
+  const { db, selected } = tickSelectionDb();
+  const result = await tickEmailTriage(db, { now: () => now,
+    inspect: () => { throw new Error("NO_INSPECTION_WHEN_IDLE"); } });
+  assert.equal(result.status, "IDLE");
+  assert.deepEqual(selected, ["RUNNING", "PAUSED"]);
+});
+
 test("expired authorization pauses before inspecting any new source", async () => {
   const { db, events } = fixture({ expired: true });
   const result = await claimEmailTriageObservation(db, scope, { now: () => now });

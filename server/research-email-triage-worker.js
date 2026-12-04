@@ -258,6 +258,22 @@ export async function claimEmailTriageObservation(db, {
       WHERE "id" = ${campaignId} AND "workspaceId" = ${workspaceId}
         AND "ownerId" = ${ownerId} FOR UPDATE`;
     if (campaigns.length !== 1 || campaigns[0].emailTriageStatus !== "RUNNING") {
+      // A lease taken before the campaign was paused still has to become
+      // reviewable once it expires. Nothing else can surface it: the RUNNING
+      // branch below is unreachable while paused. Report it under the same
+      // campaign row lock and authorization this path already holds, with
+      // the identical rule the RUNNING branch applies. This branch only
+      // reports: no new page is ever claimed for a paused campaign, the
+      // CHECKING row keeps its token and leaseUntil, and no interrupted
+      // inspection is replayed or recorded as a result.
+      if (campaigns.length === 1 &&
+          campaigns[0].emailTriageStatus === "PAUSED" &&
+          await tx.researchCampaignObservation.count({
+            where: { campaignId, emailTriageStatus: "CHECKING",
+              emailTriageLeaseUntil: { lte: clock } },
+          }) > 0) {
+        return { status: "LEASE_REVIEW_REQUIRED" };
+      }
       return { status: "NOT_RUNNING" };
     }
     const campaign = campaigns[0];
@@ -390,11 +406,31 @@ export async function tickEmailTriage(db, {
   if (typeof inspect !== "function" || typeof now !== "function") {
     throw new TypeError("Trusted inspection worker required");
   }
-  const campaign = await db.researchCampaign.findFirst({
-    where: { emailTriageStatus: "RUNNING" },
+  const selection = {
     orderBy: [{ emailTriageAuthorizedAt: "asc" }, { id: "asc" }],
     select: { id: true, workspaceId: true, ownerId: true },
+  };
+  let campaign = await db.researchCampaign.findFirst({
+    ...selection, where: { emailTriageStatus: "RUNNING" },
   });
+  // An expired lease on a paused campaign is otherwise unreachable: no
+  // RUNNING campaign points at it, so the claim path never inspects it and
+  // it can never surface LEASE_REVIEW_REQUIRED. Look for one only when no
+  // authorized campaign is waiting, so an unresolved lease awaiting human
+  // review can never starve live inspection work. Authorized RUNNING
+  // selection is unchanged and keeps strict priority.
+  if (!campaign) {
+    const clock = now();
+    if (!(clock instanceof Date) || !Number.isFinite(clock.getTime())) {
+      throw new TypeError("Valid clock required");
+    }
+    campaign = await db.researchCampaign.findFirst({
+      ...selection,
+      where: { emailTriageStatus: "PAUSED", observations: { some: {
+        emailTriageStatus: "CHECKING",
+        emailTriageLeaseUntil: { lte: clock } } } },
+    });
+  }
   if (!campaign) return { status: "IDLE" };
   const scope = { campaignId: campaign.id,
     workspaceId: campaign.workspaceId, ownerId: campaign.ownerId };

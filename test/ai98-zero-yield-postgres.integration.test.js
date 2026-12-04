@@ -1552,7 +1552,8 @@ dualLegacyTest("Google Search quota serializes independent connections and fence
 import { recoverDiscoveryQualityStop, transitionFullRunStage }
   from "../server/research-full-run-stages.js";
 import { approveEmailTriage, claimEmailTriageObservation,
-  finishEmailTriageObservation } from "../server/research-email-triage-worker.js";
+  finishEmailTriageObservation,
+  tickEmailTriage } from "../server/research-email-triage-worker.js";
 
 // The controller only polls these stages; mirrored here so the test asserts
 // the contract rather than importing private controller state.
@@ -1967,8 +1968,10 @@ dualLegacyTest("real PostgreSQL: a NEEDS_REVIEW transition interleaved with reco
 
 // An inspection lease already in flight must not hold the campaign open. The
 // reconciliation stop pauses regardless, which stops every NEW claim, while
-// the leased row keeps its own expiry/reconciliation contract untouched.
-dualLegacyTest("real PostgreSQL: a NEEDS_REVIEW stop fences an in-flight inspection lease without resetting it", async (db, owner, freshClient) => {
+// the leased row keeps its own expiry/reconciliation contract untouched --
+// and once that lease expires the existing reconciliation path must still
+// reach it, both directly and through the real worker loop.
+dualLegacyTest("real PostgreSQL: a NEEDS_REVIEW stop fences an in-flight inspection lease and leaves it reconcilable", async (db, owner, freshClient) => {
   const reviewer = freshClient();
   const competitor = freshClient();
   let release;
@@ -2066,6 +2069,59 @@ dualLegacyTest("real PostgreSQL: a NEEDS_REVIEW stop fences an in-flight inspect
       where: { entityId: claim.observationId,
         action: "research.campaign.email-triage.inspected" } }), 0,
     "no inspection outcome is recorded for a fenced lease");
+
+    // (7) Post-expiry. Advance the clock past the preserved lease. The lease
+    // must now become reviewable through the existing reconciliation path,
+    // which is otherwise unreachable while the campaign is PAUSED.
+    const later = new Date(leased.emailTriageLeaseUntil.getTime() + 1_000);
+    assert.equal((await claimEmailTriageObservation(db, triageScope,
+      { now: () => later })).status, "LEASE_REVIEW_REQUIRED",
+    "an expired lease on a paused campaign is surfaced for review");
+
+    // The real worker loop must reach it, not just a directly scoped call.
+    // The authorized lane has strict priority, so it has to be empty here.
+    assert.equal(await db.researchCampaign.count({
+      where: { emailTriageStatus: "RUNNING" } }), 0,
+    "no authorized campaign may be pending for the paused lane to be reached");
+    assert.ok((await db.researchCampaign.findMany({
+      where: { emailTriageStatus: "PAUSED", observations: { some: {
+        emailTriageStatus: "CHECKING",
+        emailTriageLeaseUntil: { lte: later } } } },
+      select: { id: true } })).some(c => c.id === scope.campaignId),
+    "this campaign is among the worker's reconciliation candidates");
+    const reconciled = await tickEmailTriage(db, { now: () => later,
+      inspect: () => { throw Error("NO_INSPECTION_FOR_A_PAUSED_CAMPAIGN"); } });
+    assert.equal(reconciled.status, "LEASE_REVIEW_REQUIRED");
+
+    // (8) Reconciliation reports; it never replays or invents a result. The
+    // campaign stays paused, the charter stays in review, the lease is still
+    // held verbatim and completing it is still refused after expiry.
+    assert.equal((await finishEmailTriageObservation(db, claim,
+      { code: "ADDRESS_AMBIGUOUS_OR_NOT_PUBLISHED" },
+      { now: () => later })).status, "STOPPED_OR_REVOKED");
+    const reviewedCampaign = await db.researchCampaign.findUnique({
+      where: { id: scope.campaignId } });
+    assert.equal(reviewedCampaign.emailTriageStatus, "PAUSED");
+    assert.equal((await db.researchFullRun.findUnique({
+      where: { campaignId: scope.campaignId } })).status, "NEEDS_REVIEW");
+    const reconciledRow = await db.researchCampaignObservation.findUnique({
+      where: { id: claim.observationId } });
+    assert.equal(reconciledRow.emailTriageStatus, "CHECKING");
+    assert.equal(reconciledRow.emailTriageLeaseToken, claim.token);
+    assert.deepEqual(reconciledRow.emailTriageLeaseUntil,
+      leased.emailTriageLeaseUntil);
+    assert.equal(reconciledRow.emailTriageCode, null);
+    assert.equal(reconciledRow.emailTriageEmail, null);
+    assert.equal(reconciledRow.emailTriageDigest, null);
+    assert.equal(reconciledRow.emailTriageAt, null);
+    assert.equal(await db.researchCampaignObservation.count({
+      where: { campaignId: scope.campaignId,
+        emailTriageStatus: "UNCHECKED" } }), 1,
+    "the uninspected page is still never fetched after expiry");
+    assert.equal(await db.auditEvent.count({
+      where: { entityId: claim.observationId,
+        action: "research.campaign.email-triage.inspected" } }), 0,
+    "reconciliation records no inspection outcome");
     await assertApprovalEnvelopeUnchanged(db, scope);
   } finally {
     release?.();
