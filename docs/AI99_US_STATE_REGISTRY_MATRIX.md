@@ -344,7 +344,7 @@ Two consequences, both load-bearing for the MVP proposal:
 | Formation jurisdiction | `state_or_territory_formation`, `country_formation`, `formation_place` | OFFICIAL SOURCE FACT |
 | Entity status | `status` ("Business Status") and `sub_status` ("Business sub-status") | OFFICIAL SOURCE FACT |
 | Status code vocabulary | **UNKNOWN.** No enumeration of permitted `status`, `sub_status`, `business_type` or `designation` values is published, and enumerating them from records is not authorized in this phase. | UNKNOWN |
-| Entity types covered / excluded | **UNKNOWN.** `business_type` exists; its domain is not documented. The register is described as the master business table for the registry, with no stated exclusions. | UNKNOWN |
+| Entity types covered / excluded | **UNKNOWN.** `business_type` exists; its domain is not documented. The register is described as the master business table for the registry, with no stated exclusions. **Revision 2 raises the consequence of this UNKNOWN:** because it is not established that the register covers only entities with legal personality separate from a natural person, it is **not established that organization discovery avoids personal data**. This is **PD-GATE-01** and it now blocks the organization-only pilot phase, not merely the status filter ([feasibility §12.10.5](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md)) | UNKNOWN |
 
 This is the **strongest documented identity semantics of the five states**, and the only one where
 domestic-formation versus foreign-qualification is defined on the field rather than left to be
@@ -381,7 +381,8 @@ that carries an industry classification code.
 | Join key | `business_id` on principals — "the unique key to associate the principal data to the data found on the Connecticut Business Registry - Business Master data set"; `business_key` on agents | OFFICIAL SOURCE FACT |
 | Update frequency | "Daily" on master, principals and agents | OFFICIAL SOURCE FACT (`Details.Update Frequency`) |
 | Observed last refresh | Master 2026-12-05T12:52:19Z; Principals 2026-12-05T10:40:00Z; Agents 2026-12-05T09:15:27Z | MEASURED OBSERVATION |
-| Authentication | None for reading; app token optional/recommended (see §4.0) | OFFICIAL SOURCE FACT |
+| Authentication | None for reading; app token optional/recommended (see §4.0). **Conflict recorded in revision 2:** the current `dev.socrata.com` documentation is SODA3-only and states that queries to `/api/v3/views/{id}/query.json` "must be either authenticated by a user or marked with a valid application token". Whether unauthenticated reads remain available on these datasets, and whether **server-side field selection** specifically requires a credential, is **UNKNOWN** | OFFICIAL SOURCE FACT + **UNKNOWN** |
+| Server-side field projection | **UNKNOWN for these datasets.** A `SELECT` clause is documented in general — "operates much as it does in SQL", retrieving "only" named fields — but the SODA 2.1 `$select` query-string form is **no longer documented** on the pages read, and no CT dataset was queried (§11). This is **PD-GATE-02** in [feasibility §12.10.5](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md): without verified source-side projection, only parser-side removal is available, which cannot support a no-personal-data claim | MEASURED OBSERVATION (docs, 2026-12-06) + UNKNOWN |
 | Contract or subscription | None documented on the pages read | OFFICIAL SOURCE FACT (absence) |
 | Monetary cost | **UNKNOWN.** No price is published, and **no official source states that access is free.** An absence of a documented fee is not a documented zero price, and must not be recorded as one | UNKNOWN |
 | Rate / concurrency limit | **UNKNOWN** — none published (§4.0) | UNKNOWN |
@@ -446,7 +447,8 @@ US-specific addendum, no accepted field key yet:
 | Liability | The State "shall assume no liability for: any errors, omissions or inaccuracies in the publishable data" | OFFICIAL SOURCE FACT |
 | Continuity | The State reserves "the right to discontinue availability of content on the Connecticut Open Data Portal at any time and for any reason" | OFFICIAL SOURCE FACT |
 | Personal-data statement | **UNKNOWN.** No statement was found governing reuse of principal names or residence addresses. `portal.ct.gov/datapolicy` is a Data and Policy Analytics landing page with no reuse terms | UNKNOWN |
-| Personal data actually present | **Yes, and it is the sensitive part.** Principal **residence** street, city, state, zip and country, alongside names | OFFICIAL SOURCE FACT |
+| Personal data actually present — Principals | **Yes, and it is the sensitive part.** Principal **residence** street, city, state, zip and country, alongside names | OFFICIAL SOURCE FACT |
+| Personal data actually present — **Business Master** | **Yes — corrected in revision 2.** Earlier revisions treated the organization record as personal-data-free. It is not: `name` is a natural person's name wherever the register covers sole proprietorships or trade names (entity types **UNKNOWN**, §4.1 A); `billingstreet` and the records address can be a **residence** for home-based entities; `business_email_address` can be a named individual's mailbox at a one-person entity; **the five diversity self-certification columns and `citizenship` sit on this record** and can reveal Art. 9(1) categories about an identifiable owner. See [feasibility §12.10](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md) M-1 … M-5 | OFFICIAL SOURCE FACT (columns) + INFERENCE (consequence) |
 
 **This is the gate that matters.** Connecticut is technically the best source found and its legal
 position is *not* established. "Public Domain" on a dataset tells us about copyright in the

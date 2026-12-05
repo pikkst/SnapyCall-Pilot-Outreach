@@ -271,7 +271,7 @@ Design:
 | Item | Value |
 | --- | --- |
 | Registry monetary cost | **`monetaryCostCentsPerCall` = `null` / UNKNOWN.** Correction P1-02: revision 0 recorded `0`. No official source publishes a price for `data.ct.gov`, **and none states that access is free**. Absence of a documented fee is not a documented zero, and the capability must not assert one |
-| Consequence | **An UNKNOWN price must be established before any live call.** It is question 3 in the operator clarification list (feasibility §12.9) and a stop condition for the pilot (feasibility §13.4) |
+| Consequence | **An UNKNOWN price must be established before any live call.** It is question 3 in the operator clarification list (feasibility §12.13) and a stop condition for the pilot (feasibility §13.4) |
 | Budget ledger | **Not usable for registry calls while the price is UNKNOWN.** `server/research-budget.js` admits only "a separately validated provider-specific price contract"; a source with no established price has none, and inventing a zero tariff to satisfy the ledger would corrupt it |
 | What does bound registry calls | a per-campaign registry-request cap plus the §9.2 pacing ceiling. **The per-register governance mechanism this needs does not exist yet** (Phase 2R §11.3; feasibility §6 conclusion 3) |
 | Provider spend | unchanged: existing reserve/settle, immutable approval envelope, price version, idempotency, task leases |

@@ -6,19 +6,22 @@ RUNTIME IMPLEMENTATION HOLD.
 **Baseline:** `356cb024a76bcf72d824c96a030ff6e8b6223313` — accepted `main`, the merge commit of
 PR #217, merged 2026-12-05T20:42:20Z.
 **Branch:** `ai99/phase3r-us-registry-feasibility`.
-**Date:** 2026-12-05.
+**Date:** 2026-12-05. **Revision 1:** 2026-12-06. **Revision 2:** 2026-12-06 (this revision).
 **Changes to runtime, schema, migrations, Candidate, B2C or the capability catalogue:** none.
 
 **Companion documents:**
 [50-state matrix](AI99_US_STATE_REGISTRY_MATRIX.md) — the evidence ·
 [First adapter MVP proposal](AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md) — the design ·
+[CT operator inquiry draft](AI99_CT_REGISTRY_OPERATOR_INQUIRY_DRAFT.md) — unsent draft ·
 [Phase 2R](AI99_PHASE2R_REGISTRY_FEASIBILITY.md) ·
 [Phase 3a contract layer](AI99_B2B_PHASE3A_CONTRACT_LAYER.md) ·
 [Architecture proposal](AI99_B2B_ORGANIZATION_ARCHITECTURE_PROPOSAL.md) ·
 [ADR](AI99_B2B_ARCHITECTURE_DECISION_RECORD.md)
 
 Evidence classes are those defined in [the matrix §0](AI99_US_STATE_REGISTRY_MATRIX.md): CODE-CONFIRMED
-FACT, OFFICIAL SOURCE FACT, MEASURED OBSERVATION, INFERENCE, UNKNOWN.
+FACT, OFFICIAL SOURCE FACT, MEASURED OBSERVATION, INFERENCE, UNKNOWN. **Revision 2 adds one class,
+INDEX-DERIVED QUOTATION, defined and justified in §12.9.2** — it ranks below OFFICIAL SOURCE FACT
+and is used only where an official page could not be retrieved from this environment.
 
 ---
 
@@ -41,10 +44,21 @@ The entry gate passed, so research proceeded.
 ## 2. Executive summary — the answer to the directive's actual question
 
 > **Revision 1 (2026-12-06).** Corrections P1-01, P1-02, P1-03 and P2-01 are applied throughout
-> and itemised in §12. Three claims in revision 0 were wrong or overstated and are corrected here
+> and itemised in §14. Three claims in revision 0 were wrong or overstated and are corrected here
 > rather than quietly adjusted: the registry access price (was treated as $0, is **UNKNOWN**), the
 > automated-access eligibility gate (was PASS, is **UNRESOLVED**), and the quota constraint (was
 > described as a blocker on the basis of a constant I had misread — it is not a blocker, see §6).
+>
+> **Revision 2 (2026-12-06).** Corrections R2-01 … R2-06, itemised in §14. Two further revision-1
+> claims were wrong and are corrected rather than adjusted: **organization discovery does not
+> inherently process no personal data** (§12.10 replaces that claim with a restricted
+> organization-only definition and an explicit residual personal-data gate), and the **Art. 14
+> transparency deadline is not satisfied by a future outreach email** (§12.7). Revision 2 also
+> records three things revision 1 did not contain: the Connecticut statutory evidence position after
+> a renewed retrieval attempt (§12.9), a **newly identified** Connecticut data-broker registration
+> gate with a 2027-01-01 date (§12.11), and the separated pilot financial boundary (§13.1).
+> **A $1.50 provider reservation is not a campaign cost** and revision 1 came close to reading as
+> though it were.
 
 The directive asks for the shortest evidence-backed path to a working, commercially useful USA B2B
 discovery pipeline. Six findings determine it.
@@ -600,6 +614,22 @@ Plus, specific to the candidates:
 6. Colorado's required application disclaimer and its reserved right to compel termination of use,
    should Colorado be implemented.
 
+**Added in revision 2:**
+
+7. **Connecticut data-broker registration under P.A. 26-64 — UNRESOLVED, with a 2027-01-01
+   deadline** if it applies (§12.11). A registration-and-fee obligation that cannot be satisfied
+   retroactively.
+8. **Estonian Electronic Communications Act §103¹ — UNRESOLVED**, and a potential stage-7 blocker
+   that no Connecticut answer can cure (§12.12).
+9. **Art. 14(3)(a) and (c) deadlines and controls EC-1 … EC-8 — not in place** (§12.7.1). The
+   one-month clock runs from ingestion, so stage 3 cannot start before EC-1, EC-2 and EC-4 exist.
+10. **PD-GATE-01 … PD-GATE-04 — the residual personal-data gates on the organization-only pilot**
+    (§12.10.5). These now gate phase 13.2a, which revision 1 treated as ungated.
+
+**Technical gate 1 (CT value vocabularies) is now also a legal gate**, because PD-GATE-01 makes the
+`business_type` vocabulary a precondition for asserting that organization discovery avoids personal
+data — not merely a precondition for writing a status filter.
+
 ---
 
 ## 10. CTO decision points
@@ -610,10 +640,10 @@ constants; existing B2C limits are adequate and are preserved unchanged (§6 con
 1. **Accept or reject Connecticut as conditional primary and Colorado as conditional fallback**,
    noting that the ranking rests on 70 % of the directive's intended basis because commercial
    market relevance and operating cost are both UNKNOWN.
-2. **Commission qualified legal counsel** on the §12.9 questions. Nothing proceeds without it, and
+2. **Commission qualified legal counsel** on the §12.13 questions. Nothing proceeds without it, and
    the §12 assessment is explicitly **not** legal sign-off.
 3. **Authorize a registry-operator clarification request** to the Connecticut Secretary of the
-   State / CT Open Data on the §12.9 operator questions — licence scope, automated-access
+   State / CT Open Data on the §12.13 operator questions — licence scope, automated-access
    conditions, access price, and any personal-data reuse restriction. These are the cheapest
    possible way to close three gates at once, and asking is not a live data query.
 4. **Approve or reject the bounded contract amendment** in MVP proposal §4 (ten gaps).
@@ -627,6 +657,30 @@ constants; existing B2C limits are adequate and are preserved unchanged (§6 con
    they are the three largest markets and this phase established nothing about them.
 9. **Supply demand evidence, or confirm that state-level market relevance stays UNKNOWN** and the
    ranking stands on source capability alone.
+
+**Added in revision 2.** Items 2, 3 and 7 above are materially changed by this revision: the counsel
+list is now 19 questions, the operator inquiry is drafted and awaiting Founder authorization, and
+the §13 pilot's phase 13.2a is no longer ungated.
+
+10. **Authorize sending the operator inquiry**
+    ([draft](AI99_CT_REGISTRY_OPERATOR_INQUIRY_DRAFT.md)) — **Founder authorization, not CTO
+    approval**, per the directive. It is the only route that closes PD-GATE-01 and PD-GATE-02
+    without a live data read, and it is now on the critical path for **phase 13.2a**, not merely for
+    the licence gate.
+11. **Accept that no total approved campaign budget exists**, and decide how **F-3 upstream billing
+    exposure** is handled given `externalSpendHardCapped: false` (§13.1.1). Approving the ≤150 ¢
+    reservation ceiling is **not** approving a campaign budget, and the two should not be conflated
+    in any later authorization.
+12. **Commission counsel on the Connecticut data-broker question (§12.11) as a separate and
+    time-boxed item.** Its 2027-01-01 date is independent of every other gate in this document and
+    is the only deadline here that falls within a month of this revision.
+13. **Rule on whether the Estonian §103¹ question is resolved before or after the Connecticut work**
+    (§12.12). If the natural-person reading holds cross-border, the outreach stage is blocked
+    regardless of the Connecticut outcome, which makes the ordering a real cost decision rather
+    than a sequencing preference.
+14. **Decide whether a single bounded metadata read may be authorized to close PD-GATE-01 and
+    PD-GATE-02** if the operator does not answer. This is already sequence step 7 and decision
+    point 6; revision 2 only notes that it now blocks **more** than the status filter.
 
 ---
 
@@ -652,7 +706,20 @@ constants; existing B2C limits are adequate and are preserved unchanged (§6 con
 | Staging activation, deployment, merge | None |
 | Runtime capability catalogue | **Unchanged.** `server/b2b/registry-us-state-catalogue.ts` not modified; all 50 rows remain `NOT_ASSESSED` |
 | Phase 3a reopened | **No.** No file under `server/b2b/` or `test/` modified |
-| Third-party inventories as authority | **None.** Used only as leads; every claim traces to a `.gov` source or a recorded measurement |
+| Third-party inventories as authority | **None.** Used only as leads; every claim traces to a `.gov` source, a recorded measurement, or — in revision 2 — an explicitly labelled INDEX-DERIVED QUOTATION or secondary legal commentary, never silently promoted (§12.9.2) |
+
+**Revision 2 research actions, for completeness.** All read-only, none billable.
+
+| Action | Compliance |
+| --- | --- |
+| CT dataset queries | **None.** No `/resource/`, `rows.csv`, `/export` or SODA query was issued in revision 2 either. PD-GATE-01 and PD-GATE-02 are left open rather than closed by a live read |
+| `cga.ct.gov` retrieval attempts | 6 attempts across 3 clients, all failing at TCP connect. **No restriction was served and none was bypassed**; no user-agent was spoofed and no proxy or cache route was used to reach the host |
+| `law.justia.com` | Returned **HTTP 403**. **Honoured — not retried, no variant URL, no alternative mirror of that publisher attempted** |
+| `data.ct.gov` / `portal.ct.gov` reads | Published terms, contact and guidance pages only. No dataset records |
+| `dev.socrata.com` reads | Vendor documentation only |
+| Credential, account, app token | **None created and none requested** |
+| Operator contact | **None.** §5's inquiry is a draft; **nothing was sent to any Connecticut address** |
+| Personal data | **None retrieved.** No business record and no person record |
 
 **Phase 3b, adapter implementation, live access, paid execution, staging, deployment and merge
 remain HOLD.**
@@ -693,8 +760,8 @@ Mapping the pipeline accordingly:
 
 | Stage | Personal data involved? | Candidate basis | Assessment |
 | --- | --- | --- | --- |
-| 1. Organization discovery | **No** — organization name, NAICS, status, address, identifier | n/a for GDPR | Organization data is not personal data. **The cleanest stage; a pilot confined to it processes no personal data at all** |
-| 2. Registry identity verification | **No** | n/a | Same as stage 1 |
+| 1. Organization discovery | **Not established — depends on the retrieval boundary (correction R2-01)** | Art. 6(1)(f) must be assumed available until the boundary is proven | Data *about a legal person* is not personal data (Recital 14). But the CT Business Master is **not established to contain only legal persons**, and four of its field groups can carry personal data about an identifiable individual. **Only a restricted organization-only retrieval as defined in §12.10 processes no personal data; an unrestricted record retrieval does not qualify** |
+| 2. Registry identity verification | **Not established — same analysis** | same as stage 1 | Verification reads the same record. It inherits stage 1's boundary exactly, and nothing more |
 | 3. Personal-data enrichment (CT principals) | **Yes** — names, designation, addresses | Art. 6(1)(f) legitimate interests, subject to the balancing test | **Requires** an Art. 14 notice, a documented balancing assessment, and data minimisation (§12.6). First point at which GDPR duties attach |
 | 4. Email attribution (website evidence) | **Yes** — name + work mailbox | Art. 6(1)(f) | Separate purpose from stage 3 and needs its own justification. Discovering a mailbox is not authority to use it |
 | 5. Email verification | **Yes** | Art. 6(1)(f) | Not authorized; involves disclosing the address to a third-party processor, triggering Chapter V if that processor is outside the EU |
@@ -729,27 +796,44 @@ register may be used for commercial solicitation of the people in it. The matrix
 Two sources that would have addressed it could not be read: `cga.ct.gov` refused connections
 (`ECONNREFUSED 159.247.160.63:443`) on four attempts from two independent clients, so **neither the
 Connecticut Data Privacy Act statutory text nor the Connecticut FOIA text was read.** That is a
-material gap, not a null result, and §12.9 routes it to counsel.
+material gap, not a null result, and §12.13 routes it to counsel.
+
+**Revision 2.** The directive supplied two specific `cga.ct.gov` URLs as accessible. They were
+re-attempted and **remain unreachable from this environment** — now reproduced from a third
+independent client, on ports 443 and 80, on the apex domain, and on the official `prdext2` mirror.
+§12.9.1 records the full attempt table and the diagnosis. The Connecticut FOIA text is **still
+unread**, so this gate's primary finding is unchanged: **marketing and commercial reuse permission
+remains UNKNOWN.** What revision 2 adds is CTDPA definitional text at a weaker evidence class
+(§12.9.3), which bears on CTDPA *applicability* and **not** on this gate.
 
 ### 12.5 Connecticut Data Privacy Act — partially established
 
 Read: the Connecticut Attorney General's CTDPA page (`portal.ct.gov/ag/...`), a secondary official
-summary. **The statute itself was not read** (§12.4).
+summary. **The statute itself was still not read in revision 2** — see §12.9 for the renewed
+attempt, the evidence class that replaced it, and the two rows below that §12.9 moves off UNKNOWN.
 
 | Item | Finding | Class |
 | --- | --- | --- |
 | Applicability | Applies to persons conducting business in CT or targeting products/services to CT residents that "Controlled or processed the personal data of at least 35,000 consumers, excluding data processed solely to complete payment transactions" or "Offered consumers' personal data for sale in trade or commerce" | OFFICIAL SOURCE FACT (AG page) |
-| **"Consumer" scope — the decisive question** | The AG page states the Act "does not protect an individual acting in an employment context, such as applying for a job", and protects residents "acting in an individual or household context". **It does not address a person acting in a commercial or business-owner capacity.** Whether a company officer named in the register is a "consumer" is therefore **UNRESOLVED** | UNKNOWN |
+| **"Consumer" scope — the decisive question** | The AG page states the Act "does not protect an individual acting in an employment context, such as applying for a job", and protects residents "acting in an individual or household context". **It does not address a person acting in a commercial or business-owner capacity.** **Revision 2 (§12.9) establishes at a lower evidence class that the statute itself does address it, naming owners, directors and officers** — so this row is no longer the AG page's silence, it is §12.9's unverified quotation | superseded by §12.9 |
 | Personal data | "any information that can be linked to an identifiable individual, excluding publicly available information" | OFFICIAL SOURCE FACT (AG page) |
-| "Publicly available information" | **No definition on the AG page**, and the statutory definition was not read. Whether a state business register counts is **UNKNOWN** — and it is the hinge on which CTDPA applicability to this use case turns | UNKNOWN |
+| "Publicly available information" | **No definition on the AG page.** **Revision 2 (§12.9) obtains the statutory definition at a lower evidence class** — it covers information "lawfully made available from federal, state or municipal government records", which on its face reaches a state business register. §12.9 also records that a **later amendment reportedly rewrites this very definition**, with secondary sources in direct conflict over whether it narrows or expands it | superseded by §12.9 |
 | Opt-out rights | Sale of personal data; targeted advertising; profiling with legal or significant effect | OFFICIAL SOURCE FACT (AG page) |
 | Assessments | Required before processing presenting "a heightened risk of harm", including targeted advertising, sale, and profiling | OFFICIAL SOURCE FACT (AG page) |
 | Direct marketing / commercial email provision | None on the AG page; statutory position **UNKNOWN** | UNKNOWN |
 
-**INFERENCE.** Two independent CTDPA exits may exist — the commercial-context question and the
-publicly-available-information exclusion — and **neither is established**. Prudent engineering
-assumption: design as though CTDPA applies, since the cost of doing so (minimisation, opt-out
-honouring, assessment) is work the GDPR requires anyway.
+**INFERENCE, updated in revision 2.** Two independent CTDPA exits appear to exist — the
+commercial-context exclusion in the "consumer" definition and the publicly-available-information
+exclusion from "personal data". Revision 2 obtains text for **both** (§12.9), and both now look
+*more* likely to apply to this use case than revision 1 could say. **Neither is confirmed against
+official statutory text, and the engineering assumption does not change: design as though CTDPA
+applies.** Three reasons that remains correct even if both exits hold. First, the evidence class
+behind them is below OFFICIAL SOURCE FACT. Second, a later amendment reportedly rewrites the
+publicly-available-information definition and the direction of that change is disputed (§12.9).
+Third and decisively, **a CTDPA exclusion is not a GDPR exclusion** — the GDPR applies through
+Art. 3(1) regardless (§12.1), so the minimisation, transparency and objection work is required
+whatever the CTDPA answer turns out to be. A CTDPA exit would remove one obligation layer, not the
+binding one.
 
 ### 12.6 Data minimisation — what will not be collected
 
@@ -775,8 +859,8 @@ What **is** necessary for stage 3: principal given name, family name, `designati
 | Obligation | Official text | Engineering consequence |
 | --- | --- | --- |
 | Art. 14(1)–(2) notice, data not obtained from the subject | Must provide controller identity, purposes and legal basis, categories of personal data, recipients, storage period, "the legitimate interests pursued by the controller", and "(f) from which source the personal data originate, and if applicable, whether it came from publicly accessible sources" | A standing public privacy notice naming the Connecticut register as the source, plus the Art. 6(1)(f) interest, must exist **before** stage 3 runs |
-| Art. 14(3)(a)–(b) timing | "at the latest within one month"; and where the data are used to communicate with the subject, "at the latest at the time of the first communication to that data subject" | The notice must be delivered **in the first outreach email itself**. This is a hard design requirement on the sending stage |
-| Art. 14(5)(b) exemption | Applies where notice "proves impossible or would involve a disproportionate effort", "including making the information publicly available" | May reduce the burden for stage 3, but **cannot** be relied on for stage 7, where 14(3)(b) bites directly |
+| Art. 14(3)(a)–(c) timing | **Three independent deadlines, whichever falls first** — see §12.7.1 (correction R2-02) | Revision 1's "deliver it in the first outreach email" was **wrong as a compliance rule**: it answers only 14(3)(b) and silently drops 14(3)(a) and 14(3)(c) |
+| Art. 14(5)(b) exemption | Applies where notice "proves impossible or would involve a disproportionate effort", "including making the information publicly available" | May reduce the burden for stage 3, but it is **a documented, assessed and recorded exemption, not a default** (Art. 5(2)), and it **cannot** be relied on for stage 7, where 14(3)(b) bites directly |
 | Art. 21(2)–(3) objection | "Where personal data are processed for direct marketing purposes, the data subject shall have the right to object at any time"; on objection "the personal data shall no longer be processed for such purposes" | **Absolute. No balancing test** — the balancing in 21(1) does not apply to direct marketing. An objection must stop processing for marketing, permanently |
 | Art. 21(4) | The right must be "explicitly brought to the attention of the data subject" at the latest at the first communication | The objection right must be stated in the first email, alongside the Art. 14 notice |
 | Art. 5(1)(d)–(e) | accuracy, "kept up to date"; storage "no longer than is necessary" | A retention and refresh policy is mandatory, not optional. The CT register's daily cadence supports accuracy; §9.1 of the MVP proposal sets the staleness bound |
@@ -785,6 +869,63 @@ What **is** necessary for stage 3: principal given name, family name, `designati
 **The GDPR objection right is stricter than the CAN-SPAM opt-out and subsumes it.** Honouring
 Art. 21(2) permanently and immediately satisfies the CAN-SPAM 10-business-day rule by construction,
 so a single suppression mechanism built to the GDPR standard covers both.
+
+#### 12.7.1 Art. 14(3) timing, corrected (R2-02)
+
+Revision 1 recorded one timing rule — "the notice must be delivered in the first outreach email
+itself" — and called it the hard design requirement. **That is a defective reading.** It treats
+14(3)(b) as the whole of 14(3), and the consequence is a design in which a person whose data is
+ingested and then never emailed receives no notice at all, indefinitely. Art. 14(3) sets three
+deadlines and the controller owes the earliest one that is triggered.
+
+| Art. 14(3) limb | Official text | Trigger | When it binds this pipeline |
+| --- | --- | --- | --- |
+| **(a) general deadline** | notice "within a reasonable period after obtaining the personal data, but at the latest within **one month**" | **obtaining the data** — unconditional | At stage 3 ingestion. It runs from the day the principal record is retrieved and **does not wait for, or depend on, any outreach decision** |
+| **(b) first communication** | "if the personal data are to be used for communication with the data subject, at the latest **at the time of the first communication** to that data subject" | first communication, **if earlier than (a)** | At stage 7. Brings the deadline forward; it never pushes it back |
+| **(c) first disclosure** | "if a disclosure to another recipient is envisaged, at the latest **when the personal data are first disclosed**" | first disclosure to a recipient, **if earlier** | At stage 5 (a third-party email-verification processor is a recipient) and at any point the platform surfaces a contact to a workspace user who is a separate controller. See §12.11 |
+
+**Four consequences, none of which revision 1 recorded.**
+
+1. **The one-month clock starts at ingestion, not at send.** For a contact ingested at stage 3, the
+   Art. 14 obligation is already live and fully running whether or not that contact is ever
+   approved, emailed, or even reviewed. Outreach is not the trigger; *obtaining* is.
+2. **Contacts that never receive outreach are the uncovered population, and they are the majority.**
+   §5.4 routes the registry-to-website identity step to `REVIEW_REQUIRED` by design, and §12.2
+   stage 6 keeps acceptance a human decision — so the system is deliberately built to ingest more
+   people than it ever contacts. A notice delivered only in outreach email reaches **none** of them
+   while their data is retained. This is the single largest transparency exposure in the design, and
+   it is created by the architecture's safety features rather than despite them.
+3. **A standing public privacy notice is necessary but not automatically sufficient.** Art. 14(5)(b)
+   expressly contemplates "making the information publicly available" as a way of discharging the
+   duty, but **only where individual notice "proves impossible or would involve a disproportionate
+   effort"**. That is a conditional exemption that must be assessed, met and documented per
+   Art. 5(2) — not a general substitute for notice. Whether it is met for a bounded 20-organization
+   pilot, where the controller holds a working email address for each person, is **doubtful and is a
+   counsel question** (§12.13 Q15): disproportionate effort is hard to argue when sending an email
+   is the very operation the pipeline exists to perform.
+4. **Retention, deletion and the exemption record are part of the same obligation.** Art. 5(1)(e)
+   caps storage at "no longer than is necessary"; Art. 5(2) requires the controller to demonstrate
+   compliance. So a contact that is ingested, never approved and never contacted has a **deletion
+   deadline**, not an indefinite hold, and whichever Art. 14 route is taken must be written down
+   before stage 3 runs.
+
+**Required future enforcement controls.** Specified here as requirements on a later authorized
+change; **no runtime implementation is authorized by this document and none is proposed in it.**
+
+| # | Control | Binds |
+| --- | --- | --- |
+| EC-1 | A published privacy notice carrying every Art. 14(1)–(2) element, naming the Connecticut Business Registry and Principals datasets as the source and citing Art. 14(2)(f) "publicly accessible sources", **live before the first stage-3 retrieval** | stage 3 precondition |
+| EC-2 | A per-contact `transparencyDueAt` = ingestion instant + one month, persisted at ingestion, independent of any outreach state | stage 3 |
+| EC-3 | A per-contact `transparencyServedAt` + the route used (individual notice / 14(5)(b) public availability), so Art. 5(2) can be demonstrated per contact rather than per policy | stages 3–7 |
+| EC-4 | A retention bound and automatic deletion for contacts that reach neither `CONTACT_ACCEPTED` nor outreach, with the bound set by the documented purpose and not by convenience | stage 3 |
+| EC-5 | A recorded Art. 14(5)(b) assessment, per campaign, where that route is relied on — including why individual notice would be disproportionate | stage 3 |
+| EC-6 | Art. 14 notice **and** the Art. 21(4) objection statement in the first outreach message, satisfying 14(3)(b) where it binds first | stage 7 |
+| EC-7 | A pre-disclosure notice gate for 14(3)(c): no contact is disclosed to an email-verification processor or surfaced to a separate controller before its notice obligation is discharged | stages 5, 6 |
+| EC-8 | Permanent, immediate Art. 21(2) suppression keyed so a suppressed person cannot be re-ingested by a later campaign | stages 3, 7 |
+
+**EC-2, EC-4 and EC-7 have no counterpart in the current system.** Revision 1's single
+"notice in the first email" requirement would have satisfied EC-6 alone, which is the narrowest of
+the eight.
 
 ### 12.8 CAN-SPAM — established, and less restrictive than GDPR
 
@@ -813,10 +954,301 @@ prohibition is precisely what the accepted "no guessed email permutations" rule 
 manners. Second, **CAN-SPAM preemption does not help**: it displaces state *email* statutes, not
 the CTDPA or the GDPR, so the strictest applicable standard remains the GDPR's.
 
-### 12.9 Questions requiring qualified counsel or operator clarification
+### 12.9 Connecticut statutory evidence — renewed attempt, and what it established
+
+The directive identified `cga.ct.gov/2026/sup/chap_743jj.htm` and `cga.ct.gov/2025/pub/chap_743jj.htm`
+as **accessible** official Connecticut legislative sources, and directed review of §42-515 and the
+amendments effective 2026-07-01. **Both URLs were attempted again and neither is reachable from this
+environment.** That contradicts the directive's premise and is reported rather than worked around.
+
+#### 12.9.1 Reachability — MEASURED OBSERVATION, 2026-12-06
+
+| Attempt | Client | Result |
+| --- | --- | --- |
+| `https://www.cga.ct.gov/2026/sup/chap_743jj.htm` | isolated fetch agent, ×2 | `ECONNREFUSED 159.247.160.63:443` |
+| `https://www.cga.ct.gov/2025/pub/chap_743jj.htm` | isolated fetch agent, ×2 | `ECONNREFUSED 159.247.160.63:443` |
+| both URLs | `curl`, owner's workstation, direct | TCP connect timeout after ~21 s, ports **443 and 80** |
+| `https://cga.ct.gov/...` (apex, no `www`) | `curl` | TCP connect timeout |
+| `https://prdext2.cga.ct.gov/...` (official CGA mirror found in a search index) | `curl` | TCP connect timeout |
+| DNS `www.cga.ct.gov` via local resolver **and** via `1.1.1.1` | `nslookup` | both return `159.247.160.63`; no AAAA record |
+| control host `https://www.congress.gov/robots.txt` | `curl` | **HTTP 200** |
+
+**Diagnosis.** DNS resolves consistently and unrelated government hosts respond, so general egress
+works. The failure is at TCP connect to the CGA network on both ports and on two separate CGA
+hostnames. This is **the same host and the same IP that revision 1 recorded as unreachable**, now
+reproduced from a third independent client. It is an **environmental or network-path reachability
+failure, not an access-policy refusal**: nothing served a `403`, a robots directive or any other
+restriction, so §11 compliance is not engaged and nothing was bypassed. The CTO's sources are
+presumably reachable from the CTO's network; they are not reachable from this one.
+
+Two further routes were attempted and are recorded for completeness. `law.justia.com` returned
+**HTTP 403 Forbidden** on both §42-515 and §42-516; that *is* a server refusal of automated access,
+it was honoured, and it was not retried or worked around. The official Socrata/legislative PDFs on
+`prdext2.cga.ct.gov` are on the unreachable network.
+
+#### 12.9.2 The evidence class this forces, stated before the content
+
+No official statutory text was retrieved. What **was** obtained is verbatim-looking statutory
+language surfaced by a commercial search index whose crawler can reach the official page. That is a
+distinct and weaker class, and this document names it rather than quietly promoting it:
+
+> **INDEX-DERIVED QUOTATION.** Text attributed by a commercial search index to an official page
+> that this environment could not retrieve. It is **below OFFICIAL SOURCE FACT** and above
+> INFERENCE. It has not been seen in its official context, its currency is unverified, its
+> surrounding subsections and provisos are unknown, and it may be drawn from a bill version rather
+> than the codified section.
+
+**Nothing below may be relied on as the statutory position.** Every item in §12.9.3 carries a
+standing requirement: confirm against `cga.ct.gov` from a network where it resolves, or via counsel.
+
+#### 12.9.3 What the four directed questions now look like
+
+| Directed question | Position after revision 2 | Class |
+| --- | --- | --- |
+| **Commercial and employment-context exclusions** | The "consumer" definition reportedly excludes "an individual acting in a commercial or employment context", and the exclusion applies where "communications or transactions with the controller occur solely within the context of that individual's role" | INDEX-DERIVED QUOTATION |
+| **Officer, director, owner and contractor exclusions** | The same definition reportedly continues "or as an employee, owner, director, officer or contractor of a company, partnership, sole proprietorship, nonprofit organization or government agency". A CT principal designated officer or director is squarely inside that list | INDEX-DERIVED QUOTATION |
+| **"Publicly available information" definition** | Reportedly information "(i) lawfully made available from federal, state or municipal government records", or that a controller reasonably believes a consumer or widely distributed media made public; and reportedly **not** including biometric data collected without consent. A state business register falls within limb (i) on its face | INDEX-DERIVED QUOTATION |
+| **Remaining applicability conditions** | Reportedly, as amended, the Act reaches a person conducting business in CT that in the preceding calendar year controlled or processed the personal data of **at least 35 000 consumers** (down from 100 000), **or** controlled or processed consumers' **sensitive data** regardless of volume, **or** offered consumers' personal data for sale. The prior 25 000-consumer-plus-25 %-of-revenue prong is reportedly removed | INDEX-DERIVED QUOTATION / secondary legal commentary |
+
+**The engineering reading, offered for counsel to confirm or reject.** If that text is accurate,
+the CTDPA probably **does not** apply to this use case on two independent grounds at once: the
+targeted individuals are officers, directors and owners dealt with solely in that role, and the
+register is a state government record within "publicly available information". **This does not
+clear anything.** It removes one of three legal layers; §12.1's GDPR analysis and §12.8's CAN-SPAM
+duties are untouched, and the directive's own instruction applies in terms — *do not interpret a
+CTDPA exclusion as blanket GDPR, registry-access or outreach authorization*.
+
+#### 12.9.4 Amendment timeline — and a date the directive did not account for
+
+| Instrument | Status | Effective | Relevance |
+| --- | --- | --- | --- |
+| P.A. 22-15 (SSB 6) | enacted | 2023-07-01 | original CTDPA; introduced the commercial/employment-context exclusion |
+| P.A. 23-56 (SB 3) | enacted | — | carried the "consumer" definition forward, renumbered |
+| **P.A. 25-113 (SB 1295)** | enacted 2025-06 | **2026-07-01**, with a profiling impact-assessment duty reportedly from 2026-08-01 | **the amendments the directive asked about.** Lowered the applicability threshold to 35 000, dropped the revenue prong, replaced the entity-level GLBA exemption with a data-level one, tightened minors' provisions and data minimisation |
+| **P.A. 26-64 (SB 4)** | enacted 2026-05 | **2026-10-01** for most provisions | **Not in the directive, and already in force as of today (2026-12-06).** Reportedly rewrites the CTDPA definitions — *including* "publicly available information" — and creates a data-broker registry (§12.11) |
+| P.A. 26-100, P.A. 26-130 | enacted | surveillance-pricing provisions reportedly deferred to 2027-07-01 | further amendment of P.A. 26-64; confirms the chapter is still moving |
+
+**Correction R2-03, and the material point of this subsection.** The directive framed the task as
+reviewing "the applicable version of §42-515 and the amendments effective July 1, 2026". Today is
+**2026-12-06**, so the 2026-07-01 amendments are not prospective — they are already in force, and
+so is a **later** set that the directive does not mention. **P.A. 26-64 is reported to rewrite the
+"publicly available information" definition**, which is the exact hinge the directive asked to
+establish, and the two secondary sources found are in **direct conflict** about its direction: one
+law firm says it *narrows* the exception by carving out data created by combining public information
+with personal data; the Office of Legislative Research summary is described as saying it *expands*
+what counts as publicly available. **Both cannot be right, and both bear on this project.**
+
+The combining carve-out, if it exists, would be the more consequential of the two for this design,
+because **combining registry data with website data is precisely what this pipeline does** (§3
+INFERENCE, §5.3 steps 1–5). A publicly-available-information exclusion that survives the register
+but is defeated by enrichment would put stage 4 back inside the CTDPA while leaving stages 1–2
+outside it. That is a specific, checkable question and it is routed to counsel as §12.13 Q16.
+
+### 12.10 Organization-only pilot data minimisation (correction R2-01)
+
+Revision 1 asserted that stages 1–2 "process no personal data at all" and that a pilot confined to
+them is personal-data-free. **That claim is withdrawn.** It was not derived from the Connecticut
+schema; it was derived from the general principle that organization data is not personal data, and
+then applied to a specific register that does not support it.
+
+#### 12.10.1 Why the claim was wrong
+
+**OFFICIAL SOURCE FACT** (GDPR Recital 14): the Regulation "does not cover the processing of
+personal data which concerns legal persons". **OFFICIAL SOURCE FACT** (Art. 4(1)): personal data is
+any information relating to an identified or identifiable natural person. **OFFICIAL SOURCE FACT**
+(Art. 4(2)): "processing" expressly includes "collection" and "retrieval" — so a field is processed
+when it is retrieved, not when it is used.
+
+The principle is sound; its application to the CT Business Master is not. Five concrete mechanisms,
+each traceable to the matrix's record of the 63-column schema:
+
+| # | Mechanism | Evidence | Why it carries personal data |
+| --- | --- | --- | --- |
+| **M-1** | **Entity types covered are UNKNOWN** | matrix §4.1 A: "`business_type` exists; its domain is not documented… described as the master business table for the registry, **with no stated exclusions**" | If sole proprietorships, trade names or general partnerships are present, the `name` column ("Business Name") **is a natural person's name**. A sole proprietor is not a legal person distinct from the individual, so Recital 14 does not shield the record. **This is the load-bearing failure: it is not established that the register contains only legal persons** |
+| **M-2** | Registered / billing / records addresses are not segregated from residences | matrix §4.1 D `registeredAddress`: `billingstreet`/`city`/`state`/`postalcode`/`country`, plus a records address and office jurisdiction | For a home-based business or a sole proprietorship the registered address **is a residential address**. §12.6 excluded only the *Principals* `residence_*` columns; the organization record's address columns were never in scope of that exclusion and can carry the same information |
+| **M-3** | `business_email_address` is not established to be generic | matrix §4.1 D / E; §5.5 of this document calls it an organization mailbox | For a one-person entity, `jane.smith@…` in that column is a named individual's mailbox. Classifying it `GENERIC_ORGANIZATION` is a **parser-side judgement about usability**, not a finding that the value is not personal data. It is personal data on retrieval, whatever the classifier later decides |
+| **M-4** | **Protected-characteristic flags sit on the organization record, not the person record** | matrix §4.1 D: `woman_owned_organization`, `veteran_owned_organization`, `minority_owned_organization`, `organization_is_lgbtqi_owned`, `org_owned_by_person_s_with`, all typed `checkbox` | §12.6 excluded these — but §12.2 then classified stage 1 as personal-data-free, which is **internally inconsistent**: an unrestricted Business Master retrieval returns them. For a single-owner entity these reveal **Art. 9(1) categories about an identifiable natural person**. This is the sharpest disproof of the revision-1 claim |
+| **M-5** | `citizenship` appears in the organization record's formation group | matrix §4.1 E: "`state_or_territory_formation`, `country_formation`, `formation_place`, `citizenship`" | Citizenship is an attribute of natural persons. Its meaning on an organization record is **UNKNOWN**; it must not be assumed to be an entity attribute |
+
+**Conclusion.** Stage 1 as *described* in revision 1 — retrieve the organization record — processes
+personal data for an unknown fraction of records, including potential Art. 9 data. The stage is
+personal-data-free only if the retrieval boundary makes it so. The boundary, not the stage, does the
+work, and revision 1 credited the stage with a property only the boundary can supply.
+
+#### 12.10.2 Source-side exclusion versus parser-side removal
+
+The directive requires these be distinguished. They are not interchangeable, and the difference is
+the whole of the correction.
+
+| | **Source-side exclusion** | **Parser-side removal** |
+| --- | --- | --- |
+| Mechanism | the query names the columns to return; the server never emits the others | the full record is requested, received, then fields are dropped in our process |
+| Is the excluded field processed? | **No.** It is never collected, so Art. 4(2) is never engaged for it | **Yes.** "Collection" and "retrieval" have already occurred. Removal is a *subsequent* processing operation on data already held |
+| Exposure surface | none | process memory, HTTP client buffers, byte-cap accounting, any error/debug path, any response cache, any retry record |
+| Art. 5(1)(c) minimisation | satisfied at the point of collection | **not** satisfied at the point of collection; satisfied only afterwards |
+| Art. 9(1) special categories | the prohibition is never engaged | **engaged on retrieval.** Dropping an Art. 9 field after receiving it does not undo having processed it |
+| Failure mode | a rejected query — visible, fail-closed | a silently retained field — invisible, fail-open |
+| What it can be claimed to prove | the data was not collected | only that the data was not *used* |
+
+**The operative consequence.** A pilot that retrieves the full 63-column Business Master and then
+drops 11 columns in the parser **has processed protected-characteristic data about identifiable
+owners**, and no amount of parser discipline makes that statement false afterwards. Only source-side
+projection supports the claim the directive asks for. §12.6's exclusions were written as parser
+obligations ("dropped at the parser, not merely left unused") — correct as far as they go, and
+**insufficient to support a no-personal-data claim**.
+
+#### 12.10.3 Definition of a genuinely restricted organization-only pilot
+
+Nine binding requirements. A pilot meeting all nine may be described as organization-only; one
+failing any of them may not, and **R-1, R-2 and R-3 are not currently satisfiable** (§12.10.5).
+
+| # | Requirement | Specification | Satisfiable today? |
+| --- | --- | --- | --- |
+| **R-1** | **Verified legal-entity types only** | A documented allowlist of `business_type` values each confirmed to denote an entity with legal personality separate from any natural person. Sole proprietorships, trade names, `d/b/a` registrations, general partnerships and any value of unconfirmed meaning are **excluded**, and the filter is applied **in the query**, not after | **No** — `business_type` vocabulary is UNKNOWN (matrix §4.1 A) |
+| **R-2** | **Explicit source-side field projection** | The query names an exhaustive allowlist of columns (R-5). No wildcard. Any column not on the list is never transmitted | **No** — not verified for these datasets (§12.10.5) |
+| **R-3** | **No unrestricted record retrieval** | No `SELECT *`, no full-row fetch, no `/export`, no `rows.csv`, no bulk download, no "fetch then filter". A request that cannot be projected is **not sent** | **No** — depends on R-2 |
+| **R-4** | **No principals or agents** | The Principals dataset `ka36-64k6` and the Agents dataset `qh2m-n44y` are not queried at all. `getRegisteredPersons` is not called. The `business_id` join key may be **stored** for later authorized use but must not be **followed** | Yes — a code boundary |
+| **R-5** | **No personal or organization mailbox retrieval** | `business_email_address` is **off the projection allowlist entirely**. Revision 1 had it "ingested as an organization attribute, never promoted"; under R-5 it is not ingested. Not retrieving it costs nothing — §5.5 forbids its use anyway | Yes |
+| **R-6** | **No residential addresses** | All `residence_*` columns excluded (already §12.6). **Extended by R-6:** because registered addresses can be residential (M-2), the organization-only pilot takes **no street-level address at all** — only `billingcity`, `billingstate`, `billingpostalcode`, which is all that geographic qualification needs | Yes |
+| **R-7** | **No protected-characteristic fields** | All five diversity self-certification columns and `citizenship` excluded **source-side**, not parser-side (M-4, M-5, §12.10.2) | Yes, if R-2 holds |
+| **R-8** | **Fail-closed on unexpected personal data** | If a response contains any column outside the projection allowlist, the record is **rejected** and the campaign **stops**; it is not sanitised and continued. Likewise if a projected column arrives with an unexpected shape. Emitted as a bounded allowlisted reason code with **no field values and no personal data in the log** (`AGENTS.md` §4.6) | Yes — design requirement |
+| **R-9** | **No derivation of a natural person** | Even within the allowlist, the pilot must not reconstruct an individual — no inference of a proprietor from `name`, no name-shape parsing, no cross-referencing to the Principals dataset, no mailbox construction. Enforced by R-4 and R-5 plus the accepted no-permutation rules | Yes |
+
+#### 12.10.4 The projection allowlist
+
+The minimum column set that serves stages 1–2 as §3 defines them. **Proposal only; it is not
+implemented and it is not verified against the live schema.**
+
+| Column | Why necessary | Personal-data risk after R-1 |
+| --- | --- | --- |
+| `accountnumber` (ALEI), `id` | registry identity; `id` is the subsidiary join key | none — entity identifiers |
+| `name` | organization identity | **residual** — see PD-GATE-01; mitigated but not eliminated by R-1 |
+| `business_type` | R-1 enforcement and `legalForm` | none |
+| `status`, `sub_status` | active-status qualification | none |
+| `naics_code`, `naics_sub_code` | industry qualification — the reason CT was chosen | none |
+| `billingcity`, `billingstate`, `billingpostalcode` | geographic qualification | low — no street line (R-6) |
+| `date_registration` | formation-date qualification | none |
+| `state_or_territory_formation`, `country_formation` | domestic-vs-foreign semantics (§4.3) | none — **`citizenship` and `formation_place` excluded** (M-5) |
+| `dissolution_date` | status correctness | none |
+
+**Thirteen of 63 columns, and the 50 excluded include every column identified in M-2 … M-5.**
+`geo_location` is excluded as unnecessary; `annual_report_due_date`, `total_authorized_shares`,
+`reason_for_administrative`, `began_transacting_in_ct` and the alternative-name columns are excluded
+as not needed for stages 1–2 — minimisation is against the *purpose*, not against risk alone.
+
+#### 12.10.5 The source cannot currently guarantee the boundary — residual gate recorded
+
+The directive requires that where the source cannot guarantee the proposed boundary, the remaining
+personal-data gate be recorded explicitly. **It cannot, and here it is.**
+
+**MEASURED OBSERVATION, 2026-12-06.** The Socrata developer documentation at `dev.socrata.com` now
+documents only **SODA3**. `/docs/queries/select.html` documents a `SELECT` clause that "operates
+much as it does in SQL" and shows retrieving "only the `location` and `magnitude` fields", which is
+source-side projection. But `/docs/queries/` documents that query as an **HTTP POST** to
+`/api/v3/views/{id}/query.json` and states that requests "must be either authenticated by a user or
+marked with a valid application token". **The SODA 2.1 `$select` query-string form is not documented
+on either page; the `$` form never appears.**
+
+Three consequences, and none of them is resolvable from documentation:
+
+1. **Projection capability is documented in general, unverified for these datasets.** No CT dataset
+   was queried — §11 forbids it in this phase — so whether `$select` or SODA3 `SELECT` works against
+   `n7gp-d28j` is **UNKNOWN**.
+2. **Source-side projection may require a credential.** If the only projecting endpoint requires
+   authentication or an app token, then R-2 **depends on an access condition this project does not
+   have and is not authorized to create** (§11: no account creation, no API-key creation). This also
+   **conflicts with** the matrix's "Authentication: None for reading; app token optional/recommended"
+   — recorded as a conflict, not silently resolved.
+3. **Fail-closed behaviour on an unknown column is undocumented.** The docs do not state whether a
+   non-existent column in a projection errors or is ignored, so R-8 cannot be designed from
+   documentation either.
+
+| Gate | Statement | Blocks | Closed by |
+| --- | --- | --- | --- |
+| **PD-GATE-01** | `business_type` vocabulary is UNKNOWN, so **R-1 cannot be written**. Until it is, it is not established that any query returns only legal persons, and therefore **not established that the organization-only pilot avoids personal data** | the whole of §13.2a | operator question 5 (§12.13), or a separately authorized single bounded metadata read |
+| **PD-GATE-02** | Source-side projection is unverified on the CT datasets and may require a credential this project may not create. **Without it, only parser-side removal is available, which does not support a no-personal-data claim** (§12.10.2) | R-2, R-3, R-7 | operator questions 2–3 (§12.13); otherwise a separately authorized bounded verification read |
+| **PD-GATE-03** | Even with R-1 … R-9, `name` may denote a natural person for any entity type whose legal character is misclassified, and the error is undetectable from the record alone | the "zero personal data" claim, permanently | nothing available; must be accepted as **residual risk and disclosed**, not engineered away |
+| **PD-GATE-04** | Whether the platform surfacing a discovered contact to a workspace user is a **disclosure to another recipient** under Art. 14(3)(c), and whether that user is a separate controller, is UNRESOLVED — and it also conditions §12.11 | EC-7; stage 6 | counsel (§12.13 Q17) |
+
+**The honest statement of the position, replacing revision 1's.** A restricted organization-only
+pilot as defined in §12.10.3 is the right design and would process **no personal data beyond
+PD-GATE-03's residual**. It is **not currently constructible**: R-1 is blocked by an UNKNOWN
+vocabulary and R-2/R-3/R-7 by an unverified and possibly credentialed projection mechanism.
+**Therefore §13.2a is no longer clearable without a personal-data decision**, and revision 1's claim
+that it was is corrected in §13.2. The cheapest route to closing PD-GATE-01 and PD-GATE-02 is the
+operator inquiry, which is why §12.13's questions 2, 3 and 5 matter more after this correction than
+before it.
+
+### 12.11 Connecticut data-broker registration — a newly identified gate (R2-04)
+
+Not in revision 1, not in the directive, and found while establishing §12.9's amendment timeline.
+**Reported, not resolved.**
+
+**Secondary legal commentary, corroborated across several independent sources; official text not
+read** (`cga.ct.gov` unreachable, §12.9.1):
+
+| Item | Reported position |
+| --- | --- |
+| Instrument | P.A. 26-64 (SB 4), data-broker provisions effective **2026-10-01** |
+| Definition | a business, or a portion of one, that **"sells or licenses brokered personal data to another person"**. Described by commentators as the broadest of the state data-broker definitions, and as omitting the "collects" element other states include |
+| "Brokered personal data" | name, address, date of birth, biometric data, SSN, **plus** any information that alone or combined with other information sold or licensed would let a reasonable person identify the consumer with reasonable certainty |
+| Registration | with the Department of Consumer Protection; **$2 500** initial and **$2 500** annual renewal |
+| **Deadline** | a data broker **may not sell or license brokered personal data in Connecticut on or after 2027-01-01** unless actively registered |
+| Exemptions | a list exists; **its content was not retrieved** |
+| Later amendment | P.A. 26-100 reportedly also modified these sections |
+
+**Why this is a live question for this project and not a distraction.** The pipeline does not sell
+data, so the obvious reading is that it does not apply. But this product's function is to **present
+discovered person–email evidence to a workspace owner or partner for review** — a party other than
+the data subject and other than the platform. If supplying contacts to a paying customer is
+"licensing brokered personal data to another person", the definition could reach this business
+model, and a name plus a work email plus an employer is comfortably inside "brokered personal data".
+**UNRESOLVED**, and it turns on the unretrieved exemptions and on the same question as PD-GATE-04.
+
+**Two reasons it is recorded at P1 urgency despite being unresolved.** First, the registration
+deadline is **2027-01-01 — twenty-six days from this revision's date** — so if it applies, it
+applies before any plausible pilot. Second, it is a **registration and fee** obligation, which
+unlike the §12.4 reuse gate cannot be satisfied retroactively. It is routed to counsel as §12.13
+Q18 and added to §9.3 as legal gate 7. **No registration is proposed, and nothing here authorizes
+contacting the Department of Consumer Protection.**
+
+### 12.12 Estonia Electronic Communications Act §103¹ — retained unresolved
+
+The directive requires this question be retained. It is, and revision 2 narrows it to the specific
+thing that would bind.
+
+**Secondary sources only** (law-firm country guides); **the Riigi Teataja text was not read**, and
+the project's own member-state position is the controller's to establish. Sources also disagree on
+the numbering (`§103` vs `§103¹`) and several predate recent amendments.
+
+| Reported element | Reported position | Consequence if accurate |
+| --- | --- | --- |
+| Direct marketing to a **natural person's** electronic contact details | permitted **only with prior opt-in consent**, with the consent standard tied to the GDPR | **Would prohibit the entire outreach stage as designed.** The pipeline's output is a *named individual's* work mailbox — `CANDIDATE_NAMED` is the only admissible class (§5.5) — so the recipient is a natural person even though the context is B2B |
+| Direct marketing to a **legal person** subscriber/user | permitted on an **opt-out** basis, if a free and easy refusal mechanism is offered over an electronic communications network | Would permit outreach to `info@`-style organization inboxes — which §5.5 forbids anyway. **The accepted architecture deliberately produces only the mailbox class the stricter rule governs** |
+| Existing-customer exception | contact details collected during a sale may be reused for similar products or services, with a free and easy refusal in every message | Not available: there is no prior sale to a discovered prospect |
+
+**The decisive unresolved question, stated precisely.** Where a message is addressed to a named
+natural person at their employer's domain, is the relevant subscriber the **natural person** (prior
+consent required) or the **legal person** (opt-out sufficient)? And does §103¹ reach a message sent
+from an Estonian establishment to a **recipient outside the EU**, where the ePrivacy Directive's
+own territorial logic is about the recipient's network? **Both UNRESOLVED.**
+
+**Why this outranks everything in §12.8.** If the natural-person reading holds and applies
+cross-border, Estonian law is **stricter than the GDPR's Art. 21(2) objection right and far stricter
+than CAN-SPAM's opt-out**: it would require consent *before* the first message, which no amount of
+suppression machinery supplies. §12.8 concluded "the strictest applicable standard remains the
+GDPR's" — **that conclusion is now provisional**, because this would be stricter. It is §12.13 Q11,
+restated in terms, and it is a **stage-7 blocker independent of every Connecticut question in this
+document**: it could not be cured by any answer the Connecticut operator or Connecticut counsel
+might give.
+
+### 12.13 Questions requiring qualified counsel or operator clarification
 
 **For the Connecticut Secretary of the State / CT Open Data** (operator clarification; asking is not
-a data query, and closes three gates at once):
+a data query, and closes three gates at once — **five** after §12.10). These five questions are
+drafted for sending, with the official contact channel identified, in
+[the operator inquiry draft](AI99_CT_REGISTRY_OPERATOR_INQUIRY_DRAFT.md). **The draft is unsent and
+sending requires Founder authorization.**
 
 1. What is the intended scope of the "Public Domain" designation on `n7gp-d28j` and `ka36-64k6` —
    does it extend to commercial reuse, and to reuse of the personal data in the Principals dataset?
@@ -847,13 +1279,52 @@ a data query, and closes three gates at once):
 13. Is a DPIA required under Art. 35 for systematic registry-plus-web enrichment at scale?
 14. Does the published penalty figure of $53,088 per email remain current for 2026?
 
-### 12.10 Engineering conclusion
+**Added in revision 2:**
 
-**Stages 1 and 2 process no personal data and are the only stages this assessment can clear on
-engineering grounds** — subject still to the licence, access and price gates, which are commercial
-and not resolved by this section. **Every stage from 3 onward requires legal clearance that does not
-exist.** The §13 pilot is therefore designed so that its personal-data stages can be switched off
-independently of its organization stages.
+15. Can Art. 14(5)(b) disproportionate effort be relied on for stage 3 **when the controller holds a
+    working email address for each data subject** — or does holding the means of individual notice
+    defeat the exemption? (§12.7.1 consequence 3.)
+16. **Does P.A. 26-64 narrow or expand the CTDPA's "publicly available information" exclusion, and
+    does it carve out data created by combining publicly available information with other personal
+    data?** If it does, does enrichment of register data with website data defeat the exclusion for
+    stage 4 while leaving stages 1–2 inside it? (§12.9.4. Secondary sources directly conflict.)
+17. Is presenting a discovered contact to a workspace owner or partner a **disclosure to another
+    recipient** under Art. 14(3)(c), and is that party a separate controller, a joint controller or
+    a processor? (PD-GATE-04; conditions EC-7 and question 18.)
+18. **Does Connecticut's data-broker regime under P.A. 26-64 reach a platform that supplies
+    discovered contact data to its own paying customers**, given a definition reportedly keyed on
+    selling or licensing brokered personal data "to another person"? What do its exemptions cover,
+    and does the 2027-01-01 registration deadline apply to this business model? (§12.11.)
+19. Does the **restricted organization-only** retrieval defined in §12.10.3 avoid processing
+    personal data to a standard counsel is willing to state — accepting PD-GATE-03's residual — and
+    is parser-side removal ever an acceptable substitute for source-side exclusion where the source
+    offers no projection? (§12.10.2.)
+
+### 12.14 Engineering conclusion (revised)
+
+**Revision 1's conclusion is withdrawn.** It read: "Stages 1 and 2 process no personal data and are
+the only stages this assessment can clear on engineering grounds." Both halves are corrected.
+
+1. **No stage can be cleared on engineering grounds today.** Stages 1–2 process no personal data
+   **only under the restricted boundary of §12.10.3**, and that boundary is **not currently
+   constructible**: PD-GATE-01 (unknown entity-type vocabulary) and PD-GATE-02 (unverified,
+   possibly credentialed source-side projection) both block it. PD-GATE-03 is residual and
+   permanent. An unrestricted organization retrieval processes personal data, including potential
+   Art. 9(1) data (M-4).
+2. **Every stage from 3 onward still requires legal clearance that does not exist** — unchanged, and
+   now with three further unresolved items: the Art. 14(3)(a)/(c) deadlines and their enforcement
+   controls (§12.7.1), the Connecticut data-broker question with its 2027-01-01 date (§12.11), and
+   the Estonian §103¹ consent question, which is a **stage-7 blocker no Connecticut answer can
+   cure** (§12.12).
+3. **The staged pilot design remains correct and becomes more important, not less.** Separating
+   organization stages from personal-data stages is still the right structure (§13.2). What changes
+   is that **phase 13.2a is itself now gated on a personal-data decision** — PD-GATE-01 and
+   PD-GATE-02 — rather than being the one phase that could proceed without one.
+
+**The shortest path to a defensible first step is unchanged in shape and narrower in content:**
+close PD-GATE-01 and PD-GATE-02 through the operator inquiry (§12.13 questions 2, 3, 5), which costs
+nothing, queries no data, and is the only route that converts §13.2a from blocked to conditional
+without a live read.
 
 ---
 
@@ -879,26 +1350,77 @@ not substitute for.** It preserves every existing authorization, quota and budge
 | **Total provider attempts** | **≤50** | 40 + 10 retries. Against `RESEARCH_MAX_USER_DAILY_LIMIT = 1000` and `RESEARCH_DAILY_WORKSPACE_LIMIT = 1000`, this is 5 % of one day's allowance |
 | Candidate count | **≤20** | exactly `RESEARCH_MAX_CANDIDATES`; the `maxCandidates` preference set to 20, its existing permitted maximum |
 | Concurrency | **1** | well inside `RESEARCH_MAX_USER_CONCURRENCY = 3` |
-| **Financial reservation** | **≤150 ¢ ($1.50)** | 50 attempts × 3 ¢ worst case, reserved through the existing ledger |
-| **Total approved spend** | **≤150 ¢ ($1.50)**, provider-only | plus an **UNKNOWN** registry cost, which must be established before the pilot runs |
+| **Provider reservation ceiling** | **≤150 ¢ ($1.50)** | 50 attempts × 3 ¢ worst case, reserved through the existing ledger. **See §13.1.1 — this is one of six distinct financial quantities and is not the campaign cost** |
 
 **No constant changes.** The pilot fits inside every existing ceiling, and the `maxCandidates`
 preference of 20 is already permitted by `validateResearchPreferences`.
 
+#### 13.1.1 The six financial quantities, kept separate (correction R2-05)
+
+Revision 1 listed a "Financial reservation" of ≤150 ¢ and a "Total approved spend" of ≤150 ¢ on
+consecutive rows with the same number. Read quickly, that says the pilot costs $1.50. **It does
+not, and the $1.50 figure establishes only the narrowest of the six quantities below.** The accepted
+ceilings are unchanged; what changes is that they are no longer summarised under one number.
+
+| # | Quantity | Value | What it is, and what it is not |
+| --- | --- | --- | --- |
+| **F-1** | **Provider reservation ceiling** | **≤150 ¢ ($1.50)** — the accepted ceiling, unchanged | The **worst-case amount reserved** in the owner budget ledger before dispatch: 50 attempts × the 3 ¢ worst-case tariff. A conservative pre-authorization, **not a price and not a forecast** |
+| **F-2** | **Actual provider expenditure** | **UNKNOWN** — bounded above by F-1 | What is **settled** after the run. Lower than F-1 by construction, since reservations are worst-case and §13.1's attempt ceilings are upper bounds (assumption A7). **No measured value exists**: no campaign has run, so unit economics are unknown, not merely unmeasured |
+| **F-3** | **Upstream billing exposure** | **NOT CAPPED BY F-1** | What the upstream provider may invoice the owner's account. `gemini3NativeGooglePolicy` carries **`externalSpendHardCapped: false`** (**CODE-CONFIRMED FACT**, §7.3), so the ledger's reservation is **our** control, not the provider's invoice limit. F-1 constrains dispatch; it does not constrain a third-party bill. Quantifying F-3 needs a provider-side cap that does not exist, so it is **UNKNOWN and separately unbounded** |
+| **F-4** | **Registry access cost** | **UNKNOWN** | CT SODA access: no price published and **no official source stating access is free** (§7.2, gate 6). It has **no admissible home in the budget ledger**, which admits only a validated provider-specific price contract (§6 conclusion 3), so it is not inside F-1 and **cannot be made to be**. If projection requires a credential (PD-GATE-02), a credential may carry its own terms or cost |
+| **F-5** | **Email verification cost** | **UNKNOWN — and excluded** | No provider is approved, stage 5 is not authorized (§12.2), and metric 8 is unmeasurable. **Not modelled, not reserved, not estimated.** It is zero in the pilot because the stage does not run, **not** because it is free |
+| **F-6** | **Total approved campaign budget** | **NOT ESTABLISHED** | The sum a Founder would be approving. It cannot be stated while F-3 is unbounded and F-4 is UNKNOWN. **F-1 + F-2 + F-5 is not it**, and F-1 alone is not it |
+
+**Three statements this table exists to make unambiguous.**
+
+1. **The $1.50 is a reservation ceiling, not a campaign cost.** It covers exactly one of six
+   quantities — the one the existing ledger can express — and it is the only one with a
+   code-confirmed basis.
+2. **Two quantities are unknown and one is unbounded.** F-4 is unknown, F-5 is unknown-but-excluded,
+   and **F-3 is not capped by anything in our system**. A spend ceiling that does not cap the
+   upstream invoice is a dispatch control, and calling it a budget would misdescribe it.
+3. **Therefore no total approved campaign budget can be stated in this document**, and none is.
+   Establishing F-6 requires: an official registry price statement or an official statement that
+   access is free (closing F-4), and a decision on how F-3 is handled given
+   `externalSpendHardCapped: false`. **Both are CTO/Founder decisions, not research findings**, and
+   until they are made the pilot has an approved *reservation ceiling* and no approved *budget*.
+
+**What is preserved.** Every ceiling in §13.1 is unchanged, including the ≤150 ¢ reservation, the
+≤50 provider attempts, the ≤21 registry requests and the ≤20 candidates. §13.4's stop conditions
+are unchanged and already abort on the reservation reaching 150 ¢ and on any registry cost becoming
+known and non-zero — which is the correct handling of F-4 and is now named as such.
+
 ### 13.2 Staging, so the legal gates bind independently
+
+Revised under correction R2-01. Revision 1's phase 13.2a was marked "Personal data: **none**"; that
+is corrected to a conditional, because the boundary rather than the stage determines it (§12.10.1).
 
 | Phase | Stages | Personal data | Precondition |
 | --- | --- | --- | --- |
-| **13.2a** | 1–2: organization discovery and registry identity verification | **none** | licence, access and price gates resolved (§4.4) |
-| **13.2b** | 3: registry principals | **yes** | 13.2a complete **and** §12 legal clearance for stage 3 |
-| **13.2c** | 4: website and email attribution | **yes** | 13.2b complete **and** clearance for stage 4 |
-| **13.2d** | 6–7: acceptance and sending | **yes** | separate Founder authorization and the existing sending controls. **Not part of this pilot proposal** |
+| **13.2a** | 1–2: organization discovery and registry identity verification, **restricted per §12.10.3** | **None if and only if R-1 … R-9 all hold. Otherwise yes**, including potential Art. 9(1) data (M-4) | licence, access and price gates (§4.4) **and PD-GATE-01 and PD-GATE-02 closed** |
+| **13.2a′** | 1–2 **unrestricted** — full-record retrieval | **Yes** | **Not proposed.** Listed only so the distinction is explicit: this is what revision 1 described while claiming 13.2a's personal-data status |
+| **13.2b** | 3: registry principals | **yes** | 13.2a complete **and** §12 legal clearance for stage 3 **and** EC-1 … EC-5 in place |
+| **13.2c** | 4: website and email attribution | **yes** | 13.2b complete **and** clearance for stage 4 **and** EC-7 for any disclosure (PD-GATE-04) |
+| **13.2d** | 6–7: acceptance and sending | **yes** | separate Founder authorization and the existing sending controls, **plus** EC-6 and EC-8, **plus** resolution of the Estonian §103¹ question (§12.12). **Not part of this pilot proposal** |
 
-Phase 13.2a is the one that can be cleared without a personal-data decision, and it is where the
-genuinely uncertain engineering questions live — does the NAICS filter select the right
-organizations, is the identity key stable, does pagination behave. **Running 13.2a alone would
-retire most of the technical risk at zero personal-data exposure**, and that is the recommended
-first step.
+**What changed and why it matters.** Revision 1 called 13.2a "the one that can be cleared without a
+personal-data decision" and recommended running it alone to "retire most of the technical risk at
+zero personal-data exposure". **The recommendation survives; the justification does not.** Running
+restricted 13.2a alone is still the right first step and still retires the genuinely uncertain
+engineering questions — does the NAICS filter select the right organizations, is the
+`organizationRegistryKey` stable given an UNKNOWN `business_type` vocabulary (§7.5 metric 2), does
+pagination behave. But it is **not** a phase that avoids a personal-data decision:
+
+- **PD-GATE-01 must be closed first.** Without the `business_type` vocabulary, R-1 cannot be
+  written, so the query cannot be restricted to verified legal entities and the no-personal-data
+  property cannot be asserted.
+- **PD-GATE-02 must be closed first.** Without verified source-side projection, only parser-side
+  removal is available, and §12.10.2 shows that does not support the claim.
+- **PD-GATE-03 remains after both.** A residual risk that `name` denotes a natural person must be
+  **disclosed and accepted**, not engineered away.
+
+So 13.2a is now **conditional on two personal-data gates rather than free of them**, and the
+cheapest way to close both is the operator inquiry rather than any engineering work.
 
 ### 13.3 What the pilot measures
 
@@ -923,7 +1445,31 @@ output, CI artifacts or PRs; and the unchanged separation of `QUALIFIED_EVIDENCE
 
 ---
 
-## 14. Revision 1 correction summary
+## 14. Correction summaries
+
+### 14.1 Revision 2 correction summary (2026-12-06)
+
+| Finding | What revision 1 said | What revision 2 says | Where |
+| --- | --- | --- | --- |
+| **R2-01** organization-only data minimisation | Stage 1 processes **no** personal data; "a pilot confined to it processes no personal data at all"; stages 1–2 "are the only stages this assessment can clear on engineering grounds"; phase 13.2a personal data **"none"** | **Withdrawn.** Five mechanisms (M-1 … M-5) show the CT Business Master can carry personal data about identifiable individuals, **including Art. 9(1) protected-characteristic flags that sit on the organization record**. The decisive one: entity types covered are UNKNOWN, so it is **not established that the register contains only legal persons**. A nine-requirement restricted organization-only pilot (R-1 … R-9) is defined; **R-1, R-2 and R-3 are not currently satisfiable**, so phase 13.2a is **gated, not free**, and four residual gates PD-GATE-01 … PD-GATE-04 are recorded | §12.2, §12.10, §12.14, §13.2 |
+| **R2-01b** source-side vs parser-side | §12.6 exclusions written as parser obligations — "dropped at the parser, not merely left unused" | Distinguished on seven axes. Parser-side removal happens **after** Art. 4(2) collection and retrieval, so it **cannot** support a no-personal-data claim; only source-side projection can. Source-side projection on the CT datasets is **unverified and may require a credential this project may not create** | §12.10.2, §12.10.5 |
+| **R2-02** Art. 14 transparency deadline | "The notice must be delivered **in the first outreach email itself**. This is a hard design requirement" | **Defective** — it answers only Art. 14(3)(b) and drops 14(3)(a) and 14(3)(c). The **one-month deadline runs from obtaining the data**, independent of any outreach decision; contacts that are never contacted are the **uncovered majority**, because the architecture deliberately ingests more people than it emails; Art. 14(5)(b) is a **conditional, assessed, documented** exemption and not a default. Eight required future controls EC-1 … EC-8 specified; **three have no counterpart today**. No runtime implementation authorized | §12.7, §12.7.1 |
+| **R2-03** Connecticut statutory evidence | `cga.ct.gov` unreachable; statute unread; CTDPA "consumer" scope and "publicly available information" both UNKNOWN | **Still unread.** The directive's two URLs were re-attempted and **both remain unreachable** — reproduced from a **third** independent client, on ports 443 **and** 80, on the apex domain and on the `prdext2` mirror, while control hosts return 200. `law.justia.com` returned **403** and was honoured. A new, explicitly weaker evidence class — **INDEX-DERIVED QUOTATION** — supplies text for the commercial/employment-context exclusion (which **names owners, directors and officers**) and for "publicly available information" (which **reaches state government records**). Both CTDPA exits now look *more* likely to apply, and **neither is confirmed**. Amendment timeline established: **P.A. 25-113 effective 2026-07-01** (the directive's amendments) **and P.A. 26-64 effective 2026-10-01, which the directive did not account for and which is already in force** — reportedly rewriting the publicly-available-information definition, with secondary sources in **direct conflict** on the direction | §12.5, §12.9 |
+| **R2-04** data-broker registration | not recorded | **New gate.** P.A. 26-64 reportedly bars selling or licensing brokered personal data in Connecticut from **2027-01-01** without registration (**$2 500** initial and annual). The definition reportedly turns on selling or licensing "to another person" — so whether it reaches a platform that **supplies discovered contacts to its own paying customers** is a live question, turning on unretrieved exemptions. **UNRESOLVED**, recorded at P1 urgency because the date is 26 days out and the obligation cannot be met retroactively | §12.11, §9.3 gate 7 |
+| **R2-04b** Estonian ECA §103¹ | §12.9 Q11 asked generically about "any ePrivacy/PECR-equivalent consent requirement" | Retained and narrowed to what would bind: for a **named natural person at an employer domain**, is the subscriber the natural person (**prior consent**) or the legal person (opt-out)? And does §103¹ reach a **non-EU recipient**? Both UNRESOLVED. If the natural-person reading holds, it is **stricter than GDPR Art. 21(2)**, which makes §12.8's "the strictest applicable standard remains the GDPR's" **provisional**. A stage-7 blocker **no Connecticut answer can cure** | §12.12 |
+| **R2-05** pilot financial boundary | "Financial reservation ≤150 ¢" and "Total approved spend ≤150 ¢" on consecutive rows with the same number | Six quantities separated: **F-1** provider reservation ceiling (≤150 ¢, unchanged, the only code-confirmed one), **F-2** actual provider expenditure (UNKNOWN, bounded by F-1), **F-3** upstream billing exposure (**NOT CAPPED** — `externalSpendHardCapped: false`), **F-4** registry access cost (UNKNOWN, with **no admissible home in the ledger**), **F-5** email verification (UNKNOWN, excluded — zero because the stage does not run, not because it is free), **F-6** total approved campaign budget (**NOT ESTABLISHED**). **$1.50 is a reservation ceiling, not a campaign cost.** All accepted ceilings preserved | §13.1, §13.1.1 |
+| **R2-06** operator inquiry | listed as five questions inside §12.9 | Drafted as a sendable inquiry with the **official contact channel identified and verified** (SOTS Business Services `bsd@ct.gov` + help-desk ticket for licence, reuse and vocabulary; OPM `dapa@ct.gov` for portal API conditions), split by addressee because the two sets of questions belong to **two different Connecticut bodies**. **Unsent; sending requires Founder authorization** | [operator inquiry draft](AI99_CT_REGISTRY_OPERATOR_INQUIRY_DRAFT.md), §12.13 |
+
+**Accepted areas not reopened**, per the directive §1: the fifty-state feasibility research, scoped
+evidence conclusions, unknown registry pricing treatment, revised state prioritization,
+automated-access eligibility reconciliation, canonical registry identity reconciliation, quota and
+counter corrections, Connecticut as primary candidate, Colorado as conditional fallback, existing
+B2C limits, metadata research authorization, the 20-organization pilot ceilings, and the separation
+of organization discovery from personal-data enrichment. **Revision 2 changes none of them.** The
+scorecard, the gates in §4.4, the reuse analysis in §6 and the capacity models in §7.4 are
+untouched.
+
+### 14.2 Revision 1 correction summary
 
 | Finding | What revision 0 said | What revision 1 says | Where |
 | --- | --- | --- | --- |
