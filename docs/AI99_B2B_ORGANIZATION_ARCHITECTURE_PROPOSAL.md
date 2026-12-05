@@ -553,9 +553,10 @@ What changed, and what did not:
   runtime are untouched, and the layer is not reachable from any route, worker, provider or campaign.
   The second and third clauses of §11 remain true.
 - **Unchanged.** Nothing about the above is an acceptance. The implementation's own status, the five
-  separate gates it sits behind, and the P1/P2 corrections made after the first CTO review are
-  recorded in [the Phase 3a contract-layer document](AI99_B2B_PHASE3A_CONTRACT_LAYER.md). PR #217 is
-  open and unmerged.
+  separate gates it sits behind, and the corrections made after the first and second CTO reviews are
+  recorded in [the Phase 3a contract-layer document](AI99_B2B_PHASE3A_CONTRACT_LAYER.md) §3a and
+  §3b. The second review accepted nine components, held merge, and returned five further findings
+  against the evidence boundaries; those are corrected in the same PR. PR #217 is open and unmerged.
 
 
 ---

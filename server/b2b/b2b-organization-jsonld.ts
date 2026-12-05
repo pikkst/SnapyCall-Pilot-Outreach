@@ -32,11 +32,13 @@ import {
   comparableText,
   comparisonKey,
   contentDigest,
+  isCanonicalInstant,
   isSha256Hex,
 } from "./registry-canonical.ts";
 import {
   type ClassifiedMailbox,
   type MailboxClass,
+  MAILBOX_CLASS_POLICY_VERSION,
   classifyMailboxAddress,
   mailboxDomainMatchesOrganizationHost,
   mayProceedToAttribution,
@@ -593,4 +595,239 @@ export function organizationLevelMailboxes(
   return Object.freeze(organization.mailboxes.filter(
     mailbox => mailbox.mailboxClass !== "CANDIDATE_NAMED",
   ));
+}
+
+// ---------------------------------------------------------------------------
+// Named-mailbox evidence
+//
+// R3-P1-01: `gateNamedMailbox` answers a question — may this person's mailbox
+// proceed? — and its verdict is a small record of booleans and codes that names
+// nobody. The decision-maker classifier consumed it as exactly that: a
+// `namedMailboxQualified: boolean` and a domain relationship. Nothing in that
+// boundary said WHOSE mailbox had qualified, at WHICH organization, or out of
+// WHICH document, so a true from one person's mailbox combined freely with
+// another person's commercial-role evidence, and a caller could simply pass
+// `true` and supply no mailbox at all.
+//
+// This wraps the same gate — the gate decides, this does not re-decide — and
+// returns the verdict bound to the three facts the classifier needs to check
+// that the two columns are about one person: the person the document names, the
+// organization host, and the document the pairing was read out of.
+//
+// It is still offline and still reads only a document the caller already holds.
+// ---------------------------------------------------------------------------
+
+export const NAMED_MAILBOX_EVIDENCE_VERSION = "b2b-named-mailbox-evidence-v1";
+export const NAMED_MAILBOX_EVIDENCE_DIGEST_DOMAIN = "b2b.evidence.named-mailbox";
+
+/** Evidence is only produced for a verdict that may proceed; a rejection is not evidence. */
+export type NamedMailboxEvidenceOutcome = "QUALIFIED" | "REVIEW_REQUIRED";
+
+export interface NamedMailboxEvidence {
+  readonly evidenceVersion: typeof NAMED_MAILBOX_EVIDENCE_VERSION;
+  /** The gate's own outcome, carried verbatim. Never re-decided downstream. */
+  readonly outcome: NamedMailboxEvidenceOutcome;
+  readonly reasonCode: string;
+  /** The organization's own independently corroborated host. */
+  readonly organizationHost: string;
+  readonly personName: string;
+  readonly personComparisonKey: string;
+  readonly mailboxAddress: string;
+  readonly mailboxDomain: string;
+  readonly mailboxClass: MailboxClass;
+  readonly mailboxPolicyVersion: typeof MAILBOX_CLASS_POLICY_VERSION;
+  readonly mailboxDomainMatchesOrganizationHost: boolean | null;
+  /** The exact document the person-to-mailbox pairing was read out of. */
+  readonly documentUrl: string;
+  readonly documentHost: string;
+  readonly documentDigest: string;
+  readonly documentContentDigest: string;
+  readonly observedAt: string;
+  readonly evidenceDigest: string;
+}
+
+export type NamedMailboxEvidenceRejection =
+  | "DOCUMENT_NOT_PARSER_PRODUCED"
+  | "SOURCE_URL_UNUSABLE"
+  | "OBSERVATION_TIME_UNUSABLE"
+  | "PERSON_NOT_IN_DOCUMENT"
+  | "PERSON_AMBIGUOUS_IN_DOCUMENT"
+  | "NO_IDENTIFIED_PERSON"
+  /** One of the gate's own rejections, kept verbatim. */
+  | (typeof MAILBOX_GATE_REJECTIONS)[number];
+
+export type NamedMailboxEvidenceResult =
+  | { readonly ok: true; readonly evidence: NamedMailboxEvidence }
+  | { readonly ok: false; readonly reason: NamedMailboxEvidenceRejection };
+
+/**
+ * Evidence this module actually produced, for the same reason as
+ * `parserProducedDocuments`: a recomputable digest proves internal consistency,
+ * not origin. A hand-built object stating `outcome: "QUALIFIED"` is exactly the
+ * unsupported positive verdict this boundary exists to refuse, and it looks
+ * identical to real evidence from the outside.
+ */
+const gateProducedMailboxEvidence = new WeakSet<NamedMailboxEvidence>();
+
+export function isGateProducedMailboxEvidence(value: unknown): value is NamedMailboxEvidence {
+  return typeof value === "object" && value !== null &&
+    gateProducedMailboxEvidence.has(value as NamedMailboxEvidence);
+}
+
+export function namedMailboxEvidenceDigest(evidence: {
+  readonly outcome: NamedMailboxEvidenceOutcome;
+  readonly reasonCode: string;
+  readonly organizationHost: string;
+  readonly personComparisonKey: string;
+  readonly mailboxAddress: string;
+  readonly mailboxClass: MailboxClass;
+  readonly mailboxDomainMatchesOrganizationHost: boolean | null;
+  readonly documentUrl: string;
+  readonly documentDigest: string;
+  readonly documentContentDigest: string;
+  readonly observedAt: string;
+}): string {
+  return canonicalDigest(NAMED_MAILBOX_EVIDENCE_DIGEST_DOMAIN, [
+    NAMED_MAILBOX_EVIDENCE_VERSION,
+    MAILBOX_CLASS_POLICY_VERSION,
+    evidence.outcome,
+    evidence.reasonCode,
+    evidence.organizationHost,
+    evidence.personComparisonKey,
+    evidence.mailboxAddress,
+    evidence.mailboxClass,
+    evidence.mailboxDomainMatchesOrganizationHost === null
+      ? null
+      : String(evidence.mailboxDomainMatchesOrganizationHost),
+    evidence.documentUrl,
+    evidence.documentDigest,
+    evidence.documentContentDigest,
+    evidence.observedAt,
+  ]);
+}
+
+/** True only when the stored digest covers the evidence's own members. */
+export function verifyNamedMailboxEvidence(value: unknown): value is NamedMailboxEvidence {
+  if (typeof value !== "object" || value === null) return false;
+  const evidence = value as Partial<NamedMailboxEvidence>;
+  if (evidence.evidenceVersion !== NAMED_MAILBOX_EVIDENCE_VERSION) return false;
+  if (evidence.mailboxPolicyVersion !== MAILBOX_CLASS_POLICY_VERSION) return false;
+  if (evidence.outcome !== "QUALIFIED" && evidence.outcome !== "REVIEW_REQUIRED") return false;
+  if (evidence.mailboxClass !== "CANDIDATE_NAMED") return false;
+  if (typeof evidence.reasonCode !== "string" || evidence.reasonCode.length === 0) return false;
+  if (typeof evidence.organizationHost !== "string" || evidence.organizationHost.length === 0) {
+    return false;
+  }
+  if (typeof evidence.personName !== "string" || evidence.personName.length === 0) return false;
+  if (typeof evidence.personComparisonKey !== "string" ||
+      evidence.personComparisonKey.length === 0) return false;
+  if (typeof evidence.mailboxAddress !== "string" || typeof evidence.mailboxDomain !== "string") {
+    return false;
+  }
+  if (evidence.mailboxDomainMatchesOrganizationHost !== null &&
+      typeof evidence.mailboxDomainMatchesOrganizationHost !== "boolean") return false;
+  if (typeof evidence.documentUrl !== "string" ||
+      !evidence.documentUrl.startsWith("https://")) return false;
+  if (typeof evidence.documentHost !== "string" ||
+      httpsHost(evidence.documentUrl) !== evidence.documentHost) return false;
+  if (!isSha256Hex(evidence.documentDigest) || !isSha256Hex(evidence.documentContentDigest)) {
+    return false;
+  }
+  if (!isCanonicalInstant(evidence.observedAt)) return false;
+  if (!isSha256Hex(evidence.evidenceDigest)) return false;
+  let recomputed: string;
+  try {
+    recomputed = namedMailboxEvidenceDigest(evidence as NamedMailboxEvidence);
+  } catch {
+    return false;
+  }
+  return recomputed === evidence.evidenceDigest;
+}
+
+/**
+ * Run the named-mailbox gate over one person in a parser-produced document and
+ * return the verdict bound to that person, that organization and that document.
+ *
+ * The person is LOOKED UP in the document by the parser's own comparison key,
+ * exactly as the commercial-role contract does, so the two columns name the
+ * same person in the same way or they do not match at all. A caller holding no
+ * such document cannot produce mailbox evidence, and one holding the document
+ * cannot claim a mailbox the document does not pair with that person.
+ *
+ * REVIEW_REQUIRED is evidence as much as QUALIFIED is: a named mailbox on
+ * another domain is a real observation whose domain relationship a human must
+ * settle. Only the gate's rejections produce no evidence.
+ */
+export function buildNamedMailboxEvidence(input: {
+  readonly document: ExtractedOrganizationDocument;
+  /** Which person in that document, by the parser's own comparison key. */
+  readonly personComparisonKey: string;
+  /** The organization's already-corroborated host. Nothing here can change it. */
+  readonly organizationHost: string;
+  readonly observedAt: string;
+}): NamedMailboxEvidenceResult {
+  const fail = (reason: NamedMailboxEvidenceRejection): NamedMailboxEvidenceResult =>
+    Object.freeze({ ok: false as const, reason });
+
+  const document = input?.document;
+  if (!isParserProducedDocument(document) || !verifyOrganizationDocument(document)) {
+    return fail("DOCUMENT_NOT_PARSER_PRODUCED");
+  }
+  const organizationHost =
+    comparableText(input.organizationHost, 253)?.toLocaleLowerCase("en-US") ?? null;
+  const documentUrl = comparableText(document.documentUrl, 2048);
+  if (organizationHost === null || documentUrl === null) return fail("SOURCE_URL_UNUSABLE");
+  if (httpsHost(documentUrl) !== document.documentHost) return fail("SOURCE_URL_UNUSABLE");
+  if (!isCanonicalInstant(input.observedAt)) return fail("OBSERVATION_TIME_UNUSABLE");
+
+  const lookup = findDocumentPerson(document, input.personComparisonKey);
+  if (!lookup.ok) return fail(lookup.reason);
+  const person = lookup.person;
+  const personName = comparableText(person.name, 200);
+  if (personName === null) return fail("NO_IDENTIFIED_PERSON");
+  // The parser's key is authoritative; a key that does not re-derive from the
+  // name it is attached to would mean the two were assembled separately.
+  if (comparisonKey(personName) !== person.comparisonKey) return fail("NO_IDENTIFIED_PERSON");
+
+  // The gate decides. This function does not second-guess it, and there is no
+  // path here that produces evidence the gate rejected.
+  const verdict = gateNamedMailbox({
+    person,
+    organizationHost,
+    documentHost: document.documentHost,
+  });
+  if (verdict.outcome === "REJECTED") {
+    return fail(verdict.reasonCode as NamedMailboxEvidenceRejection);
+  }
+  const mailbox = person.mailbox;
+  if (mailbox === null || verdict.mailboxClass === null) {
+    // Unreachable through the gate: a non-rejected verdict always carries the
+    // classified mailbox it was reached on.
+    return fail("NO_MAILBOX_ON_PAGE");
+  }
+
+  const claim = {
+    outcome: verdict.outcome as NamedMailboxEvidenceOutcome,
+    reasonCode: verdict.reasonCode,
+    organizationHost,
+    personComparisonKey: person.comparisonKey,
+    mailboxAddress: mailbox.address,
+    mailboxClass: verdict.mailboxClass,
+    mailboxDomainMatchesOrganizationHost: verdict.mailboxDomainMatchesOrganizationHost,
+    documentUrl,
+    documentDigest: document.documentDigest,
+    documentContentDigest: document.contentDigest,
+    observedAt: input.observedAt,
+  };
+  const evidence: NamedMailboxEvidence = Object.freeze({
+    evidenceVersion: NAMED_MAILBOX_EVIDENCE_VERSION,
+    ...claim,
+    personName,
+    mailboxDomain: mailbox.domain,
+    mailboxPolicyVersion: MAILBOX_CLASS_POLICY_VERSION,
+    documentHost: document.documentHost,
+    evidenceDigest: namedMailboxEvidenceDigest(claim),
+  });
+  gateProducedMailboxEvidence.add(evidence);
+  return Object.freeze({ ok: true as const, evidence });
 }

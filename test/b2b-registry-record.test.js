@@ -35,13 +35,16 @@ import {
 } from "../server/b2b/registry-observation.ts";
 import { normalizeRegistryIdentity } from "../server/b2b/registry-identity.ts";
 import { isSha256Hex } from "../server/b2b/registry-canonical.ts";
+import { organizationRegistryKey } from "../server/b2b/registry-identity.ts";
 import {
   EE_IDENTITY,
+  EE_OTHER_IDENTITY,
   FIXTURE_OBSERVED_AT,
   FIXTURE_RESTRICTION,
   fixtureProvenance,
   fixtureRecord,
   fixtureRepresentative,
+  fixtureStateIdentity,
   fixtureStateRepresentative,
 } from "./helpers/b2b-registry-fixtures.js";
 
@@ -233,12 +236,19 @@ test("AI99 #3a slice4: a changed digest for one key is a change event", () => {
 //   P1-04  a person record's digest now covers the one register its fourteen
 //          fields were observed from.
 //
+// Both moved again in revision 3, for two further preimage members on the
+// person record:
+//
+//   P1-03  the one ACCESS CHANNEL the fourteen fields agree on.
+//   P1-05  the ORGANIZATION the person was observed for, as the derived
+//          registry key.
+//
 // Each vector is still a constant, recomputed once and pinned, so a later
 // unintended change to the canonicalization still fails here.
 test("AI99 #3a slice4: the record digest is pinned and covers every member", () => {
   assert.equal(
     fixtureRecord().recordDigest,
-    "349ae03b837c9bbfc2885868018dc86fa7ead40b8d6362fe908d74d493a99289",
+    "1e9c3ff1b02ddd1f9b824f65f7fa7dbc6f5a21f1c69511753bf1a4bcfd6d5a9e",
   );
   const base = fixtureRecord();
   for (const variant of [
@@ -260,11 +270,14 @@ test("AI99 #3a slice4: a representative states all fourteen fields explicitly", 
   assert.equal(representative.personVersion, REGISTRY_PERSON_VERSION);
   assert.equal(
     representative.evidenceDigest,
-    "31706cc8bfb576b47c58b3b3891ae6fc134dbe7168175d37f8b35b1637ed8950",
+    "c17b16556988eeabbd796bff754846b42848ce76441ab7b2126ad0e9e6f8bd2a",
   );
-  // The record names the one register all fourteen fields came from.
+  // The record names the one register, channel and organization all fourteen
+  // fields came from.
   assert.equal(representative.sourceJurisdiction, "EE");
   assert.equal(representative.sourceRegisterCode, "EE_ARIREGISTER");
+  assert.equal(representative.sourceChannel, "OPEN_DATA_BULK");
+  assert.equal(representative.organizationRegistryKey, organizationRegistryKey(EE_IDENTITY));
   assert.ok(hasValue(representative.fullName));
   // The registered role is verbatim and is never rewritten.
   assert.equal(valueOr(representative.registeredRoleCode, null), "JUHL");
@@ -304,11 +317,11 @@ test("AI99 #3a slice4: a representative with a missing or foreign field is rejec
   delete fields.evidenceDigest;
 
   assert.throws(
-    () => buildRegistryPersonRecord({ ...fields, nationality: undefined }),
+    () => buildPerson({ ...fields, nationality: undefined }),
     /field nationality must be an observed registry field/,
   );
   assert.throws(
-    () => buildRegistryPersonRecord({
+    () => buildPerson({
       ...fields,
       nationality: absentField("countryOfResidence", "NOT_SUPPORTED",
         fixtureProvenance("countryOfResidence")),
@@ -316,7 +329,7 @@ test("AI99 #3a slice4: a representative with a missing or foreign field is rejec
     /field nationality carries provenance for another field/,
   );
   assert.throws(
-    () => buildRegistryPersonRecord({ ...fields, fullName: { status: "VERIFIED_VALUE" } }),
+    () => buildPerson({ ...fields, fullName: { status: "VERIFIED_VALUE" } }),
     /must be an observed registry field/,
   );
 });
@@ -405,12 +418,16 @@ test("AI99 #3a slice4: the record observedAt and member observedAt stay consiste
 /** The fourteen declared fields of a representative, without the derived members. */
 function personFields(representative) {
   const fields = { ...representative };
-  delete fields.personVersion;
-  delete fields.evidenceDigest;
-  delete fields.sourceJurisdiction;
-  delete fields.sourceRegisterCode;
+  for (const derived of [
+    "personVersion", "evidenceDigest", "organizationRegistryKey",
+    "sourceJurisdiction", "sourceRegisterCode", "sourceChannel",
+  ]) delete fields[derived];
   return fields;
 }
+
+/** The person builder, for the EE fixture organization unless told otherwise. */
+const buildPerson = (fields, organization = EE_IDENTITY) =>
+  buildRegistryPersonRecord({ organization, fields });
 
 test("AI99 #3a P1-04: a person record requires one consistent source register", () => {
   const representative = fixtureRepresentative();
@@ -444,28 +461,28 @@ test("AI99 #3a P1-04: a person record requires one consistent source register", 
     // An UNAVAILABLE observation needs no serializer, so one shape of injected
     // field covers all fourteen slots whatever their value type.
     assert.throws(
-      () => buildRegistryPersonRecord({
+      () => buildPerson({
         ...fields,
         [name]: absentField(name, "UNAVAILABLE", otherRegister(name)),
       }),
-      /observed from a different register than the record/,
+      /observed from a different register, jurisdiction or channel/,
       `${name} from another register must be rejected`,
     );
   }
   // And with a real verified value on a string field, so the rejection is not
   // an artefact of the absent status.
   assert.throws(
-    () => buildRegistryPersonRecord({
+    () => buildPerson({
       ...fields,
       fullName: verifiedValue("fullName", "Fixture Esindaja", serializeText,
         otherRegister("fullName")),
     }),
-    /observed from a different register than the record/,
+    /observed from a different register, jurisdiction or channel/,
   );
   // A WITHHELD field from another register, with its own restriction, is also
   // refused: a valid restriction does not make foreign provenance admissible.
   assert.throws(
-    () => buildRegistryPersonRecord({
+    () => buildPerson({
       ...fields,
       nationalIdentityCode: absentField("nationalIdentityCode", "WITHHELD",
         fixtureProvenance("nationalIdentityCode", {
@@ -473,35 +490,36 @@ test("AI99 #3a P1-04: a person record requires one consistent source register", 
           channel: "REGISTRY_REST", restriction: FIXTURE_RESTRICTION,
         })),
     }),
-    /observed from a different register than the record/,
+    /observed from a different register, jurisdiction or channel/,
   );
 
   // Cross-jurisdiction injection within the US: a California record with one
   // New York field. Both sides are individually valid, which is precisely why
   // the per-field check alone could not catch it.
   const caFields = personFields(fixtureStateRepresentative("CA"));
+  const caIdentity = fixtureStateIdentity("CA");
   assert.throws(
-    () => buildRegistryPersonRecord({
+    () => buildPerson({
       ...caFields,
       registeredRoleCode: verifiedValue(
         "registeredRoleCode", "MANAGER", serializeText, otherState("registeredRoleCode"),
       ),
-    }),
-    /observed from a different register than the record/,
+    }, caIdentity),
+    /observed from a different register, jurisdiction or channel/,
   );
   // The consistent California record is accepted.
-  assert.ok(buildRegistryPersonRecord(caFields));
+  assert.ok(buildPerson(caFields, caIdentity));
 
   // Provenance is never inferred: a field whose provenance is missing or not a
   // field observation at all is refused rather than defaulted.
   for (const broken of [undefined, null, {}, "VERIFIED_VALUE", { status: "VERIFIED_VALUE" }]) {
     assert.throws(
-      () => buildRegistryPersonRecord({ ...fields, nationality: broken }),
+      () => buildPerson({ ...fields, nationality: broken }),
       /must be an observed registry field/,
     );
   }
   assert.throws(
-    () => buildRegistryPersonRecord({
+    () => buildPerson({
       ...fields,
       nationality: verifiedValue("countryOfResidence", "EE", serializeText,
         fixtureProvenance("countryOfResidence")),
@@ -549,7 +567,7 @@ test("AI99 #3a P1-05: a person builder rejects every tampered field", () => {
     ["fullName", tamperedDigest],
   ]) {
     assert.throws(
-      () => buildRegistryPersonRecord({ ...fields, [name]: field }),
+      () => buildPerson({ ...fields, [name]: field }),
       /does not cover its own value, status and provenance/,
       `a tampered ${name} must be rejected`,
     );
@@ -559,7 +577,7 @@ test("AI99 #3a P1-05: a person builder rejects every tampered field", () => {
 
   // A complex value object is covered the same way as a string.
   assert.throws(
-    () => buildRegistryPersonRecord({
+    () => buildPerson({
       ...fields,
       representationRights: {
         ...fields.representationRights,
@@ -660,5 +678,234 @@ test("AI99 #3a P1-05: the record builder validates every member's own digest", (
       }),
     }),
     /does not cover its own value, status and provenance|failed its own evidence verification/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Revision 3 P1-02 — one access channel across all fourteen person fields
+// ---------------------------------------------------------------------------
+
+test("AI99 #3a R3-P1-02: a mixed access-channel person record is rejected", () => {
+  const fields = personFields(fixtureRepresentative());
+  const names = Object.keys(fields);
+  assert.equal(names.length, 14);
+
+  // The SAME register and jurisdiction throughout, one field observed through a
+  // different channel. Register and jurisdiction agreement was already checked;
+  // the channel was not, so this record previously presented one provenance for
+  // evidence collected under two different source-access conditions.
+  const otherChannel = key => fixtureProvenance(key, { channel: "REGISTRY_REST" });
+  for (const name of names) {
+    assert.throws(
+      () => buildPerson({
+        ...fields,
+        [name]: absentField(name, "UNAVAILABLE", otherChannel(name)),
+      }),
+      /observed from a different register, jurisdiction or channel/,
+      `${name} from another channel must be rejected`,
+    );
+  }
+  // With a real verified value too, so the rejection is not an artefact of the
+  // absent status.
+  assert.throws(
+    () => buildPerson({
+      ...fields,
+      fullName: verifiedValue("fullName", "Fixture Esindaja", serializeText,
+        otherChannel("fullName")),
+    }),
+    /observed from a different register, jurisdiction or channel/,
+  );
+
+  // Each channel on its own is a valid record, kept as its own observation.
+  for (const channel of ["OPEN_DATA_BULK", "REGISTRY_REST", "REGISTRY_SOAP", "MANUAL_PORTAL_ONLY"]) {
+    const person = fixtureRepresentative({ channel });
+    assert.equal(person.sourceChannel, channel);
+    assert.ok(verifyRegistryPersonRecord(person));
+  }
+  // Two channels are two different records, never one merged claim.
+  assert.notEqual(
+    fixtureRepresentative({ channel: "REGISTRY_REST" }).evidenceDigest,
+    fixtureRepresentative({ channel: "OPEN_DATA_BULK" }).evidenceDigest,
+  );
+  // A record whose own summary disagrees with its fields does not verify.
+  const bulk = fixtureRepresentative();
+  assert.equal(verifyRegistryPersonRecord({ ...bulk, sourceChannel: "REGISTRY_REST" }), false);
+  assert.equal(verifyRegistryPersonRecord({ ...bulk, sourceChannel: undefined }), false);
+});
+
+// ---------------------------------------------------------------------------
+// Revision 3 P1-04 — a nested person belongs to its parent organization
+// ---------------------------------------------------------------------------
+
+test("AI99 #3a R3-P1-04: a valid person cannot be injected into another organization", () => {
+  // Same register, different organization. Every field verifies, the person's
+  // own digest verifies, and the record's register and channel match: the only
+  // thing wrong is which organization the person was observed for, which is
+  // exactly what a person record carried nothing about before.
+  const sameRegisterOther = fixtureRepresentative({ organization: EE_OTHER_IDENTITY });
+  assert.ok(verifyRegistryPersonRecord(sameRegisterOther));
+  assert.notEqual(
+    sameRegisterOther.organizationRegistryKey,
+    organizationRegistryKey(EE_IDENTITY),
+  );
+  assert.equal(sameRegisterOther.sourceRegisterCode, "EE_ARIREGISTER");
+  assert.throws(
+    () => fixtureRecord({ representatives: [sameRegisterOther] }),
+    /belongs to another organization/,
+  );
+
+  // Another register entirely. The organization key differs first, because a
+  // builder-produced person always agrees with its own identity's register;
+  // the register and jurisdiction checks behind it are defence in depth for a
+  // person record that never went through the builder.
+  const otherRegister = fixtureStateRepresentative("CA");
+  assert.ok(verifyRegistryPersonRecord(otherRegister));
+  assert.throws(
+    () => fixtureRecord({ representatives: [otherRegister] }),
+    /belongs to another organization/,
+  );
+
+  // A person observed through a different channel than the person list.
+  const otherChannel = fixtureRepresentative({ channel: "REGISTRY_REST" });
+  assert.equal(otherChannel.organizationRegistryKey, organizationRegistryKey(EE_IDENTITY));
+  assert.throws(
+    () => fixtureRecord({ representatives: [otherChannel], channel: "OPEN_DATA_BULK" }),
+    /observed through a different channel/,
+  );
+
+  // Re-labelling another organization's person with THIS organization's key is
+  // the obvious way around the check, and it does not work: the key is part of
+  // the person's own digest preimage, so the record no longer verifies.
+  const legitimate = fixtureRepresentative();
+  assert.throws(
+    () => fixtureRecord({
+      representatives: [{
+        ...sameRegisterOther,
+        organizationRegistryKey: organizationRegistryKey(EE_IDENTITY),
+      }],
+    }),
+    /failed its own evidence verification/,
+  );
+  // And recomputing nothing else, a person whose own fields were edited after
+  // the builder ran is refused before the organization question is asked.
+  assert.throws(
+    () => fixtureRecord({
+      representatives: [{ ...legitimate, sourceChannel: "REGISTRY_REST" }],
+    }),
+    /failed its own evidence verification/,
+  );
+
+  // The organization's own people are accepted, and a second organization's
+  // record accepts its own.
+  assert.ok(fixtureRecord({ representatives: [legitimate] }));
+  assert.ok(fixtureRecord({ identity: EE_OTHER_IDENTITY }));
+  assert.equal(
+    currentItemsOr(fixtureRecord({ identity: EE_OTHER_IDENTITY }).registeredPersons, null).length,
+    1,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Revision 3 P2-01 — retained observations are verified, not merely retained
+// ---------------------------------------------------------------------------
+
+/** A record's builder input: every member except the three derived ones. */
+function recordInput(record) {
+  const input = { ...record };
+  for (const derived of ["recordVersion", "organizationRegistryKey", "recordDigest"]) {
+    delete input[derived];
+  }
+  return input;
+}
+
+test("AI99 #3a R3-P2-01: a tampered historical observation fails integrity validation", () => {
+  // A real refresh: today's retrieval failed, so last week's value is retained
+  // in `lastKnownValue` and the superseded observation sits in `history`.
+  const first = fixtureRecord();
+  const failed = fixtureRecord({
+    observedAt: LATER,
+    absent: { organizationName: "UNAVAILABLE", registeredPersons: "UNAVAILABLE" },
+  });
+  const merged = refreshNormalizedRegistryRecord(first, failed);
+  assert.equal(merged.organizationName.history.length, 1);
+  assert.equal(lastKnownValueOr(merged.organizationName, null), "Fixture Organization OÜ");
+  // The merged record is itself valid: append-only semantics are preserved and
+  // nothing retained was dropped or rewritten.
+  assert.ok(buildNormalizedRegistryRecord(recordInput(merged)));
+
+  const input = recordInput(merged);
+  const envelope = input.organizationName;
+
+  // A superseded observation whose value was edited after the fact. Only
+  // `current` was ever checked, so this verified exactly like a sound one — and
+  // `history` is read as evidence.
+  assert.throws(
+    () => buildNormalizedRegistryRecord({
+      ...input,
+      organizationName: {
+        ...envelope,
+        history: [{ ...envelope.history[0], value: "Tampered Fixture OÜ" }],
+      },
+    }),
+    /\(history\[0\]\) carries an evidence digest that does not cover/,
+  );
+  // The same for the retained last-known value, which `lastKnownValueOr` hands
+  // straight to a caller.
+  assert.throws(
+    () => buildNormalizedRegistryRecord({
+      ...input,
+      organizationName: {
+        ...envelope,
+        lastKnownValue: { ...envelope.lastKnownValue, value: "Tampered Fixture OÜ" },
+      },
+    }),
+    /\(lastKnownValue\) carries an evidence digest that does not cover/,
+  );
+  // A retained observation filed under another field's key is not this field's
+  // evidence, whatever its own digest says.
+  assert.throws
+    (() => buildNormalizedRegistryRecord({
+      ...input,
+      organizationName: {
+        ...envelope,
+        history: [
+          absentField("vatIdentifier", "UNAVAILABLE", fixtureProvenance("vatIdentifier")),
+        ],
+      },
+    }),
+    /\(history\[0\]\) is not a well-formed observed registry field/,
+  );
+  // A retained collection observation is covered the same way, including the
+  // people inside it: a person from another organization cannot be hidden in
+  // the history of a record that currently answers nothing.
+  const persons = input.registeredPersons;
+  assert.throws(
+    () => buildNormalizedRegistryRecord({
+      ...input,
+      registeredPersons: {
+        ...persons,
+        lastAnswered: {
+          ...persons.lastAnswered,
+          items: [fixtureRepresentative({ organization: EE_OTHER_IDENTITY })],
+        },
+      },
+    }),
+    /carries an evidence digest that does not cover|belongs to another organization/,
+  );
+
+  // The refresh path validates the MERGED record too, so a tampered observation
+  // cannot enter history by going around the builder.
+  assert.throws(
+    () => refreshNormalizedRegistryRecord(
+      {
+        ...first,
+        organizationName: {
+          ...first.organizationName,
+          current: { ...first.organizationName.current, value: "Tampered Fixture OÜ" },
+        },
+      },
+      failed,
+    ),
+    /carries an evidence digest that does not cover/,
   );
 });

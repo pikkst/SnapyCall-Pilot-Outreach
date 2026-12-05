@@ -29,20 +29,22 @@ import {
   type FieldIntegrityFailure,
   type FieldStatus,
   type RegistryAccessChannel,
-  type RegistryCollection,
   type RegistryField,
   type ValueSerializer,
-  collectionIntegrityFailure,
   fieldIntegrityFailure,
   isRegistryAccessChannel,
 } from "./registry-field.ts";
 import {
+  type ObservationIntegrityFailure,
   type ObservedCollection,
   type ObservedField,
   observedCollectionDigest,
+  observedCollectionIntegrityFailure,
   observedFieldDigest,
+  observedFieldIntegrityFailure,
   refreshObservedCollection,
   refreshObservedField,
+  retainedCollectionObservations,
 } from "./registry-observation.ts";
 import type { NormalizedRegistryIdentifier } from "./registry-identity.ts";
 import { organizationRegistryKey } from "./registry-identity.ts";
@@ -149,16 +151,36 @@ export const serializeNameElements = (value: PersonNameElements): string =>
 export interface RegistryPersonRecord {
   readonly personVersion: typeof REGISTRY_PERSON_VERSION;
   /**
-   * The one register every field on this record was observed from, derived from
-   * the fields themselves and never accepted from a caller.
+   * The organization this person was observed IN CONNECTION WITH, derived from
+   * the identity the record was built for and never accepted as a bare key.
+   *
+   * A person record carried no organization at all before, so nothing in it
+   * said which organization's register entry it came from: a structurally valid
+   * person from one organization could be filed on another organization's
+   * record and would verify, because its own digest covered only its own
+   * fields. The parent-record builder now refuses a person whose key is not its
+   * own, which is what makes cross-organization injection detectable rather
+   * than merely unlikely.
+   */
+  readonly organizationRegistryKey: string;
+  /**
+   * The one register and access channel every field on this record was observed
+   * from, derived from the fields themselves and never accepted from a caller.
    *
    * It exists because a person record is the unit that the role contracts
    * interpret, and interpreting it requires knowing whose vocabulary applies.
-   * Without these two members a consumer had to pick one field's provenance and
+   * Without these members a consumer had to pick one field's provenance and
    * hope the rest agreed, and nothing checked that they did.
+   *
+   * The channel is part of that agreement: an open-data bulk extract and a REST
+   * reply are different source-access conditions, published under different
+   * terms and completeness, and a record assembled from both would present one
+   * provenance for evidence that has two. Observations from separate channels
+   * stay separate records.
    */
   readonly sourceJurisdiction: string;
   readonly sourceRegisterCode: string;
+  readonly sourceChannel: RegistryAccessChannel;
   readonly fullName: RegistryField<string>;
   readonly nameElements: RegistryField<PersonNameElements>;
   /** Verbatim registered role. Never rewritten, never mapped away. */
@@ -247,103 +269,223 @@ const integrityReason = (failure: FieldIntegrityFailure): string =>
       ? "carries a value that cannot be canonicalized"
       : "is not a well-formed observed registry field";
 
+/** The one register, jurisdiction and channel a person record's fields agree on. */
+interface PersonRecordSource {
+  readonly jurisdiction: string;
+  readonly registerCode: string;
+  readonly channel: RegistryAccessChannel;
+}
+
+/**
+ * The single source every one of the fourteen fields was observed from, or a
+ * named disagreement.
+ *
+ * Jurisdiction, register and channel are all part of one answer because they
+ * describe one retrieval: a record whose fields disagree on any of the three
+ * was assembled from more than one observation of more than one source, and no
+ * single provenance describes it.
+ */
+type PersonSourceResult =
+  | { readonly ok: true; readonly source: PersonRecordSource }
+  | {
+      readonly ok: false;
+      /** The field the disagreement was found at, or null for the record-wide rule. */
+      readonly field: RegistryPersonFieldName | null;
+      readonly reason:
+        | "FIELD_NOT_OBSERVED"
+        | "FIELD_KEY_MISMATCH"
+        | "SOURCE_DISAGREEMENT"
+        /** The agreed register does not issue identities for the agreed jurisdiction. */
+        | "SOURCE_NOT_ISSUABLE";
+    };
+
+/**
+ * Derive the one source the fourteen fields agree on, without computing a
+ * digest. Shared by the builder and the verifier so the invariant has exactly
+ * one implementation.
+ */
+function personRecordSource(
+  fields: Record<string, RegistryField<unknown>>,
+): PersonSourceResult {
+  let source: PersonRecordSource | null = null;
+  for (const name of PERSON_FIELD_ORDER) {
+    const field = fields[name];
+    if (!field || typeof field.status !== "string" || !field.provenance) {
+      return Object.freeze({ ok: false as const, field: name, reason: "FIELD_NOT_OBSERVED" as const });
+    }
+    if (field.provenance.fieldKey !== name) {
+      return Object.freeze({ ok: false as const, field: name, reason: "FIELD_KEY_MISMATCH" as const });
+    }
+    const { jurisdiction, registerCode, channel } = field.provenance;
+    if (source === null) {
+      source = Object.freeze({ jurisdiction, registerCode, channel });
+    } else if (jurisdiction !== source.jurisdiction || registerCode !== source.registerCode ||
+               channel !== source.channel) {
+      return Object.freeze({ ok: false as const, field: name, reason: "SOURCE_DISAGREEMENT" as const });
+    }
+  }
+  if (source === null || !isRegistryAccessChannel(source.channel) ||
+      !registerMatchesJurisdiction(source.registerCode, source.jurisdiction)) {
+    return Object.freeze({
+      ok: false as const,
+      field: null,
+      reason: "SOURCE_NOT_ISSUABLE" as const,
+    });
+  }
+  return Object.freeze({ ok: true as const, source });
+}
+
+function personEvidenceDigest(
+  organizationRegistryKey: string,
+  source: PersonRecordSource,
+  parts: readonly (string | null)[],
+): string {
+  return canonicalDigest(REGISTRY_PERSON_DIGEST_DOMAIN, [
+    REGISTRY_PERSON_VERSION,
+    organizationRegistryKey,
+    source.jurisdiction,
+    source.registerCode,
+    source.channel,
+    ...parts,
+  ]);
+}
+
+export interface RegistryPersonRecordInput {
+  /**
+   * The organization the register listed this person for. The record is keyed
+   * by the DERIVED key, so a caller cannot file a person under a key that does
+   * not belong to the identity it names.
+   */
+  readonly organization: NormalizedRegistryIdentifier;
+  readonly fields: RegistryPersonFields;
+}
+
 /**
  * Build a representative record. Every field must be supplied explicitly, in a
  * declared status: there is no default, because a defaulted field would be an
  * unobserved claim. The digest covers all fourteen, in a fixed order, together
- * with the single register they were all observed from.
+ * with the organization they were observed for and the single register,
+ * jurisdiction and channel they were all observed from.
  *
- * Three checks run per field, and each closes a distinct way an unsound record
- * could previously be assembled:
+ * Four checks run, and each closes a distinct way an unsound record could
+ * previously be assembled:
  *
  *   1. The field key must match the slot. (Unchanged.)
  *   2. The stored evidence digest must actually cover the field's value, status
  *      and provenance. Previously any 64-hex string was accepted, so a field
  *      whose value had been replaced after construction, or whose status or
  *      restriction had been edited, was indistinguishable from a sound one.
- *   3. Every field must come from ONE register. Previously the fourteen fields
- *      were checked only for their own key, so a record could mix a California
- *      name with a New York role and a third register's dates, and the role
- *      contracts would then interpret the whole thing in whichever register's
- *      vocabulary the capability happened to name.
+ *   3. Every field must come from ONE register, jurisdiction AND access
+ *      channel. Register and jurisdiction were already checked; the channel was
+ *      not, so a record could carry an open-data name beside a REST role and
+ *      present a single provenance for evidence collected under two different
+ *      source-access conditions.
+ *   4. The organization identity must own the register the fields came from,
+ *      and the record is keyed by the DERIVED organization key. A person record
+ *      carried no organization before, so nothing in it distinguished one
+ *      organization's officer from another's.
  */
 export function buildRegistryPersonRecord(
-  fields: RegistryPersonFields,
+  input: RegistryPersonRecordInput,
 ): RegistryPersonRecord {
+  const organization = input?.organization;
+  const fields = input?.fields;
+  if (!organization || typeof organization !== "object" || !fields || typeof fields !== "object") {
+    throw new TypeError("A representative record requires an organization identity and its fields");
+  }
+  // Throws for an identity that is incomplete, for a register that issues no
+  // identities, and for a register paired with a jurisdiction it does not issue
+  // for. The key is derived here and never accepted as a string.
+  const key = organizationRegistryKey(organization);
+
+  const typed = fields as unknown as Record<string, RegistryField<unknown>>;
+  const derived = personRecordSource(typed);
+  if (!derived.ok) {
+    if (derived.reason === "FIELD_NOT_OBSERVED") {
+      throw new TypeError(
+        `Representative field ${derived.field} must be an observed registry field`,
+      );
+    }
+    if (derived.reason === "FIELD_KEY_MISMATCH") {
+      throw new TypeError(
+        `Representative field ${derived.field} carries provenance for another field`,
+      );
+    }
+    if (derived.reason === "SOURCE_NOT_ISSUABLE") {
+      throw new TypeError(
+        "A representative record requires one register that issues identities for its jurisdiction",
+      );
+    }
+    throw new TypeError(
+      `Representative field ${derived.field} was observed from a different register, ` +
+      "jurisdiction or channel than the record",
+    );
+  }
+  const source = derived.source;
+  if (source.jurisdiction !== organization.jurisdiction ||
+      source.registerCode !== organization.registerCode) {
+    // The fields were observed from a register other than the one the
+    // organization is identified in, so this person is not this organization's
+    // register entry however well each field verifies on its own.
+    throw new TypeError(
+      "A representative record was observed from a different register than its organization",
+    );
+  }
+
   const parts: (string | null)[] = [];
-  let sourceJurisdiction: string | null = null;
-  let sourceRegisterCode: string | null = null;
   for (const name of PERSON_FIELD_ORDER) {
-    const field = (fields as Record<string, RegistryField<unknown>>)[name];
-    if (!field || typeof field.status !== "string" || !field.provenance) {
-      throw new TypeError(`Representative field ${name} must be an observed registry field`);
-    }
-    if (field.provenance.fieldKey !== name) {
-      throw new TypeError(`Representative field ${name} carries provenance for another field`);
-    }
+    const field = typed[name]!;
     const failure = fieldIntegrityFailure(field, PERSON_FIELD_SERIALIZERS[name]);
     if (failure !== null) {
       throw new TypeError(`Representative field ${name} ${integrityReason(failure)}`);
     }
-    if (sourceJurisdiction === null) {
-      sourceJurisdiction = field.provenance.jurisdiction;
-      sourceRegisterCode = field.provenance.registerCode;
-    } else if (field.provenance.jurisdiction !== sourceJurisdiction ||
-               field.provenance.registerCode !== sourceRegisterCode) {
-      throw new TypeError(
-        `Representative field ${name} was observed from a different register than the record`,
-      );
-    }
     parts.push(field.status, field.provenance.evidenceDigest);
   }
-  if (sourceJurisdiction === null || sourceRegisterCode === null ||
-      !registerMatchesJurisdiction(sourceRegisterCode, sourceJurisdiction)) {
-    throw new TypeError("A representative record requires one consistent source register");
-  }
-  const evidenceDigest = canonicalDigest(REGISTRY_PERSON_DIGEST_DOMAIN, [
-    REGISTRY_PERSON_VERSION,
-    sourceJurisdiction,
-    sourceRegisterCode,
-    ...parts,
-  ]);
+
   return Object.freeze({
     personVersion: REGISTRY_PERSON_VERSION,
-    sourceJurisdiction,
-    sourceRegisterCode,
+    organizationRegistryKey: key,
+    sourceJurisdiction: source.jurisdiction,
+    sourceRegisterCode: source.registerCode,
+    sourceChannel: source.channel,
     ...fields,
-    evidenceDigest,
+    evidenceDigest: personEvidenceDigest(key, source, parts),
   }) as RegistryPersonRecord;
 }
 
 /**
  * Re-verify a person record that was built elsewhere: every field's digest, the
- * one-register rule, and the record digest over all of it.
+ * one-source rule, the organization key it is filed under, and the record
+ * digest over all of it.
  *
  * `buildRegistryPersonRecord` enforces this at construction, but a record that
  * arrives as data — from a collection item, a test, or any caller that
- * assembled the object literally — has never been through it.
+ * assembled the object literally — has never been through it. It is also the
+ * check that catches a record mutated AFTER construction, which is why the role
+ * contracts run it before interpreting anything a record claims.
  */
 export function verifyRegistryPersonRecord(person: RegistryPersonRecord): boolean {
   if (!person || person.personVersion !== REGISTRY_PERSON_VERSION) return false;
-  if (!isSha256Hex(person.evidenceDigest)) return false;
-  const parts: (string | null)[] = [];
-  for (const name of PERSON_FIELD_ORDER) {
-    const field = (person as unknown as Record<string, RegistryField<unknown>>)[name];
-    if (!field?.provenance || field.provenance.fieldKey !== name) return false;
-    if (fieldIntegrityFailure(field, PERSON_FIELD_SERIALIZERS[name]) !== null) return false;
-    if (field.provenance.jurisdiction !== person.sourceJurisdiction ||
-        field.provenance.registerCode !== person.sourceRegisterCode) return false;
-    parts.push(field.status, field.provenance.evidenceDigest);
-  }
-  if (!registerMatchesJurisdiction(person.sourceRegisterCode, person.sourceJurisdiction)) {
+  if (!isSha256Hex(person.evidenceDigest) || !isSha256Hex(person.organizationRegistryKey)) {
     return false;
   }
-  return canonicalDigest(REGISTRY_PERSON_DIGEST_DOMAIN, [
-    REGISTRY_PERSON_VERSION,
-    person.sourceJurisdiction,
-    person.sourceRegisterCode,
-    ...parts,
-  ]) === person.evidenceDigest;
+  const derived = personRecordSource(person as unknown as Record<string, RegistryField<unknown>>);
+  if (!derived.ok) return false;
+  const source = derived.source;
+  if (source.jurisdiction !== person.sourceJurisdiction ||
+      source.registerCode !== person.sourceRegisterCode ||
+      source.channel !== person.sourceChannel) {
+    // The record's own summary of its provenance disagrees with its fields.
+    return false;
+  }
+  const parts: (string | null)[] = [];
+  for (const name of PERSON_FIELD_ORDER) {
+    const field = (person as unknown as Record<string, RegistryField<unknown>>)[name]!;
+    if (fieldIntegrityFailure(field, PERSON_FIELD_SERIALIZERS[name]) !== null) return false;
+    parts.push(field.status, field.provenance.evidenceDigest);
+  }
+  return personEvidenceDigest(person.organizationRegistryKey, source, parts) ===
+    person.evidenceDigest;
 }
 
 export const serializeRegistryPerson = (value: RegistryPersonRecord): string =>
@@ -422,6 +564,99 @@ const RECORD_COLLECTION_SERIALIZERS: Readonly<Record<RecordCollectionName, Value
     activityClassification: erased(serializeActivityCode),
     registeredPersons: erased(serializeRegistryPerson),
   });
+
+/** `history[2]`, or just `current`, for an integrity failure message. */
+const slotLabel = (failure: ObservationIntegrityFailure): string =>
+  failure.index === null ? failure.slot : `${failure.slot}[${failure.index}]`;
+
+/** The members every record evidence check runs over, build or refresh. */
+type RecordEvidence = {
+  readonly [K in RecordFieldName]: ObservedField<unknown>;
+} & {
+  readonly [K in RecordCollectionName]: ObservedCollection<unknown>;
+} & {
+  readonly identity: NormalizedRegistryIdentifier;
+  readonly organizationRegistryKey: string;
+};
+
+/**
+ * Every retained observation on the record must verify, and every registered
+ * person must belong to THIS organization.
+ *
+ * Two gaps are closed here.
+ *
+ * R3-P2-01, history: only `current` was ever checked. `lastKnownValue`,
+ * `lastAnswered` and `history` are read as evidence through
+ * `lastKnownValueOr` / `lastAnsweredItemsOr`, and a retained observation whose
+ * value had been edited after the fact verified exactly like a sound one. The
+ * append-only semantics are untouched: nothing is dropped or rewritten, and a
+ * failed refresh still retains everything it held. An invalid retained
+ * observation now makes the record refuse to build instead of being trusted.
+ *
+ * R3-P1-04, nested people: a registered person is itself an evidence record, and
+ * the collection fold covers only each person's own digest claim. Verifying
+ * that claim says the person is internally sound; it does not say the person is
+ * this organization's. A structurally valid officer of another organization —
+ * or of another register entirely — was admissible merely because its own
+ * digest verified. Four facts are now required of every person, in every
+ * retained observation: the organization key, the jurisdiction, the register,
+ * and the access channel of the observation that carries them.
+ */
+function assertRecordEvidence(record: RecordEvidence): void {
+  const identity = record.identity;
+  for (const name of RECORD_FIELD_NAMES) {
+    const failure = observedFieldIntegrityFailure(
+      record[name] as ObservedField<unknown>, RECORD_FIELD_SERIALIZERS[name],
+    );
+    if (failure !== null) {
+      throw new TypeError(
+        `Record field ${name} (${slotLabel(failure)}) ${integrityReason(failure.failure)}`,
+      );
+    }
+  }
+  for (const name of RECORD_COLLECTION_NAMES) {
+    const failure = observedCollectionIntegrityFailure(
+      record[name] as ObservedCollection<unknown>, RECORD_COLLECTION_SERIALIZERS[name],
+    );
+    if (failure !== null) {
+      throw new TypeError(
+        `Record collection ${name} (${slotLabel(failure)}) ${integrityReason(failure.failure)}`,
+      );
+    }
+  }
+
+  const persons = record.registeredPersons as ObservedCollection<RegistryPersonRecord>;
+  for (const [slot, index, observation] of retainedCollectionObservations(persons)) {
+    if (observation.status !== "VERIFIED_VALUE") continue;
+    const where = slotLabel({ slot, index, failure: "FIELD_MALFORMED" });
+    for (const person of observation.items) {
+      if (!verifyRegistryPersonRecord(person)) {
+        throw new TypeError(
+          `A registered person record (${where}) failed its own evidence verification`,
+        );
+      }
+      if (person.organizationRegistryKey !== record.organizationRegistryKey) {
+        // Same register or another one: either way this person was observed for
+        // a different organization, and its own digest cannot say otherwise.
+        throw new TypeError(
+          `A registered person record (${where}) belongs to another organization`,
+        );
+      }
+      if (person.sourceJurisdiction !== identity.jurisdiction ||
+          person.sourceRegisterCode !== identity.registerCode) {
+        throw new TypeError(
+          `A registered person record (${where}) was observed from a different register`,
+        );
+      }
+      if (person.sourceChannel !== observation.provenance.channel) {
+        // The person list was read through one channel; this person was not.
+        throw new TypeError(
+          `A registered person record (${where}) was observed through a different channel`,
+        );
+      }
+    }
+  }
+}
 
 export const REGISTRY_RECORD_DIGEST_DOMAIN = "b2b.registry.record";
 
@@ -532,40 +767,18 @@ export function buildNormalizedRegistryRecord(
     }
   }
 
-  // Every member's stored evidence digest must actually cover its own current
+  // Every retained observation's stored evidence digest must actually cover the
   // observation. Without this the record digest is a digest OF digests that
   // nothing had checked: tampering with a member's value left the member's
-  // digest, and so the whole record digest, still self-consistent.
-  for (const name of RECORD_FIELD_NAMES) {
-    const envelope = input[name] as ObservedField<unknown>;
-    const failure = fieldIntegrityFailure(envelope.current, RECORD_FIELD_SERIALIZERS[name]);
-    if (failure !== null) {
-      throw new TypeError(`Record field ${name} ${integrityReason(failure)}`);
-    }
-  }
-  for (const name of RECORD_COLLECTION_NAMES) {
-    const envelope = input[name] as ObservedCollection<unknown>;
-    const failure = collectionIntegrityFailure(
-      envelope.current as RegistryCollection<unknown>,
-      RECORD_COLLECTION_SERIALIZERS[name],
-    );
-    if (failure !== null) {
-      throw new TypeError(`Record collection ${name} ${integrityReason(failure)}`);
-    }
-  }
-
-  // A registered person is itself an evidence record, and the collection fold
-  // only covers each person's own digest claim. Re-verify the fourteen fields
-  // behind that claim, so a person object assembled literally — bypassing
-  // `buildRegistryPersonRecord` — cannot be filed on an organization record.
-  const persons = (input.registeredPersons as ObservedCollection<RegistryPersonRecord>).current;
-  if (persons.status === "VERIFIED_VALUE") {
-    for (const person of persons.items) {
-      if (!verifyRegistryPersonRecord(person)) {
-        throw new TypeError("A registered person record failed its own evidence verification");
-      }
-    }
-  }
+  // digest, and so the whole record digest, still self-consistent. Every
+  // registered person must also belong to this organization, in every retained
+  // observation — see `assertRecordEvidence`.
+  assertRecordEvidence({
+    ...Object.fromEntries(RECORD_FIELD_NAMES.map(name => [name, input[name]])),
+    ...Object.fromEntries(RECORD_COLLECTION_NAMES.map(name => [name, input[name]])),
+    identity,
+    organizationRegistryKey: key,
+  } as RecordEvidence);
 
   const draft = {
     recordVersion: REGISTRY_RECORD_VERSION,
@@ -621,6 +834,12 @@ export function refreshNormalizedRegistryRecord(
     ])),
     retrieval: next.retrieval,
   } as Omit<NormalizedRegistryRecord, "recordDigest">;
+  // The merge is where history grows, so it is where a retained observation
+  // first becomes something a later reader may trust. Validate the MERGED
+  // record: the refresh path reaches `registryRecordDigest` without going
+  // through the builder, so without this an unverified observation — or a
+  // person belonging to another organization — could enter history untouched.
+  assertRecordEvidence(merged as unknown as RecordEvidence);
   return Object.freeze({ ...merged, recordDigest: registryRecordDigest(merged) });
 }
 

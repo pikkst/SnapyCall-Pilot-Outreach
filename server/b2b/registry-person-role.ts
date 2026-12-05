@@ -39,7 +39,10 @@
 // This module performs no I/O and holds no state.
 import { canonicalDigest, comparableText } from "./registry-canonical.ts";
 import { type RegistryCapability } from "./registry-capability.ts";
-import { type RegistryPersonRecord } from "./registry-record.ts";
+import {
+  type RegistryPersonRecord,
+  verifyRegistryPersonRecord,
+} from "./registry-record.ts";
 
 export const PERSON_ROLE_VERSION = "b2b-person-role-v1";
 
@@ -139,16 +142,19 @@ export interface SourcePersonRole {
 
 export const PERSON_ROLE_DIGEST_DOMAIN = "b2b.registry.person-role";
 
+export type RoleReadRefusal =
+  | "NO_SOURCE_ROLE_CODE"
+  | "CAPABILITY_UNUSABLE"
+  /** The record was observed from a register other than the capability's. */
+  | "PERSON_FROM_ANOTHER_REGISTER"
+  /** The record was observed through a different access channel. */
+  | "PERSON_FROM_ANOTHER_ACCESS_CHANNEL"
+  /** The record's own fields, provenance or digest do not verify. */
+  | "PERSON_RECORD_UNVERIFIED";
+
 export type RoleReadResult =
   | { readonly ok: true; readonly role: SourcePersonRole }
-  | {
-      readonly ok: false;
-      readonly reason:
-        | "NO_SOURCE_ROLE_CODE"
-        | "CAPABILITY_UNUSABLE"
-        /** The record was observed from a register other than the capability's. */
-        | "PERSON_FROM_ANOTHER_REGISTER";
-    };
+  | { readonly ok: false; readonly reason: RoleReadRefusal };
 
 /**
  * Read the role a register published for one person.
@@ -164,6 +170,16 @@ export type RoleReadResult =
  * passed with another state's capability, was classified in the second state's
  * vocabulary and stamped with its jurisdiction, and the resulting role digest
  * named a register that had never published the role.
+ *
+ * The WHOLE record is verified first, with the record contract's own verifier.
+ * This function is exported and is reachable without the record builder, and it
+ * previously trusted three members of whatever object it was handed: a record
+ * whose `registeredRoleCode` had been replaced after construction, or whose
+ * digest covered different fields, produced a role — and from there legal
+ * representation evidence — with the mutation invisible, because the role
+ * digest folds in the record's own `evidenceDigest` string rather than checking
+ * it. There is deliberately no second verifier here: an unverifiable record is
+ * refused by the one contract that owns the question.
  */
 export function readSourcePersonRole(input: {
   readonly capability: RegistryCapability;
@@ -175,16 +191,25 @@ export function readSourcePersonRole(input: {
       typeof capability.jurisdiction !== "string" || !person) {
     return Object.freeze({ ok: false as const, reason: "CAPABILITY_UNUSABLE" as const });
   }
-  if (typeof person.sourceRegisterCode !== "string" ||
-      typeof person.sourceJurisdiction !== "string") {
-    // A record without a derived source register was not built by
-    // `buildRegistryPersonRecord`, so its fields were never checked for
-    // agreeing on one register at all.
-    return Object.freeze({ ok: false as const, reason: "PERSON_FROM_ANOTHER_REGISTER" as const });
+  if (!verifyRegistryPersonRecord(person)) {
+    // Covers a record that was never built by `buildRegistryPersonRecord` — and
+    // so was never checked for agreeing on one source at all — as well as one
+    // mutated after it was.
+    return Object.freeze({ ok: false as const, reason: "PERSON_RECORD_UNVERIFIED" as const });
   }
   if (person.sourceRegisterCode !== capability.registerCode ||
       person.sourceJurisdiction !== capability.jurisdiction) {
     return Object.freeze({ ok: false as const, reason: "PERSON_FROM_ANOTHER_REGISTER" as const });
+  }
+  if (person.sourceChannel !== capability.channel) {
+    // The capability describes one channel's vocabulary, completeness and
+    // access terms. A record observed through another channel is a different
+    // observation under different conditions, and combining the two would
+    // attribute this channel's guarantees to evidence collected without them.
+    return Object.freeze({
+      ok: false as const,
+      reason: "PERSON_FROM_ANOTHER_ACCESS_CHANNEL" as const,
+    });
   }
   if (person.registeredRoleCode?.status !== "VERIFIED_VALUE") {
     return Object.freeze({ ok: false as const, reason: "NO_SOURCE_ROLE_CODE" as const });

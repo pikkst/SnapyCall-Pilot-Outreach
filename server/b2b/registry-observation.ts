@@ -22,9 +22,13 @@
 // This module performs no I/O and holds no state.
 import { canonicalDigest } from "./registry-canonical.ts";
 import {
+  type FieldIntegrityFailure,
   type RegistryField,
   type RegistryCollection,
   type FieldStatus,
+  type ValueSerializer,
+  collectionIntegrityFailure,
+  fieldIntegrityFailure,
   isFieldStatus as isFieldStatusValue,
   isWellFormedField,
 } from "./registry-field.ts";
@@ -280,4 +284,128 @@ export function observedCollectionDigest<T>(envelope: ObservedCollection<T>): st
     String(envelope.history.length),
     ...envelope.history.map(entry => entry.provenance.evidenceDigest),
   ]);
+}
+
+// ---------------------------------------------------------------------------
+// Retained-observation integrity
+//
+// R3-P2-01: the envelope is append-only, and until now only `current` was ever
+// checked against its own evidence digest. `lastKnownValue` and `history` are
+// read as evidence too — `lastKnownValueOr` and `lastAnsweredItemsOr` exist for
+// exactly that — so a retained observation whose value had been edited after
+// the fact was indistinguishable from a sound one, and the envelope digest
+// covered only the claim string it presented.
+//
+// These helpers apply the SAME integrity check the current observation already
+// gets, to every slot the envelope retains. They change nothing about the
+// append-only semantics: a failed refresh still retains everything it held, and
+// nothing here drops or rewrites a retained observation. They only answer
+// whether a retained observation may be trusted, so a caller can refuse an
+// invalid one instead of reading it.
+// ---------------------------------------------------------------------------
+
+/** Which retained slot an integrity failure was found in. */
+export type ObservationSlot = "current" | "lastKnownValue" | "lastAnswered" | "history";
+
+export interface ObservationIntegrityFailure {
+  readonly slot: ObservationSlot;
+  /** The history position, or null for a single-observation slot. */
+  readonly index: number | null;
+  readonly failure: FieldIntegrityFailure;
+}
+
+const integrityFailure = (
+  slot: ObservationSlot,
+  index: number | null,
+  failure: FieldIntegrityFailure,
+): ObservationIntegrityFailure => Object.freeze({ slot, index, failure });
+
+/** A retained observation filed under another field key is not this field's evidence. */
+const slotKeyMismatch = (
+  fieldKey: string,
+  observation: { readonly provenance?: { readonly fieldKey?: string } } | null,
+): boolean => observation?.provenance?.fieldKey !== fieldKey;
+
+/**
+ * Why any observation this envelope retains fails its own evidence digest, or
+ * null when every one of them holds. The serializer must be the one the field's
+ * values were built with, exactly as for `fieldIntegrityFailure`.
+ */
+export function observedFieldIntegrityFailure<T>(
+  envelope: ObservedField<T>,
+  serialize: ValueSerializer<T>,
+): ObservationIntegrityFailure | null {
+  if (!envelope || envelope.envelopeVersion !== OBSERVED_FIELD_ENVELOPE_VERSION ||
+      typeof envelope.fieldKey !== "string" || !Array.isArray(envelope.history)) {
+    return integrityFailure("current", null, "FIELD_MALFORMED");
+  }
+  const slots: readonly (readonly [ObservationSlot, number | null, RegistryField<T> | null])[] = [
+    ["current", null, envelope.current],
+    ["lastKnownValue", null, envelope.lastKnownValue],
+    ...envelope.history.map((entry, index) =>
+      ["history" as const, index, entry] as const),
+  ];
+  for (const [slot, index, observation] of slots) {
+    // A null lastKnownValue is the ordinary "never observed a value" state.
+    if (observation === null) continue;
+    if (slotKeyMismatch(envelope.fieldKey, observation)) {
+      return integrityFailure(slot, index, "FIELD_MALFORMED");
+    }
+    if (slot === "lastKnownValue" && observation.status !== "VERIFIED_VALUE") {
+      // The slot asserts a value was observed; any other status contradicts it.
+      return integrityFailure(slot, index, "FIELD_MALFORMED");
+    }
+    const failure = fieldIntegrityFailure(observation, serialize);
+    if (failure !== null) return integrityFailure(slot, index, failure);
+  }
+  return null;
+}
+
+/** The collection counterpart. `lastAnswered` replaces `lastKnownValue`. */
+export function observedCollectionIntegrityFailure<T>(
+  envelope: ObservedCollection<T>,
+  serialize: ValueSerializer<T>,
+): ObservationIntegrityFailure | null {
+  if (!envelope || envelope.envelopeVersion !== OBSERVED_FIELD_ENVELOPE_VERSION ||
+      typeof envelope.fieldKey !== "string" || !Array.isArray(envelope.history)) {
+    return integrityFailure("current", null, "FIELD_MALFORMED");
+  }
+  const slots: readonly (readonly [ObservationSlot, number | null, RegistryCollection<T> | null])[] = [
+    ["current", null, envelope.current],
+    ["lastAnswered", null, envelope.lastAnswered],
+    ...envelope.history.map((entry, index) =>
+      ["history" as const, index, entry] as const),
+  ];
+  for (const [slot, index, observation] of slots) {
+    if (observation === null) continue;
+    if (slotKeyMismatch(envelope.fieldKey, observation)) {
+      return integrityFailure(slot, index, "FIELD_MALFORMED");
+    }
+    if (slot === "lastAnswered" && !isAnswered(observation)) {
+      return integrityFailure(slot, index, "FIELD_MALFORMED");
+    }
+    const failure = collectionIntegrityFailure(observation, serialize);
+    if (failure !== null) return integrityFailure(slot, index, failure);
+  }
+  return null;
+}
+
+/**
+ * Every observation this envelope retains, in slot order, so a caller that must
+ * validate the items inside a retained collection can reach them all without
+ * knowing the envelope's internal shape. Order is current, last answered, then
+ * history newest first; `lastAnswered` is skipped when it is the same object as
+ * `current`, which is the usual case for an answered refresh.
+ */
+export function retainedCollectionObservations<T>(
+  envelope: ObservedCollection<T>,
+): readonly (readonly [ObservationSlot, number | null, RegistryCollection<T>])[] {
+  const slots: (readonly [ObservationSlot, number | null, RegistryCollection<T>])[] = [
+    ["current", null, envelope.current],
+  ];
+  if (envelope.lastAnswered !== null && envelope.lastAnswered !== envelope.current) {
+    slots.push(["lastAnswered", null, envelope.lastAnswered]);
+  }
+  envelope.history.forEach((entry, index) => slots.push(["history", index, entry]));
+  return Object.freeze(slots);
 }

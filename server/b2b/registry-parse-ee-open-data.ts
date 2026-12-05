@@ -57,7 +57,10 @@ import {
   type RegistryFieldKey,
   fieldSupport,
 } from "./registry-capability.ts";
-import { normalizeRegistryIdentity } from "./registry-identity.ts";
+import {
+  type NormalizedRegistryIdentifier,
+  normalizeRegistryIdentity,
+} from "./registry-identity.ts";
 import {
   type RegistryPersonRecord,
   type NormalizedRegistryRecord,
@@ -174,9 +177,16 @@ const parseDate = (raw: unknown): string | null => {
   return text !== null && isCanonicalDate(text) ? text : null;
 };
 
-/** One registry-card person row, in the register's documented field names. */
+/**
+ * One registry-card person row, in the register's documented field names.
+ *
+ * The organization identity is required, not optional: a person record is
+ * observed FOR an organization, and the record contract derives the key it is
+ * filed under from this identity rather than accepting one.
+ */
 function parsePersonRow(
   row: unknown,
+  organization: NormalizedRegistryIdentifier,
   capability: RegistryCapability,
   provenanceFor: (fieldKey: string, restricted: boolean) => ProvenanceInput,
 ): RegistryPersonRecord | null {
@@ -216,53 +226,56 @@ function parsePersonRow(
   const rightsObserved = normalRule !== null || specialConditions !== null;
 
   return buildRegistryPersonRecord({
-    fullName: verifiedValue("fullName", fullName, serializeText, provenanceFor("fullName", false)),
-    nameElements: verifiedValue("nameElements", { given, family },
-      serializeNameElements, provenanceFor("nameElements", false)),
-    registeredRoleCode: verifiedValue("registeredRoleCode", roleCode,
-      serializeText, provenanceFor("registeredRoleCode", false)),
-    registeredRoleText: ((): RegistryField<string> => {
-      const text = comparableText(raw.isiku_roll_tekstina, 200);
-      if (!hasKey(raw, "isiku_roll_tekstina")) {
-        return absentField<string>("registeredRoleText", "UNAVAILABLE",
-          provenanceFor("registeredRoleText", false));
-      }
-      return text === null
-        ? absentField<string>("registeredRoleText", "VERIFIED_EMPTY",
-          provenanceFor("registeredRoleText", false))
-        : verifiedValue("registeredRoleText", text, serializeText,
-          provenanceFor("registeredRoleText", false));
-    })(),
-    representationRights: rightsObserved
-      ? verifiedValue("representationRights", {
-          // Verbatim register wording. Never rewritten or summarized.
-          normalRuleText: normalRule,
-          specialConditionsText: specialConditions,
-          // Not structured in this channel: null, which is not "false".
-          soleRepresentation: null,
-          jointRepresentationGroups: null,
-        }, serializeRepresentationRights, provenanceFor("representationRights", false))
-      : absentField("representationRights", "UNAVAILABLE", provenanceFor("representationRights", false)),
-    appointedOn: dateField("appointedOn", "algus_kpv"),
-    terminatedOn: dateField("terminatedOn", "lopp_kpv"),
-    dateOfBirth: absentOrEmpty("dateOfBirth", "synniaeg", supports("representativeDateOfBirth")),
-    nationality: absentOrEmpty("nationality", "kodakondsus", false),
-    countryOfResidence: absentOrEmpty("countryOfResidence", "aadress_riik", false),
-    serviceAddress: absentOrEmpty("serviceAddress", "aadress", false),
-    // Personal identification numbers were removed from the open-data files:
-    // the restriction that imposes it is attached to the observation.
-    nationalIdentityCode: fieldSupport(capability, "representativeNationalIdentityCode") === "NOT_SUPPORTED"
-      ? absentField("nationalIdentityCode", "WITHHELD", provenanceFor("nationalIdentityCode", true))
-      : absentOrEmpty("nationalIdentityCode", "isikukood_registrikood", true),
-    crossCompanyPersonIdentifier: absentOrEmpty(
-      "crossCompanyPersonIdentifier", "isiku_id", supports("crossCompanyPersonIdentifier"),
-    ),
-    // Never read from this channel, whatever a payload might contain: the
-    // capability says the channel has no such field.
-    registryPersonEmail: absentField("registryPersonEmail",
-      fieldSupport(capability, "representativePersonEmail") === "NOT_SUPPORTED"
-        ? "NOT_SUPPORTED" : "UNAVAILABLE",
-      provenanceFor("registryPersonEmail", false)),
+    organization,
+    fields: {
+      fullName: verifiedValue("fullName", fullName, serializeText, provenanceFor("fullName", false)),
+      nameElements: verifiedValue("nameElements", { given, family },
+        serializeNameElements, provenanceFor("nameElements", false)),
+      registeredRoleCode: verifiedValue("registeredRoleCode", roleCode,
+        serializeText, provenanceFor("registeredRoleCode", false)),
+      registeredRoleText: ((): RegistryField<string> => {
+        const text = comparableText(raw.isiku_roll_tekstina, 200);
+        if (!hasKey(raw, "isiku_roll_tekstina")) {
+          return absentField<string>("registeredRoleText", "UNAVAILABLE",
+            provenanceFor("registeredRoleText", false));
+        }
+        return text === null
+          ? absentField<string>("registeredRoleText", "VERIFIED_EMPTY",
+            provenanceFor("registeredRoleText", false))
+          : verifiedValue("registeredRoleText", text, serializeText,
+            provenanceFor("registeredRoleText", false));
+      })(),
+      representationRights: rightsObserved
+        ? verifiedValue("representationRights", {
+            // Verbatim register wording. Never rewritten or summarized.
+            normalRuleText: normalRule,
+            specialConditionsText: specialConditions,
+            // Not structured in this channel: null, which is not "false".
+            soleRepresentation: null,
+            jointRepresentationGroups: null,
+          }, serializeRepresentationRights, provenanceFor("representationRights", false))
+        : absentField("representationRights", "UNAVAILABLE", provenanceFor("representationRights", false)),
+      appointedOn: dateField("appointedOn", "algus_kpv"),
+      terminatedOn: dateField("terminatedOn", "lopp_kpv"),
+      dateOfBirth: absentOrEmpty("dateOfBirth", "synniaeg", supports("representativeDateOfBirth")),
+      nationality: absentOrEmpty("nationality", "kodakondsus", false),
+      countryOfResidence: absentOrEmpty("countryOfResidence", "aadress_riik", false),
+      serviceAddress: absentOrEmpty("serviceAddress", "aadress", false),
+      // Personal identification numbers were removed from the open-data files:
+      // the restriction that imposes it is attached to the observation.
+      nationalIdentityCode: fieldSupport(capability, "representativeNationalIdentityCode") === "NOT_SUPPORTED"
+        ? absentField("nationalIdentityCode", "WITHHELD", provenanceFor("nationalIdentityCode", true))
+        : absentOrEmpty("nationalIdentityCode", "isikukood_registrikood", true),
+      crossCompanyPersonIdentifier: absentOrEmpty(
+        "crossCompanyPersonIdentifier", "isiku_id", supports("crossCompanyPersonIdentifier"),
+      ),
+      // Never read from this channel, whatever a payload might contain: the
+      // capability says the channel has no such field.
+      registryPersonEmail: absentField("registryPersonEmail",
+        fieldSupport(capability, "representativePersonEmail") === "NOT_SUPPORTED"
+          ? "NOT_SUPPORTED" : "UNAVAILABLE",
+        provenanceFor("registryPersonEmail", false)),
+    },
   });
 }
 
@@ -348,7 +361,7 @@ export const parseEeOpenDataOrganization: RegistryRecordParser = (
     const parsed: RegistryPersonRecord[] = [];
     let dropped = 0;
     for (const row of personRows) {
-      const person = parsePersonRow(row, capability, provenanceFor);
+      const person = parsePersonRow(row, identity.identity, capability, provenanceFor);
       if (person === null) dropped += 1;
       else parsed.push(person);
     }

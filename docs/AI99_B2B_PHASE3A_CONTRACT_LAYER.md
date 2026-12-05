@@ -8,8 +8,8 @@ next. They are listed separately because conflating them is how unreviewed work 
 | Gate | State | Decided by / on |
 | --- | --- | --- |
 | Architecture acceptance | **ACCEPTED in principle** | CTO, 2026-12-04 (USA-first, all-fifty-state registry-first architecture) |
-| Phase 3a implementation | **CORRECTED, resubmitted for review** | Engineering, 2026-12-05 — the five P1 and three P2 findings below are corrected |
-| CTO acceptance of the implementation | **NOT GRANTED** | Pending fresh review of the corrected exact HEAD. The prior review returned REQUEST CHANGES |
+| Phase 3a implementation | **CORRECTED (revision 3), resubmitted for review** | Engineering, 2026-12-05 — the first review's five P1 / three P2 findings (§3a) and the second review's four P1 / one P2 findings (§3b) are corrected |
+| CTO acceptance of the implementation | **NOT GRANTED** | Pending fresh review of the corrected exact HEAD. The second review returned PARTIAL CORRECTION ACCEPTANCE / NO-GO MERGE |
 | Founder merge authorization | **NOT GRANTED** | PR #217 stays open; no merge is authorized |
 | Production / staging authorization | **NOT GRANTED** | Separate gates, unchanged; see §6 |
 
@@ -35,10 +35,13 @@ a URL") was not accurate and a reviewer should not have to discover that:
   `officialSourceUrl` on a capability, `restriction.sourceUrl`, and `documentUrl` on a parsed
   organization document are all recorded strings. No module resolves a host, opens a socket or reads
   a path; the Organization JSON-LD parser takes a document body the caller already holds.
-- **One module holds one piece of state.** `b2b-organization-jsonld.ts` keeps a `WeakSet` of the
+- **One module holds two pieces of state.** `b2b-organization-jsonld.ts` keeps a `WeakSet` of the
   documents it produced, so the commercial-role contract can distinguish a parsed document from an
-  object literal that resembles one. It is weakly held, holds no document content, and is observable
-  only through `isParserProducedDocument`. Every other module holds no state.
+  object literal that resembles one, and — since revision 3 — a second `WeakSet` of the mailbox
+  evidence the gate produced, for the same reason: a recomputable digest proves internal
+  consistency, not origin. Both are weakly held, hold no document content, and are observable only
+  through `isParserProducedDocument` and `isGateProducedMailboxEvidence`. Every other module holds
+  no state.
 
 ## 1. Modules
 
@@ -221,6 +224,15 @@ No B2C identity, discovery, email-verification, campaign or approval gate was to
   no collapsed `role` field, and both promotion functions return a constant `false`.
 - The strongest machine outcome is `QUALIFIED_EVIDENCE`. No function returns `CONTACT_ACCEPTED` or
   `SEND_ELIGIBLE`.
+- Nothing qualifies on a detached verdict. The mailbox boundary is the gate's own
+  `NamedMailboxEvidence`, which must be gate-produced in this process AND carry a digest that still
+  covers it; a qualifying mailbox must name the same person and the same organization host as the
+  commercial-role evidence, and must not cite the role's document URL with a different body.
+- A person record names the one organization, register, jurisdiction and access channel its fourteen
+  fields agree on, all four derived from the fields and the identity rather than accepted, and all
+  four inside its digest preimage.
+- Every observation an envelope retains — `current`, `lastKnownValue` / `lastAnswered` and each
+  `history` entry — is verified against its own evidence digest before a record will build.
 - Only `CANDIDATE_NAMED` mailboxes proceed. `ceo@`, `sales@`, `procurement@`, `membership@`, `press@`,
   `secretariat@` and their decorated forms (`sales-eu`, `info.ee`, `ceo-office`, `sales+lead`) are
   classified as role, department or generic mailboxes and rejected. A `firstname.lastname@` shape is a
@@ -231,7 +243,7 @@ No B2C identity, discovery, email-verification, campaign or approval gate was to
   `contractRequired`, `automatedAccessPermitted`, `attributionRequired`, `bulkUseRestricted`,
   `marketingReusePermitted` and `legalRepresentativeCharacterizationSupported` are all tri-states, and
   an unassessed source must carry `"UNKNOWN"` in every one of them.
-- `test/b2b-offline-isolation.test.js` scans all 4,619 code lines of the sixteen modules: the only
+- `test/b2b-offline-isolation.test.js` scans all 5,089 code lines of the sixteen modules: the only
   runtime import anywhere is `node:crypto`, every other import is a sibling `./x.ts`, and no module
   contains `fetch(`, `require(`, `import(`, a filesystem call, `process.env`, a Prisma/database,
   provider, HTTP-client, Express or campaign/sending reference.
@@ -284,6 +296,68 @@ and `test/` calls them:
 - `buildRegistrationRelationship` takes `statingIdentity` / `relatedIdentity` instead of bare keys and
   jurisdiction strings; the keys remain accepted as optional cross-checks.
 - `RegistryPersonRecord` gains `sourceJurisdiction` and `sourceRegisterCode`, both derived.
+
+## 3b. The revision 3 bounded evidence-contract completion (2026-12-05)
+
+The second CTO review accepted and closed nine components and returned **five further findings** —
+four P1 and one P2 — against the evidence boundaries rather than the architecture. Each is corrected
+below, in the same PR, reusing the existing gate, classifier and verifier. No accepted component was
+reopened or redesigned, and no new module was added: the layer is still the same sixteen files.
+
+| Finding | Defect | Correction |
+| --- | --- | --- |
+| **R3-P1-01** (directive §2) | The qualification boundary was `namedMailboxQualified: boolean` plus a domain relationship — a verdict with no subject. It did not say whose mailbox had qualified, at which organization, or out of which document, so one person's qualified mailbox combined freely with another person's commercial-role evidence, or another organization's, or with no mailbox at all: a caller could pass `true` | `buildNamedMailboxEvidence` wraps the existing `gateNamedMailbox` — the gate still decides — and returns its verdict bound to the person the document names, the organization host and the document digest. `classifyDecisionMakerEvidence` takes that evidence instead of a boolean and requires the person key, the organization host and the document provenance to agree with the commercial-role evidence before anything qualifies |
+| **R3-P1-02** (directive §3) | `buildRegistryPersonRecord` enforced one register and one jurisdiction across the fourteen person fields, but not one **access channel**. A record could carry an open-data name beside a REST role and present one provenance for evidence collected under two different source-access conditions | A person record derives and carries `sourceChannel`; all fourteen fields must agree on it, and it enters the person digest preimage. `readSourcePersonRole`, `buildLegalRepresentativeEvidence` and `buildNormalizedRegistryRecord` all refuse a record whose channel is not the one they are reading it in. Observations from separate channels stay separate records, each readable in its own channel |
+| **R3-P1-03** (directive §4) | `readSourcePersonRole` is exported and reachable without the record builder, and it trusted three members of whatever object it was handed. A record whose `registeredRoleCode` had been replaced after construction produced a role — and from there legal-representation evidence — invisibly, because the role digest folds in the record's own `evidenceDigest` **string** rather than checking it | The reader calls `verifyRegistryPersonRecord` on the whole record first, reusing the record contract's own verifier rather than introducing a competing one, and refuses with `PERSON_RECORD_UNVERIFIED`. The refusal codes stay distinct: an unverifiable record, one from another register, one from another channel and one with no stated role are four different facts |
+| **R3-P1-04** (directive §5) | A person record carried no organization at all, so nothing in it distinguished one organization's officer from another's. `buildNormalizedRegistryRecord` verified each nested person's own digest, which says the person is internally sound and nothing about whose it is: a structurally valid officer of another organization — or of another register — was admissible because its own digest verified | A person record is built FOR a `NormalizedRegistryIdentifier` and carries the derived `organizationRegistryKey`, which is part of its digest preimage, so re-labelling another organization's person breaks verification. The record builder requires four facts of every nested person: the organization key, the jurisdiction, the register, and the access channel of the observation carrying it |
+| **R3-P2-01** (directive §6) | Only `current` was ever checked against its own evidence digest. `lastKnownValue`, `lastAnswered` and `history` are read as evidence — `lastKnownValueOr` and `lastAnsweredItemsOr` exist for that — so a retained observation whose value had been edited after the fact verified exactly like a sound one | `observedFieldIntegrityFailure` / `observedCollectionIntegrityFailure` apply the existing integrity check to every slot the envelope retains, and the record builder runs them for every member. `refreshNormalizedRegistryRecord` validates the merged record, so nothing enters history by going around the builder. The append-only semantics are untouched: a failed refresh still retains everything it held, and nothing is dropped or rewritten — an invalid retained observation makes the record refuse to build instead of being trusted |
+
+### What revision 3 deliberately does NOT do
+
+- **The legal-only path is not cross-checked against the mailbox person.** A register publishes a
+  name in its own form and an organization's own page publishes another (`SMITH, JANE` against
+  `Jane Smith`), so comparing those two comparison keys for equality would reject correct pairs, and
+  matching them loosely would be the name-shaped inference the evidence contract forbids. A legal
+  role with a named mailbox and no commercial affiliation therefore stays `REVIEW_REQUIRED`, where a
+  human settles the identity. It cannot qualify either way. Binding a registry identity to a web
+  host is a separate contract and is not in this phase.
+- **Two different documents on the same corroborated host are admissible.** A contact page and a
+  team page are both the organization's own, and each piece of evidence keeps its own provenance.
+  What is refused is one URL cited by two claims whose bodies differ — the two cannot both be
+  reading it.
+- **No live email verification and no new pipeline**, per the directive. Nothing here performs DNS,
+  MX or deliverability checks, and no module gained transport, persistence or a provider call.
+
+### Digest vectors that moved in revision 3
+
+Two further preimage members were added to `RegistryPersonRecord`, so the person and record vectors
+moved again and were recomputed once and re-pinned in `test/b2b-registry-record.test.js`. The
+identity vectors, the canonical-encoding vectors and the capability vectors are **unchanged**.
+
+| Change | Effect |
+| --- | --- |
+| R3-P1-02 the one access channel the fourteen fields agree on | every `RegistryPersonRecord.evidenceDigest` |
+| R3-P1-04 the organization the person was observed for, as its derived registry key | every `RegistryPersonRecord.evidenceDigest` |
+
+Nothing is persisted, so there is nothing to migrate.
+
+### Contract changes a caller would notice in revision 3
+
+All of them are inside this unmerged PR, and nothing outside `server/b2b/` and `test/` calls them:
+
+- `buildRegistryPersonRecord` takes `{ organization, fields }` instead of a bare field map.
+- `RegistryPersonRecord` gains `organizationRegistryKey` and `sourceChannel`, both derived.
+- `classifyDecisionMakerEvidence` takes `{ roles, mailboxEvidence }`. The `namedMailboxQualified` and
+  `mailboxDomainMatchesOrganizationHost` parameters are gone; the domain relationship now travels on
+  the gate's own evidence.
+- `readSourcePersonRole` adds the refusals `PERSON_RECORD_UNVERIFIED` and
+  `PERSON_FROM_ANOTHER_ACCESS_CHANNEL`; `buildLegalRepresentativeEvidence` adds those plus
+  `PERSON_FROM_ANOTHER_ORGANIZATION`.
+- New exports: `buildNamedMailboxEvidence`, `verifyNamedMailboxEvidence`,
+  `isGateProducedMailboxEvidence`, `namedMailboxEvidenceDigest`,
+  `legalRepresentativeEvidenceDigest`, `commercialRoleEvidenceDigest`,
+  `observedFieldIntegrityFailure`, `observedCollectionIntegrityFailure`,
+  `retainedCollectionObservations`. `gateNamedMailbox` itself is unchanged.
 
 ## 4. Fixture provenance
 

@@ -30,8 +30,11 @@ import {
 import { type RegistryAccessChannel } from "./registry-field.ts";
 import {
   type ExtractedOrganizationDocument,
+  type NamedMailboxEvidence,
   findDocumentPerson,
+  isGateProducedMailboxEvidence,
   isParserProducedDocument,
+  verifyNamedMailboxEvidence,
   verifyOrganizationDocument,
 } from "./b2b-organization-jsonld.ts";
 import { type RegistryCapability } from "./registry-capability.ts";
@@ -41,6 +44,7 @@ import {
 } from "./registry-record.ts";
 import {
   type LegalRepresentationRefusal,
+  type RoleReadRefusal,
   type SourcePersonRole,
   readSourcePersonRole,
   roleSemanticsAreLegalRepresentation,
@@ -65,9 +69,13 @@ export type LegalEvidenceRejection =
   | "SOURCE_LOCATOR_UNUSABLE"
   | "OBSERVATION_TIME_UNUSABLE"
   | "ORGANIZATION_KEY_UNUSABLE"
-  /** The record's own fields do not verify, or came from another register. */
+  /** The record's own fields, provenance or digest do not verify. */
   | "PERSON_RECORD_UNVERIFIED"
   | "PERSON_FROM_ANOTHER_REGISTER"
+  /** The record was observed through a channel the capability does not describe. */
+  | "PERSON_FROM_ANOTHER_ACCESS_CHANNEL"
+  /** The record was observed for a different organization. */
+  | "PERSON_FROM_ANOTHER_ORGANIZATION"
   // The role gate's own refusals, kept as distinct codes so a registered agent
   // and an unclassifiable title are not counted as the same rejection.
   | LegalRepresentationRefusal;
@@ -109,6 +117,55 @@ export type LegalEvidenceResult =
 export const LEGAL_EVIDENCE_DIGEST_DOMAIN = "b2b.evidence.legal-representative";
 
 /**
+ * The canonical preimage of legal-representative evidence, computed from the
+ * evidence's own members.
+ *
+ * It is a separate function so the digest can be RECOMPUTED from a stored
+ * evidence object, not merely checked for being 64 hex characters. Every part
+ * is a member of the evidence, so an object whose role, person, source or
+ * representative digest was edited after construction no longer matches the
+ * digest it carries.
+ */
+export function legalRepresentativeEvidenceDigest(evidence: {
+  readonly organizationRegistryKey: string;
+  readonly jurisdiction: string;
+  readonly registerCode: string;
+  readonly channel: RegistryAccessChannel;
+  readonly personComparisonKey: string;
+  readonly registeredRoleCode: string;
+  readonly registeredRoleText: string | null;
+  readonly roleCategory: SourcePersonRole["category"];
+  readonly roleDigest: string;
+  readonly representationRightsText: string | null;
+  readonly representationRightsStatus: string;
+  readonly appointedOn: string | null;
+  readonly terminatedOn: string | null;
+  readonly sourceLocator: string;
+  readonly observedAt: string;
+  readonly representativeEvidenceDigest: string;
+}): string {
+  return canonicalDigest(LEGAL_EVIDENCE_DIGEST_DOMAIN, [
+    LEGAL_REPRESENTATIVE_EVIDENCE_VERSION,
+    evidence.organizationRegistryKey,
+    evidence.jurisdiction,
+    evidence.registerCode,
+    evidence.channel,
+    evidence.personComparisonKey,
+    evidence.registeredRoleCode,
+    evidence.registeredRoleText,
+    evidence.roleCategory,
+    evidence.roleDigest,
+    evidence.representationRightsText,
+    evidence.representationRightsStatus,
+    evidence.appointedOn,
+    evidence.terminatedOn,
+    evidence.sourceLocator,
+    evidence.observedAt,
+    evidence.representativeEvidenceDigest,
+  ]);
+}
+
+/**
  * Derive legal-representative evidence from one register observation.
  *
  * The only inputs are a registry key, the capability of the channel it came
@@ -148,6 +205,19 @@ export function buildLegalRepresentativeEvidence(input: {
     // published it.
     return fail("PERSON_FROM_ANOTHER_REGISTER");
   }
+  if (representative.sourceChannel !== capability.channel) {
+    // The evidence records the capability's channel too, and the channel is
+    // what the access terms, completeness and vocabulary belong to. A record
+    // observed through another channel must stay its own observation.
+    return fail("PERSON_FROM_ANOTHER_ACCESS_CHANNEL");
+  }
+  if (representative.organizationRegistryKey !== input.organizationRegistryKey) {
+    // The key is the organization this evidence is filed under. A person
+    // observed for another organization is not this organization's
+    // representative, however well the person's own record verifies: both
+    // arrive as separate parameters, so nothing but this check connects them.
+    return fail("PERSON_FROM_ANOTHER_ORGANIZATION");
+  }
   const personName = comparableText(representative.fullName.value, 200);
   if (personName === null) return fail("NO_IDENTIFIED_PERSON");
   if (representative.registeredRoleCode?.status !== "VERIFIED_VALUE") {
@@ -161,9 +231,18 @@ export function buildLegalRepresentativeEvidence(input: {
   // appointment is recorded with its dates and `representationCurrent: false`.
   const roleRead = readSourcePersonRole({ capability, person: representative });
   if (!roleRead.ok) {
-    return fail(roleRead.reason === "PERSON_FROM_ANOTHER_REGISTER"
-      ? "PERSON_FROM_ANOTHER_REGISTER"
-      : "NO_REGISTERED_ROLE");
+    // Each of the reader's refusals keeps its own code: a record that does not
+    // verify, one from another register, one from another channel and one with
+    // no stated role are four different facts, and collapsing them into
+    // NO_REGISTERED_ROLE would report an integrity failure as missing data.
+    const mapped: Readonly<Record<RoleReadRefusal, LegalEvidenceRejection>> = {
+      PERSON_RECORD_UNVERIFIED: "PERSON_RECORD_UNVERIFIED",
+      PERSON_FROM_ANOTHER_REGISTER: "PERSON_FROM_ANOTHER_REGISTER",
+      PERSON_FROM_ANOTHER_ACCESS_CHANNEL: "PERSON_FROM_ANOTHER_ACCESS_CHANNEL",
+      NO_SOURCE_ROLE_CODE: "NO_REGISTERED_ROLE",
+      CAPABILITY_UNUSABLE: "NO_REGISTERED_ROLE",
+    };
+    return fail(mapped[roleRead.reason]);
   }
   const roleDecision = roleSemanticsAreLegalRepresentation(roleRead.role, capability);
   if (!roleDecision.ok) return fail(roleDecision.reason);
@@ -187,50 +266,34 @@ export function buildLegalRepresentativeEvidence(input: {
   const terminatedOn = representative.terminatedOn.status === "VERIFIED_VALUE"
     ? representative.terminatedOn.value : null;
 
-  const evidenceDigest = canonicalDigest(LEGAL_EVIDENCE_DIGEST_DOMAIN, [
-    LEGAL_REPRESENTATIVE_EVIDENCE_VERSION,
-    input.organizationRegistryKey,
-    capability.jurisdiction,
-    capability.registerCode,
-    capability.channel,
-    comparisonKey(personName),
-    roleCode,
-    roleText,
-    roleRead.role.category,
-    roleRead.role.roleDigest,
-    rightsText,
-    rights.status,
+  const claim = {
+    organizationRegistryKey: input.organizationRegistryKey,
+    jurisdiction: capability.jurisdiction,
+    registerCode: capability.registerCode,
+    channel: capability.channel,
+    personComparisonKey: comparisonKey(personName),
+    registeredRoleCode: roleCode,
+    registeredRoleText: roleText,
+    roleCategory: roleRead.role.category,
+    roleDigest: roleRead.role.roleDigest,
+    representationRightsText: rightsText,
+    representationRightsStatus: rights.status,
     appointedOn,
     terminatedOn,
     sourceLocator,
-    input.observedAt,
-    representative.evidenceDigest,
-  ]);
+    observedAt: input.observedAt,
+    representativeEvidenceDigest: representative.evidenceDigest,
+  };
 
   return Object.freeze({
     ok: true as const,
     evidence: Object.freeze({
       evidenceVersion: LEGAL_REPRESENTATIVE_EVIDENCE_VERSION,
       roleDimension: "LEGAL_REPRESENTATIVE" as const,
-      organizationRegistryKey: input.organizationRegistryKey,
-      jurisdiction: capability.jurisdiction,
-      registerCode: capability.registerCode,
-      channel: capability.channel,
+      ...claim,
       personName,
-      personComparisonKey: comparisonKey(personName),
-      registeredRoleCode: roleCode,
-      registeredRoleText: roleText,
-      roleCategory: roleRead.role.category,
-      roleDigest: roleRead.role.roleDigest,
-      representationRightsText: rightsText,
-      representationRightsStatus: rights.status,
-      appointedOn,
-      terminatedOn,
       representationCurrent: terminatedOn === null,
-      sourceLocator,
-      observedAt: input.observedAt,
-      representativeEvidenceDigest: representative.evidenceDigest,
-      evidenceDigest,
+      evidenceDigest: legalRepresentativeEvidenceDigest(claim),
     }),
   });
 }
@@ -291,6 +354,35 @@ export type CommercialEvidenceResult =
   | { readonly ok: false; readonly reason: CommercialEvidenceRejection };
 
 export const COMMERCIAL_EVIDENCE_DIGEST_DOMAIN = "b2b.evidence.commercial-role";
+
+/**
+ * The canonical preimage of commercial-role evidence, from the evidence's own
+ * members, for the same reason as `legalRepresentativeEvidenceDigest`.
+ */
+export function commercialRoleEvidenceDigest(evidence: {
+  readonly roleDimension: CommercialRoleDimension;
+  readonly organizationHost: string;
+  readonly personComparisonKey: string;
+  readonly jobTitle: string;
+  readonly affiliationSourceUrl: string;
+  readonly matchedForm: AffiliationMatchedForm;
+  readonly documentDigest: string;
+  readonly documentContentDigest: string;
+  readonly observedAt: string;
+}): string {
+  return canonicalDigest(COMMERCIAL_EVIDENCE_DIGEST_DOMAIN, [
+    COMMERCIAL_ROLE_EVIDENCE_VERSION,
+    evidence.roleDimension,
+    evidence.organizationHost,
+    evidence.personComparisonKey,
+    evidence.jobTitle,
+    evidence.affiliationSourceUrl,
+    evidence.matchedForm,
+    evidence.documentDigest,
+    evidence.documentContentDigest,
+    evidence.observedAt,
+  ]);
+}
 
 function hostOfHttpsUrl(value: string): string | null {
   try {
@@ -376,34 +468,25 @@ export function buildCommercialRoleEvidence(input: {
   if (jobTitle === null) return fail("NO_VERBATIM_TITLE");
   if (!isCanonicalInstant(input.observedAt)) return fail("OBSERVATION_TIME_UNUSABLE");
 
-  const evidenceDigest = canonicalDigest(COMMERCIAL_EVIDENCE_DIGEST_DOMAIN, [
-    COMMERCIAL_ROLE_EVIDENCE_VERSION,
-    input.roleDimension,
+  const claim = {
+    roleDimension: input.roleDimension,
     organizationHost,
-    lookup.person.comparisonKey,
+    personComparisonKey: lookup.person.comparisonKey,
     jobTitle,
-    sourceUrl,
+    affiliationSourceUrl: sourceUrl,
     matchedForm,
-    document.documentDigest,
-    document.contentDigest,
-    input.observedAt,
-  ]);
+    documentDigest: document.documentDigest,
+    documentContentDigest: document.contentDigest,
+    observedAt: input.observedAt,
+  };
 
   return Object.freeze({
     ok: true as const,
     evidence: Object.freeze({
       evidenceVersion: COMMERCIAL_ROLE_EVIDENCE_VERSION,
-      roleDimension: input.roleDimension,
-      organizationHost,
+      ...claim,
       personName,
-      personComparisonKey: lookup.person.comparisonKey,
-      jobTitle,
-      affiliationSourceUrl: sourceUrl,
-      matchedForm,
-      documentDigest: document.documentDigest,
-      documentContentDigest: document.contentDigest,
-      observedAt: input.observedAt,
-      evidenceDigest,
+      evidenceDigest: commercialRoleEvidenceDigest(claim),
     }),
   });
 }
@@ -498,35 +581,60 @@ export type DecisionMakerOutcome = "QUALIFIED_EVIDENCE" | "REVIEW_REQUIRED" | "R
  * object, an object with the wrong dimension — is malformed input, and the
  * classifier must not read it as either present or absent.
  */
-function isLegalRepresentativeEvidence(value: unknown): value is LegalRepresentativeEvidence {
+export function isLegalRepresentativeEvidence(value: unknown): value is LegalRepresentativeEvidence {
   if (typeof value !== "object" || value === null) return false;
   const evidence = value as Partial<LegalRepresentativeEvidence>;
-  return evidence.evidenceVersion === LEGAL_REPRESENTATIVE_EVIDENCE_VERSION &&
+  const wellFormed = evidence.evidenceVersion === LEGAL_REPRESENTATIVE_EVIDENCE_VERSION &&
     evidence.roleDimension === "LEGAL_REPRESENTATIVE" &&
     isSha256Hex(evidence.evidenceDigest) &&
     isSha256Hex(evidence.organizationRegistryKey) &&
+    isSha256Hex(evidence.roleDigest) &&
+    isSha256Hex(evidence.representativeEvidenceDigest) &&
     typeof evidence.personName === "string" && evidence.personName.length > 0 &&
+    typeof evidence.personComparisonKey === "string" && evidence.personComparisonKey.length > 0 &&
     typeof evidence.registeredRoleCode === "string" && evidence.registeredRoleCode.length > 0 &&
     typeof evidence.jurisdiction === "string" && evidence.jurisdiction.length > 0 &&
     typeof evidence.registerCode === "string" && evidence.registerCode.length > 0 &&
+    typeof evidence.channel === "string" && evidence.channel.length > 0 &&
+    typeof evidence.representationRightsStatus === "string" &&
+    typeof evidence.sourceLocator === "string" && evidence.sourceLocator.length > 0 &&
     isCanonicalInstant(evidence.observedAt);
+  if (!wellFormed) return false;
+  // Recomputed, not merely shaped: a stored evidence object whose role, person
+  // or source was edited after construction presents a digest that no longer
+  // covers it, and an object assembled by a caller has to produce the digest
+  // over the whole claim rather than a plausible 64-hex string.
+  try {
+    return legalRepresentativeEvidenceDigest(evidence as LegalRepresentativeEvidence) ===
+      evidence.evidenceDigest;
+  } catch {
+    return false;
+  }
 }
 
-function isCommercialRoleEvidence(value: unknown): value is CommercialRoleEvidence {
+export function isCommercialRoleEvidence(value: unknown): value is CommercialRoleEvidence {
   if (typeof value !== "object" || value === null) return false;
   const evidence = value as Partial<CommercialRoleEvidence>;
-  return evidence.evidenceVersion === COMMERCIAL_ROLE_EVIDENCE_VERSION &&
+  const wellFormed = evidence.evidenceVersion === COMMERCIAL_ROLE_EVIDENCE_VERSION &&
     (COMMERCIAL_ROLE_DIMENSIONS as readonly string[]).includes(evidence.roleDimension ?? "") &&
     isSha256Hex(evidence.evidenceDigest) &&
     isSha256Hex(evidence.documentDigest) &&
     isSha256Hex(evidence.documentContentDigest) &&
     typeof evidence.organizationHost === "string" && evidence.organizationHost.length > 0 &&
     typeof evidence.personName === "string" && evidence.personName.length > 0 &&
+    typeof evidence.personComparisonKey === "string" && evidence.personComparisonKey.length > 0 &&
     typeof evidence.jobTitle === "string" && evidence.jobTitle.length > 0 &&
     typeof evidence.affiliationSourceUrl === "string" &&
     evidence.affiliationSourceUrl.startsWith("https://") &&
     (AFFILIATION_MATCHED_FORMS as readonly string[]).includes(evidence.matchedForm ?? "") &&
     isCanonicalInstant(evidence.observedAt);
+  if (!wellFormed) return false;
+  try {
+    return commercialRoleEvidenceDigest(evidence as CommercialRoleEvidence) ===
+      evidence.evidenceDigest;
+  } catch {
+    return false;
+  }
 }
 
 /** One column's state: complete evidence, an explicit absence, or malformed. */
@@ -534,7 +642,7 @@ type ColumnState = "PRESENT" | "ABSENT" | "MISSING" | "MALFORMED";
 
 function columnState(
   container: object,
-  key: keyof PersonRoleEvidence,
+  key: keyof PersonRoleEvidence | "mailboxEvidence",
   isEvidence: (value: unknown) => boolean,
 ): ColumnState {
   if (!(key in container)) return "MISSING";
@@ -545,46 +653,70 @@ function columnState(
 }
 
 /**
- * The machine verdict for a person, from the two independent columns plus the
- * mailbox gate's verdict. Discovering a lawful public email never advances past
- * QUALIFIED_EVIDENCE, and nothing here can accept a contact or enable sending.
+ * The machine verdict for a person, from the two independent role columns and
+ * the mailbox gate's own evidence. Discovering a lawful public email never
+ * advances past QUALIFIED_EVIDENCE, and nothing here can accept a contact or
+ * enable sending.
  *
- * Fail-closed on every malformed input. The previous implementation derived
- * presence with `roles?.commercialRoleEvidence !== null`, which is true for
- * `undefined`: `roles` missing entirely, `roles` null, or `roles` as `{}` all
- * reported BOTH columns present. Combined with a qualified mailbox and a
- * matching domain — neither of which says anything about a role — that path
- * returned QUALIFIED_EVIDENCE for a person with no role evidence whatsoever.
+ * Fail-closed on every malformed input, in two distinct ways.
  *
- * Absent and malformed are kept distinct in the reason codes. An explicitly
- * null column is a real, ordinary state that the legal-only path depends on; a
- * missing or malformed one is a defect in the caller, and conflating the two
- * would hide that defect behind a routine review outcome.
+ * The role columns. The implementation before HEAD derived presence with
+ * `roles?.commercialRoleEvidence !== null`, which is true for `undefined`:
+ * `roles` missing entirely, `roles` null, or `roles` as `{}` all reported BOTH
+ * columns present. Absent and malformed are kept distinct in the reason codes —
+ * an explicitly null column is a real, ordinary state that the legal-only path
+ * depends on, while a missing or malformed one is a defect in the caller.
+ *
+ * The mailbox boundary. It was `namedMailboxQualified: boolean` plus a domain
+ * relationship, which is a verdict with no subject: it did not say whose
+ * mailbox had qualified, at which organization, or out of which document. A
+ * `true` reached here from one person's mailbox and combined freely with
+ * another person's commercial-role evidence, from another organization, or with
+ * no mailbox at all — the caller could simply pass `true`. The parameter is now
+ * the gate's own `NamedMailboxEvidence`, and three facts must agree with the
+ * commercial-role evidence before anything qualifies: the person, the
+ * organization host, and the document the pairing came from.
+ *
+ * The legal-only path is deliberately NOT cross-checked against the mailbox
+ * person. A register publishes a name in its own form and an organization's own
+ * page publishes another ("SMITH, JANE" against "Jane Smith"), so comparing
+ * those two keys for equality would reject correct pairs, and matching them
+ * loosely would be exactly the name-shaped inference the evidence contract
+ * forbids. That path therefore stays REVIEW_REQUIRED, where a human settles the
+ * identity: it cannot qualify either way.
  */
 export function classifyDecisionMakerEvidence(input: {
   readonly roles: PersonRoleEvidence;
-  /** From the slice-8 mailbox gate. A gate that did not qualify is not a role. */
-  readonly namedMailboxQualified: boolean;
-  readonly mailboxDomainMatchesOrganizationHost: boolean | null;
+  /**
+   * The slice-8 mailbox gate's evidence for this person, or an explicit null
+   * where the gate produced none. There is no boolean parameter: a verdict
+   * without a subject cannot be checked against a role.
+   */
+  readonly mailboxEvidence: NamedMailboxEvidence | null;
 }): { readonly outcome: DecisionMakerOutcome; readonly reasonCode: string } {
   const reject = (reasonCode: string) =>
     Object.freeze({ outcome: "REJECTED" as const, reasonCode });
+  const review = (reasonCode: string) =>
+    Object.freeze({ outcome: "REVIEW_REQUIRED" as const, reasonCode });
 
   if (typeof input !== "object" || input === null) {
     return reject("ROLE_EVIDENCE_INPUT_MALFORMED");
   }
-  const { roles, namedMailboxQualified, mailboxDomainMatchesOrganizationHost } = input;
+  const { roles } = input;
   if (typeof roles !== "object" || roles === null) {
     // Includes `roles: undefined` and `roles: null`, which are indistinguishable
     // as evidence and equally inadmissible as a basis for qualifying anyone.
     return reject(roles === null ? "ROLE_EVIDENCE_NULL" : "ROLE_EVIDENCE_MISSING");
   }
-  if (typeof namedMailboxQualified !== "boolean") {
+
+  const mailboxSlot = columnState(input, "mailboxEvidence", isQualifiedMailboxEvidence);
+  if (mailboxSlot === "MALFORMED") {
+    // Either not the gate's own evidence, or evidence whose digest no longer
+    // covers it. Both are unsupported positive verdicts.
     return reject("MAILBOX_GATE_VERDICT_MALFORMED");
   }
-  if (mailboxDomainMatchesOrganizationHost !== null &&
-      typeof mailboxDomainMatchesOrganizationHost !== "boolean") {
-    return reject("MAILBOX_DOMAIN_RELATIONSHIP_MALFORMED");
+  if (mailboxSlot === "MISSING") {
+    return reject("MAILBOX_EVIDENCE_MISSING");
   }
 
   const legal = columnState(roles, "legalRepresentativeEvidence", isLegalRepresentativeEvidence);
@@ -603,32 +735,59 @@ export function classifyDecisionMakerEvidence(input: {
   if (!hasCommercial && !hasLegal) {
     return reject("NO_ROLE_EVIDENCE");
   }
-  if (!namedMailboxQualified) {
+  if (mailboxSlot === "ABSENT") {
     return reject("NO_QUALIFIED_NAMED_MAILBOX");
   }
+  const mailbox = input.mailboxEvidence as NamedMailboxEvidence;
+
   if (!hasCommercial) {
     // A registered representative with a named mailbox is not automatically a
     // commercial contact: the organization's own document never named them.
-    return Object.freeze({
-      outcome: "REVIEW_REQUIRED" as const,
-      reasonCode: "LEGAL_ROLE_WITHOUT_COMMERCIAL_AFFILIATION",
-    });
+    // Whether that mailbox belongs to the registered person is part of what the
+    // reviewer decides; see the note above on cross-source name forms.
+    return review("LEGAL_ROLE_WITHOUT_COMMERCIAL_AFFILIATION");
   }
-  if (mailboxDomainMatchesOrganizationHost === false) {
-    // Common and legitimate, and only a human can settle it.
-    return Object.freeze({
-      outcome: "REVIEW_REQUIRED" as const,
-      reasonCode: "MAILBOX_DOMAIN_DIFFERS_FROM_ORGANIZATION_HOST",
-    });
+  const role = roles.commercialRoleEvidence as CommercialRoleEvidence;
+
+  // The binding. Both sides derive their person key from the same parser over
+  // the same kind of source, so equality is the right test and a mismatch means
+  // the two pieces of evidence are about two people.
+  if (mailbox.personComparisonKey !== role.personComparisonKey) {
+    return reject("MAILBOX_PERSON_DIFFERS_FROM_ROLE_PERSON");
   }
-  if (mailboxDomainMatchesOrganizationHost === null) {
-    return Object.freeze({
-      outcome: "REVIEW_REQUIRED" as const,
-      reasonCode: "MAILBOX_DOMAIN_RELATIONSHIP_UNKNOWN",
-    });
+  if (!isSameOrganizationHost(mailbox.organizationHost, role.organizationHost)) {
+    return reject("MAILBOX_ORGANIZATION_DIFFERS_FROM_ROLE_ORGANIZATION");
+  }
+  if (mailbox.documentUrl === role.affiliationSourceUrl &&
+      (mailbox.documentDigest !== role.documentDigest ||
+        mailbox.documentContentDigest !== role.documentContentDigest)) {
+    // One URL, two different bodies: the two claims cite the same document and
+    // cannot both be reading it. A DIFFERENT document on the same corroborated
+    // host is admissible — a contact page and a team page are both the
+    // organization's own — and each evidence keeps its own provenance.
+    return reject("MAILBOX_DOCUMENT_PROVENANCE_CONFLICT");
+  }
+
+  if (mailbox.outcome !== "QUALIFIED") {
+    // The gate's own unresolved outcome, with its own reason code: a mailbox on
+    // another domain is common and legitimate, and only a human can settle it.
+    return review(mailbox.reasonCode);
   }
   return Object.freeze({
     outcome: "QUALIFIED_EVIDENCE" as const,
     reasonCode: "COMMERCIAL_AFFILIATION_AND_NAMED_MAILBOX",
   });
+}
+
+/**
+ * Mailbox evidence that may be read as a verdict: produced by the gate in this
+ * process, and carrying a digest that still covers it.
+ *
+ * Both checks are needed. The digest catches an object that was edited after
+ * the gate built it; the origin check catches one the gate never built, which a
+ * caller can otherwise construct complete with a correct digest, because every
+ * part of the preimage is a member of the object.
+ */
+function isQualifiedMailboxEvidence(value: unknown): value is NamedMailboxEvidence {
+  return isGateProducedMailboxEvidence(value) && verifyNamedMailboxEvidence(value);
 }

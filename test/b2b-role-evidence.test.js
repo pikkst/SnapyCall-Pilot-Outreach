@@ -27,18 +27,45 @@ import { buildRegistryPersonRecord } from "../server/b2b/registry-record.ts";
 import { isSha256Hex } from "../server/b2b/registry-canonical.ts";
 import {
   EE_IDENTITY,
+  GB_IDENTITY,
+  FIXTURE_GROUP_HOST,
+  FIXTURE_GROUP_TEAM_URL,
   FIXTURE_OBSERVED_AT,
   FIXTURE_ORGANIZATION_HOST,
+  FIXTURE_OTHER_CONTACTS_URL,
+  FIXTURE_OTHER_ORGANIZATION_HOST,
   FIXTURE_TEAM_PAGE_URL,
   fixtureDocumentPersonKey,
+  fixtureMailboxEvidence,
   fixtureOrganizationDocument,
   fixtureProvenance,
   fixtureRepresentative,
+  readFixtureHtml,
 } from "./helpers/b2b-registry-fixtures.js";
 import { organizationRegistryKey } from "../server/b2b/registry-identity.ts";
-import { extractOrganizationDocument } from "../server/b2b/b2b-organization-jsonld.ts";
+import {
+  buildNamedMailboxEvidence,
+  extractOrganizationDocument,
+  isGateProducedMailboxEvidence,
+  namedMailboxEvidenceDigest,
+  verifyNamedMailboxEvidence,
+} from "../server/b2b/b2b-organization-jsonld.ts";
 
 const ORGANIZATION_KEY = organizationRegistryKey(EE_IDENTITY);
+const GB_ORGANIZATION_KEY = organizationRegistryKey(GB_IDENTITY);
+
+/** The fourteen observed fields of a built record, without its derived members. */
+function personFields(person) {
+  const fields = { ...person };
+  for (const derived of [
+    "personVersion", "evidenceDigest", "organizationRegistryKey",
+    "sourceJurisdiction", "sourceRegisterCode", "sourceChannel",
+  ]) delete fields[derived];
+  return fields;
+}
+
+const buildPerson = (fields, organization = EE_IDENTITY) =>
+  buildRegistryPersonRecord({ organization, fields });
 const SOURCE = "urn:b2b-fixture:ee-open-data:row-1";
 const HOST = FIXTURE_ORGANIZATION_HOST;
 const PROCUREMENT = fixtureDocumentPersonKey("Fixture Ostujuht");
@@ -55,6 +82,48 @@ function syntheticTeamPage(people) {
     name: "Fixture Organization OÜ",
     employee: people,
   })}</script></head><body></body></html>`;
+}
+
+const readFixture = readFixtureHtml;
+const fixtureTeamPageHtml = () => readFixtureHtml("organization-positive.html");
+
+/**
+ * A second organization's own page, on its own host, naming a person with the
+ * same name as the first organization's. Written by hand, like every fixture.
+ */
+const otherOrganizationHtml = () => syntheticTeamPage([{
+  "@type": "Person",
+  name: "Fixture Ostujuht",
+  jobTitle: "Head of Procurement",
+  email: `fixture.ostujuht@${FIXTURE_OTHER_ORGANIZATION_HOST}`,
+}]);
+
+/**
+ * Both columns for one person on the cross-host fixture page: the organization
+ * serves the page, and the person's mailbox is at an unrelated mail provider.
+ */
+function groupPageEvidence() {
+  const document = fixtureOrganizationDocument({
+    html: readFixtureHtml("organization-cross-host.html"),
+    documentUrl: FIXTURE_GROUP_TEAM_URL,
+  });
+  const personComparisonKey = fixtureDocumentPersonKey("Fixture Osakonnajuht");
+  const commercial = buildCommercialRoleEvidence({
+    roleDimension: "OPERATIONAL_DECISION_MAKER",
+    organizationHost: FIXTURE_GROUP_HOST,
+    document,
+    personComparisonKey,
+    observedAt: FIXTURE_OBSERVED_AT,
+  });
+  if (!commercial.ok) throw new Error(`fixture role evidence must build: ${commercial.reason}`);
+  return {
+    commercial: commercial.evidence,
+    mailbox: fixtureMailboxEvidence({
+      document,
+      personName: "Fixture Osakonnajuht",
+      organizationHost: FIXTURE_GROUP_HOST,
+    }),
+  };
 }
 
 function legalEvidence(overrides = {}) {
@@ -123,10 +192,8 @@ test("AI99 #3a slice7: legal evidence keeps the registered role verbatim", () =>
 });
 
 test("AI99 #3a slice7: a register without rights wording is recorded, not filled in", () => {
-  const fields = { ...fixtureRepresentative() };
-  delete fields.personVersion;
-  delete fields.evidenceDigest;
-  const noRights = buildRegistryPersonRecord({
+  const fields = personFields(fixtureRepresentative());
+  const noRights = buildPerson({
     ...fields,
     representationRights: absentField("representationRights", "NOT_SUPPORTED",
       fixtureProvenance("representationRights")),
@@ -144,10 +211,14 @@ test("AI99 #3a slice7: a role code is read in its own register's vocabulary only
   // semantics belong to the register that published them and are never
   // inherited by spelling.
   const asUkRecord = fixtureRepresentative({
-    jurisdiction: "GB", registerCode: "UK_COMPANIES_HOUSE", channel: "REGISTRY_REST",
+    organization: GB_IDENTITY, channel: "REGISTRY_REST",
   });
   assert.equal(
-    legalEvidence({ capability: UK_COMPANIES_HOUSE_REST, representative: asUkRecord }).reason,
+    legalEvidence({
+      capability: UK_COMPANIES_HOUSE_REST,
+      representative: asUkRecord,
+      organizationRegistryKey: GB_ORGANIZATION_KEY,
+    }).reason,
     "ROLE_NEVER_IMPLIES_AUTHORITY",
   );
   // An Estonian record read with the UK capability is a different failure and
@@ -170,17 +241,15 @@ test("AI99 #3a slice7: a role code is read in its own register's vocabulary only
 });
 
 test("AI99 #3a slice7: legal evidence needs an identified person and an exact role", () => {
-  const fields = { ...fixtureRepresentative() };
-  delete fields.personVersion;
-  delete fields.evidenceDigest;
+  const fields = personFields(fixtureRepresentative());
 
-  const nameless = buildRegistryPersonRecord({
+  const nameless = buildPerson({
     ...fields,
     fullName: absentField("fullName", "UNAVAILABLE", fixtureProvenance("fullName")),
   });
   assert.equal(legalEvidence({ representative: nameless }).reason, "NO_IDENTIFIED_PERSON");
 
-  const roleless = buildRegistryPersonRecord({
+  const roleless = buildPerson({
     ...fields,
     registeredRoleCode: absentField("registeredRoleCode", "UNAVAILABLE",
       fixtureProvenance("registeredRoleCode")),
@@ -456,14 +525,14 @@ test("AI99 #3a slice7: the four stages stay distinct and acceptance is not machi
 test("AI99 #3a slice7: the machine verdict never exceeds qualified evidence", () => {
   const legal = legalEvidence().evidence;
   const commercial = commercialEvidence().evidence;
+  const mailbox = fixtureMailboxEvidence();
   const outcomes = new Set();
 
   const qualified = classifyDecisionMakerEvidence({
     roles: personRoleEvidence({
       legalRepresentativeEvidence: legal, commercialRoleEvidence: commercial,
     }),
-    namedMailboxQualified: true,
-    mailboxDomainMatchesOrganizationHost: true,
+    mailboxEvidence: mailbox,
   });
   assert.equal(qualified.outcome, "QUALIFIED_EVIDENCE");
   outcomes.add(qualified.outcome);
@@ -471,48 +540,40 @@ test("AI99 #3a slice7: the machine verdict never exceeds qualified evidence", ()
   // No role evidence at all.
   outcomes.add(classifyDecisionMakerEvidence({
     roles: personRoleEvidence({}),
-    namedMailboxQualified: true,
-    mailboxDomainMatchesOrganizationHost: true,
+    mailboxEvidence: mailbox,
   }).outcome);
 
   // A registered representative is not automatically a commercial contact.
   const legalOnly = classifyDecisionMakerEvidence({
     roles: personRoleEvidence({ legalRepresentativeEvidence: legal, commercialRoleEvidence: null }),
-    namedMailboxQualified: true,
-    mailboxDomainMatchesOrganizationHost: true,
+    mailboxEvidence: mailbox,
   });
   assert.equal(legalOnly.outcome, "REVIEW_REQUIRED");
   assert.equal(legalOnly.reasonCode, "LEGAL_ROLE_WITHOUT_COMMERCIAL_AFFILIATION");
+  outcomes.add(legalOnly.outcome);
 
   // A mailbox on another domain is a review, neither acceptance nor rejection.
-  assert.equal(
-    classifyDecisionMakerEvidence({
-      roles: personRoleEvidence({
-        legalRepresentativeEvidence: null, commercialRoleEvidence: commercial,
-      }),
-      namedMailboxQualified: true,
-      mailboxDomainMatchesOrganizationHost: false,
-    }).reasonCode,
-    "MAILBOX_DOMAIN_DIFFERS_FROM_ORGANIZATION_HOST",
-  );
-  assert.equal(
-    classifyDecisionMakerEvidence({
-      roles: personRoleEvidence({
-        legalRepresentativeEvidence: null, commercialRoleEvidence: commercial,
-      }),
-      namedMailboxQualified: true,
-      mailboxDomainMatchesOrganizationHost: null,
-    }).reasonCode,
-    "MAILBOX_DOMAIN_RELATIONSHIP_UNKNOWN",
-  );
+  // Both columns are about the same person on the same host; only the mailbox
+  // domain differs, which is common and legitimate.
+  const offDomain = groupPageEvidence();
+  const domainReview = classifyDecisionMakerEvidence({
+    roles: personRoleEvidence({
+      legalRepresentativeEvidence: null, commercialRoleEvidence: offDomain.commercial,
+    }),
+    mailboxEvidence: offDomain.mailbox,
+  });
+  assert.equal(domainReview.outcome, "REVIEW_REQUIRED");
+  assert.equal(domainReview.reasonCode, "MAILBOX_DOMAIN_DIFFERS_FROM_ORGANIZATION_HOST");
+  assert.equal(offDomain.mailbox.mailboxDomainMatchesOrganizationHost, false);
+  outcomes.add(domainReview.outcome);
+
   // No qualified named mailbox: rejected, whatever the roles say.
   assert.equal(
     classifyDecisionMakerEvidence({
       roles: personRoleEvidence({
         legalRepresentativeEvidence: legal, commercialRoleEvidence: commercial,
       }),
-      namedMailboxQualified: false,
-      mailboxDomainMatchesOrganizationHost: true,
+      mailboxEvidence: null,
     }).reasonCode,
     "NO_QUALIFIED_NAMED_MAILBOX",
   );
@@ -526,14 +587,12 @@ test("AI99 #3a slice7: the machine verdict never exceeds qualified evidence", ()
 test("AI99 #3a P1-02: no malformed or incomplete role input can qualify", () => {
   const legal = legalEvidence().evidence;
   const commercial = commercialEvidence().evidence;
-  // The mailbox inputs are held at their most permissive: a qualified named
-  // mailbox on a matching domain. Those two say nothing about a role, so if any
-  // of these inputs qualifies, it qualifies on no role evidence at all.
-  const classify = roles => classifyDecisionMakerEvidence({
-    roles,
-    namedMailboxQualified: true,
-    mailboxDomainMatchesOrganizationHost: true,
-  });
+  const mailbox = fixtureMailboxEvidence();
+  // The mailbox input is held at its most permissive: the gate's own QUALIFIED
+  // evidence for the person the commercial evidence names. That says nothing
+  // about a ROLE, so if any of these inputs qualifies, it qualifies on no role
+  // evidence at all.
+  const classify = roles => classifyDecisionMakerEvidence({ roles, mailboxEvidence: mailbox });
 
   // `roles` absent entirely, and explicitly null. Both previously reported BOTH
   // columns present, because `undefined !== null` is true.
@@ -577,6 +636,10 @@ test("AI99 #3a P1-02: no malformed or incomplete role input can qualify", () => 
     { ...commercial, evidenceDigest: "nope" },
     { ...commercial, documentDigest: undefined },
     { ...legal, roleDimension: "COMMERCIAL_DECISION_MAKER" },
+    // Revision 3: the digest is recomputed, so an edited member is detected
+    // even though every member is still well shaped.
+    { ...commercial, jobTitle: "Chief Executive" },
+    { ...commercial, personComparisonKey: "someone else" },
   ]) {
     assert.equal(
       classify({ legalRepresentativeEvidence: null, commercialRoleEvidence: notEvidence }).reasonCode,
@@ -589,6 +652,11 @@ test("AI99 #3a P1-02: no malformed or incomplete role input can qualify", () => 
     { ...legal, organizationRegistryKey: "nope" },
     { ...legal, personName: "" },
     { ...commercial, roleDimension: "LEGAL_REPRESENTATIVE" },
+    // Revision 3: recomputed, so an edited member is detected even though
+    // every member is still well shaped.
+    { ...legal, registeredRoleCode: "CEO" },
+    { ...legal, appointedOn: "2001-01-01" },
+    { ...legal, sourceLocator: "urn:b2b-fixture:somewhere-else" },
   ]) {
     assert.equal(
       classify({ legalRepresentativeEvidence: notEvidence, commercialRoleEvidence: null }).reasonCode,
@@ -600,34 +668,9 @@ test("AI99 #3a P1-02: no malformed or incomplete role input can qualify", () => 
   assert.equal(
     classifyDecisionMakerEvidence({
       roles: personRoleEvidence({}),
-      namedMailboxQualified: true,
-      mailboxDomainMatchesOrganizationHost: true,
+      mailboxEvidence: mailbox,
     }).reasonCode,
     "NO_ROLE_EVIDENCE",
-  );
-  // The mailbox gate's own verdict must be a real boolean, and the domain
-  // relationship a boolean or null: a truthy string is not a verdict.
-  for (const verdict of [undefined, null, "QUALIFIED", 1]) {
-    assert.equal(
-      classifyDecisionMakerEvidence({
-        roles: personRoleEvidence({
-          legalRepresentativeEvidence: legal, commercialRoleEvidence: commercial,
-        }),
-        namedMailboxQualified: verdict,
-        mailboxDomainMatchesOrganizationHost: true,
-      }).reasonCode,
-      "MAILBOX_GATE_VERDICT_MALFORMED",
-    );
-  }
-  assert.equal(
-    classifyDecisionMakerEvidence({
-      roles: personRoleEvidence({
-        legalRepresentativeEvidence: legal, commercialRoleEvidence: commercial,
-      }),
-      namedMailboxQualified: true,
-      mailboxDomainMatchesOrganizationHost: "yes",
-    }).reasonCode,
-    "MAILBOX_DOMAIN_RELATIONSHIP_MALFORMED",
   );
   assert.equal(
     classifyDecisionMakerEvidence(null).reasonCode,
@@ -647,6 +690,240 @@ test("AI99 #3a P1-02: no malformed or incomplete role input can qualify", () => 
     })),
     { outcome: "QUALIFIED_EVIDENCE", reasonCode: "COMMERCIAL_AFFILIATION_AND_NAMED_MAILBOX" },
   );
+});
+
+// ---------------------------------------------------------------------------
+// Revision 3 P1-01 — the mailbox evidence is bound to the same decision-maker
+// ---------------------------------------------------------------------------
+
+test("AI99 #3a R3-P1-01: same-person role and mailbox evidence qualifies", () => {
+  const commercial = commercialEvidence().evidence;
+  const mailbox = fixtureMailboxEvidence();
+  // The two were produced independently, from the two contracts, and agree on
+  // all three bound facts.
+  assert.equal(mailbox.personComparisonKey, commercial.personComparisonKey);
+  assert.equal(mailbox.organizationHost, commercial.organizationHost);
+  assert.equal(mailbox.documentDigest, commercial.documentDigest);
+  assert.equal(mailbox.documentContentDigest, commercial.documentContentDigest);
+  assert.equal(mailbox.outcome, "QUALIFIED");
+  // The mailbox is a named person's, on the organization's own host, and the
+  // pairing came from the organization's own document.
+  assert.equal(mailbox.mailboxClass, "CANDIDATE_NAMED");
+  assert.equal(mailbox.mailboxAddress, "fixture.ostujuht@fixture-organization.example.invalid");
+
+  assert.deepEqual(
+    classifyDecisionMakerEvidence({
+      roles: personRoleEvidence({
+        legalRepresentativeEvidence: null, commercialRoleEvidence: commercial,
+      }),
+      mailboxEvidence: mailbox,
+    }),
+    { outcome: "QUALIFIED_EVIDENCE", reasonCode: "COMMERCIAL_AFFILIATION_AND_NAMED_MAILBOX" },
+  );
+});
+
+test("AI99 #3a R3-P1-01: a different person's mailbox cannot qualify a role", () => {
+  // Both people are named on the SAME page, by the same organization, each with
+  // their own mailbox. That is exactly the case the boolean boundary could not
+  // see: one person's qualified mailbox combined with another's role.
+  const commercial = commercialEvidence().evidence;
+  const otherPerson = fixtureMailboxEvidence({ personName: "Fixture Turundusjuht" });
+  assert.notEqual(otherPerson.personComparisonKey, commercial.personComparisonKey);
+  assert.equal(otherPerson.outcome, "QUALIFIED");
+  assert.equal(otherPerson.organizationHost, commercial.organizationHost);
+
+  assert.deepEqual(
+    classifyDecisionMakerEvidence({
+      roles: personRoleEvidence({
+        legalRepresentativeEvidence: null, commercialRoleEvidence: commercial,
+      }),
+      mailboxEvidence: otherPerson,
+    }),
+    { outcome: "REJECTED", reasonCode: "MAILBOX_PERSON_DIFFERS_FROM_ROLE_PERSON" },
+  );
+  // And in the other direction: the other person's own role with the first
+  // person's mailbox.
+  const otherRole = commercialEvidence({
+    personComparisonKey: fixtureDocumentPersonKey("Fixture Turundusjuht"),
+  }).evidence;
+  assert.deepEqual(
+    classifyDecisionMakerEvidence({
+      roles: personRoleEvidence({
+        legalRepresentativeEvidence: null, commercialRoleEvidence: otherRole,
+      }),
+      mailboxEvidence: fixtureMailboxEvidence(),
+    }),
+    { outcome: "REJECTED", reasonCode: "MAILBOX_PERSON_DIFFERS_FROM_ROLE_PERSON" },
+  );
+  // Each person qualifies with their OWN mailbox, so the rejection is about the
+  // pairing and not about either piece of evidence.
+  assert.equal(
+    classifyDecisionMakerEvidence({
+      roles: personRoleEvidence({
+        legalRepresentativeEvidence: null, commercialRoleEvidence: otherRole,
+      }),
+      mailboxEvidence: otherPerson,
+    }).outcome,
+    "QUALIFIED_EVIDENCE",
+  );
+});
+
+test("AI99 #3a R3-P1-01: a different organization's mailbox cannot qualify a role", () => {
+  // A second organization's own contacts page, on its own host, with its own
+  // named person. Both pieces of evidence are sound; they are about two
+  // different organizations.
+  const otherOrganization = fixtureMailboxEvidence({
+    document: fixtureOrganizationDocument({
+      html: otherOrganizationHtml(),
+      documentUrl: FIXTURE_OTHER_CONTACTS_URL,
+    }),
+    personName: "Fixture Ostujuht",
+    organizationHost: FIXTURE_OTHER_ORGANIZATION_HOST,
+  });
+  const commercial = commercialEvidence().evidence;
+  assert.equal(otherOrganization.personComparisonKey, commercial.personComparisonKey);
+  assert.notEqual(otherOrganization.organizationHost, commercial.organizationHost);
+  assert.equal(otherOrganization.outcome, "QUALIFIED");
+
+  assert.deepEqual(
+    classifyDecisionMakerEvidence({
+      roles: personRoleEvidence({
+        legalRepresentativeEvidence: null, commercialRoleEvidence: commercial,
+      }),
+      mailboxEvidence: otherOrganization,
+    }),
+    { outcome: "REJECTED", reasonCode: "MAILBOX_ORGANIZATION_DIFFERS_FROM_ROLE_ORGANIZATION" },
+  );
+
+  // One document URL cited by two claims with two different bodies is a
+  // provenance conflict, not a second opinion. The mailbox evidence here is the
+  // gate's own, over a page whose body differs from the one the role was read
+  // from, at the same URL.
+  const edited = fixtureMailboxEvidence({
+    document: fixtureOrganizationDocument({
+      html: `${fixtureTeamPageHtml()}<!-- edited -->`,
+    }),
+  });
+  assert.equal(edited.documentUrl, commercial.affiliationSourceUrl);
+  assert.notEqual(edited.documentContentDigest, commercial.documentContentDigest);
+  assert.deepEqual(
+    classifyDecisionMakerEvidence({
+      roles: personRoleEvidence({
+        legalRepresentativeEvidence: null, commercialRoleEvidence: commercial,
+      }),
+      mailboxEvidence: edited,
+    }),
+    { outcome: "REJECTED", reasonCode: "MAILBOX_DOCUMENT_PROVENANCE_CONFLICT" },
+  );
+});
+
+test("AI99 #3a R3-P1-01: a detached positive mailbox flag establishes nothing", () => {
+  const commercial = commercialEvidence().evidence;
+  const roles = personRoleEvidence({
+    legalRepresentativeEvidence: null, commercialRoleEvidence: commercial,
+  });
+  const real = fixtureMailboxEvidence();
+
+  // The old boundary: a boolean, and a caller that simply says true. There is
+  // no such parameter any more, so the mailbox slot is unstated and the input
+  // is incomplete rather than permissive.
+  assert.equal(
+    classifyDecisionMakerEvidence({
+      roles,
+      namedMailboxQualified: true,
+      mailboxDomainMatchesOrganizationHost: true,
+    }).reasonCode,
+    "MAILBOX_EVIDENCE_MISSING",
+  );
+  assert.equal(
+    classifyDecisionMakerEvidence({ roles, mailboxEvidence: undefined }).reasonCode,
+    "MAILBOX_EVIDENCE_MISSING",
+  );
+
+  // Hand-built objects that state a positive verdict, including a complete copy
+  // of real evidence and a copy carrying a correctly recomputed digest. Neither
+  // was produced by the gate, and the digest alone cannot say otherwise.
+  const forgedDigest = namedMailboxEvidenceDigest({
+    ...real, personComparisonKey: commercial.personComparisonKey,
+  });
+  for (const forged of [
+    true,
+    "QUALIFIED",
+    1,
+    {},
+    { outcome: "QUALIFIED" },
+    { ...real },
+    { ...real, evidenceDigest: forgedDigest },
+    { ...real, outcome: "QUALIFIED", reasonCode: "NAMED_MAILBOX_ON_ORGANIZATION_HOST" },
+  ]) {
+    assert.equal(
+      classifyDecisionMakerEvidence({ roles, mailboxEvidence: forged }).reasonCode,
+      "MAILBOX_GATE_VERDICT_MALFORMED",
+      `${JSON.stringify(forged)} must not count as a mailbox verdict`,
+    );
+  }
+  // A spread copy carries every member and still verifies as a digest; it is
+  // the ORIGIN check that refuses it.
+  assert.equal(verifyNamedMailboxEvidence({ ...real }), true);
+  assert.equal(isGateProducedMailboxEvidence({ ...real }), false);
+  assert.equal(isGateProducedMailboxEvidence(real), true);
+
+  // The gate's own evidence, mutated after it was produced, no longer verifies.
+  const mutated = Object.freeze({ ...real, mailboxAddress: "ceo@fixture-organization.example.invalid" });
+  assert.equal(verifyNamedMailboxEvidence(mutated), false);
+
+  // And the real thing qualifies, so the test is not passing by refusing
+  // everything.
+  assert.equal(
+    classifyDecisionMakerEvidence({ roles, mailboxEvidence: real }).outcome,
+    "QUALIFIED_EVIDENCE",
+  );
+});
+
+test("AI99 #3a R3-P1-01: the gate refuses to produce evidence it did not reach", () => {
+  const document = fixtureOrganizationDocument();
+  const build = overrides => buildNamedMailboxEvidence({
+    document,
+    personComparisonKey: PROCUREMENT,
+    organizationHost: HOST,
+    observedAt: FIXTURE_OBSERVED_AT,
+    ...overrides,
+  });
+
+  // A department, generic or role-alias mailbox produces no evidence at all,
+  // with the gate's own reason code.
+  const association = fixtureOrganizationDocument({
+    html: readFixture("organization-department-mailboxes.html"),
+    documentUrl: FIXTURE_OTHER_CONTACTS_URL,
+  });
+  for (const [name, reason] of [
+    ["Fixture Juhataja", "ROLE_ALIAS_MAILBOX"],
+    ["Fixture Mueguijuht", "DEPARTMENT_MAILBOX"],
+  ]) {
+    const result = buildNamedMailboxEvidence({
+      document: association,
+      personComparisonKey: fixtureDocumentPersonKey(name),
+      organizationHost: FIXTURE_OTHER_ORGANIZATION_HOST,
+      observedAt: FIXTURE_OBSERVED_AT,
+    });
+    assert.equal(result.ok, false, `${name} must produce no evidence`);
+    assert.equal(result.reason, reason);
+  }
+  // A person the document does not name, a person with no mailbox, a document
+  // the parser did not produce, a third-party host and an unusable instant.
+  assert.equal(build({ personComparisonKey: "nobody here" }).reason, "PERSON_NOT_IN_DOCUMENT");
+  assert.equal(
+    build({ personComparisonKey: fixtureDocumentPersonKey("Fixture Asutaja") }).reason,
+    "NO_MAILBOX_ON_PAGE",
+  );
+  assert.equal(build({ document: { ...document } }).reason, "DOCUMENT_NOT_PARSER_PRODUCED");
+  assert.equal(build({ document: null }).reason, "DOCUMENT_NOT_PARSER_PRODUCED");
+  assert.equal(
+    build({ organizationHost: "directory.example.invalid" }).reason,
+    "SOURCE_NOT_ORGANIZATION_HOST",
+  );
+  assert.equal(build({ observedAt: "2026-06-01" }).reason, "OBSERVATION_TIME_UNUSABLE");
+  assert.equal(build({ organizationHost: "not a host" }).reason, "SOURCE_NOT_ORGANIZATION_HOST");
 });
 
 test("AI99 #3a slice7: a registry person email never becomes named-mailbox evidence", () => {
