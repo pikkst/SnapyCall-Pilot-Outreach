@@ -801,3 +801,25 @@ SEC EDGAR is a separate supplementary disclosure source for reporting entities, 
 9. Synthetic-only tests covering all 50 capability entries, unknown states/sources, collisions, role confusion, stale evidence and the existing Phase 2R §16 invariants.
 
 No real registry records, personal data, live endpoints, scraping, bulk downloads, registry transport, persistence, migrations, Candidate changes, provider execution, staging, merge or deployment are authorized in Phase 3a.
+
+---
+
+## 12. Phase 3R — US source feasibility resolved (2026-12-05)
+
+The USA source-feasibility question this proposal left open is answered in
+[AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md), with evidence
+in [AI99_US_STATE_REGISTRY_MATRIX.md](AI99_US_STATE_REGISTRY_MATRIX.md) and a first-adapter design
+in [AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md](AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md).
+
+Two findings bear directly on this proposal's architecture, and both corroborate it:
+
+- **The two independent role dimensions are not optional in the USA.** No state register examined
+  publishes a person email, and the richest state role data available (Connecticut) distinguishes
+  only officer from director. A commercial decision-maker role can therefore only come from the
+  organization's own corroborated host, exactly as this proposal specifies.
+- **Registry-first was the right call for a different reason than expected.** Portal scraping is
+  blocked outright in 20 of 50 states, so the open-data route is not merely cleaner — it is the
+  only lawful route at scale.
+
+Phase 3b, adapter implementation, live access, paid execution, staging, deployment and merge remain
+HOLD.

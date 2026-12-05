@@ -1173,3 +1173,38 @@ Record state-specific exceptions and distinguish data availability from lawful a
 No live registry requests, scraping, bulk downloads, account or contract registration, API key creation, personal-data ingestion, registry transport, database/persistence/API, migrations, Candidate changes, provider execution, paid requests, campaigns, sending, staging, merge or deployment are authorized by this market-priority amendment.
 
 The Phase 3a offline implementation authorization remains in force with the US-first scope above. Any live state adapter or real personal-data processing requires separate CTO/Founder approval and legal/access review.
+
+---
+
+## 18. Phase 3R outcome — the §17.8 workplan has been executed (2026-12-05)
+
+§17.8 required the next source-feasibility work to cover all 50 states rather than four
+illustrative ones. That work is complete and lives in three documents:
+
+- [AI99_US_STATE_REGISTRY_MATRIX.md](AI99_US_STATE_REGISTRY_MATRIX.md) — the 50-state evidence
+  record, with per-state provenance and explicit unknowns.
+- [AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md) — state
+  prioritization scorecard, decision-maker strategy, cost and funnel model, B2C reuse matrix,
+  implementation sequence and outstanding gates.
+- [AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md](AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md) — the first
+  adapter proposal, with nine documented contract gaps and a bounded amendment that is **not
+  implemented**.
+
+The four headline results, so this report is not read as still-open:
+
+1. Of the categories §17.8 asked to be identified, the answer is: **five states** offer official
+   open data (CO, CT, NY, OR, PA); **twenty** state registry portals returned an explicit
+   automated-access block to a single plain GET; **forty-five** states have no verified automated
+   access path and remain UNKNOWN.
+2. **No US state register examined publishes a person email or the organization's website.** The
+   US registry supplies organization identity, industry, geography and officer *names* only. This
+   confirms rather than contradicts the two-independent-role-dimension model in §10.3 and §17.3.
+3. Recommended first adapter: **Connecticut**, the only verified state publishing a linked
+   officer/director principals register alongside the organization register, with a NAICS code.
+   Fallback: **Colorado**, for organization discovery only — it publishes registered agents and no
+   officers.
+4. **Every candidate fails the licensing eligibility gate.** `marketingReusePermitted` is UNKNOWN
+   for all five states. No state is `IMPLEMENTABLE` and the binding next step is legal review, not
+   engineering.
+
+§17.9's restrictions remain unchanged and were honoured in full during Phase 3R.
