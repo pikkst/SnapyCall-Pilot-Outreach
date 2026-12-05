@@ -813,13 +813,16 @@ in [AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md](AI99_US_REGISTRY_ADAPTER_MVP_PROPO
 
 Two findings bear directly on this proposal's architecture, and both corroborate it:
 
-- **The two independent role dimensions are not optional in the USA.** No state register examined
-  publishes a person email, and the richest state role data available (Connecticut) distinguishes
-  only officer from director. A commercial decision-maker role can therefore only come from the
-  organization's own corroborated host, exactly as this proposal specifies.
-- **Registry-first was the right call for a different reason than expected.** Portal scraping is
-  blocked outright in 20 of 50 states, so the open-data route is not merely cleaner — it is the
-  only lawful route at scale.
+- **The two independent role dimensions are not optional for the US candidate states.** None of
+  the six inspected state schemas publishes a person email, and the richest role data among them
+  (Connecticut) distinguishes only officer from director. A commercial decision-maker role can
+  therefore only come from the organization's own corroborated host, exactly as this proposal
+  specifies. Uninspected states' schemas are UNKNOWN.
+- **Registry-first is corroborated, on narrower grounds than first stated.** Twenty of fifty state
+  portals returned an explicit automated-access block on one date from one network, and four more
+  served JavaScript-only shells; ten produced no usable observation. That makes portal scraping
+  unusable as the *primary* US discovery route — unavailable in at least 40 % of states and
+  unverified in a further 20 % — without establishing a permanent nationwide access condition.
 
 Phase 3b, adapter implementation, live access, paid execution, staging, deployment and merge remain
 HOLD.

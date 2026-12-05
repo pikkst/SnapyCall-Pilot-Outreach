@@ -31,7 +31,8 @@ Evidence classes per [matrix §0](AI99_US_STATE_REGISTRY_MATRIX.md).
 | Source family | `STATE_BUSINESS_REGISTRY` |
 | Datasets used | `n7gp-d28j` Business Master · `ka36-64k6` Principals |
 | Datasets deliberately **not** used | `qh2m-n44y` Agents (no declared licence; agents are excluded by directive §6), `ah3s-bes7` Filing History, `enwv-52we` Name Change History |
-| Why Connecticut | [feasibility §4.5](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md) — weighted score 96.4; the only verified state with a linked officer/director register plus an industry code |
+| Why Connecticut | [feasibility §4.5](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md) — revised weighted score **95.6**; the only verified state with a linked officer/director register plus an industry code |
+| Status of the selection | **Conditional.** Three eligibility gates are unresolved for every candidate state — reuse permission, automated-access permission and access price are all UNKNOWN (feasibility §4.4) |
 
 ---
 
@@ -93,8 +94,10 @@ industry-plus-geography qualifies and an empty or wildcard-only criteria set sti
 
 ## 4. Contract gaps and the proposed bounded amendment
 
-Nine gaps between the documented Connecticut capability and the accepted contract. Each states the
-gap, the evidence, and the smallest amendment that would close it. **None is implemented.**
+**Ten** gaps between the documented Connecticut capability and the accepted contract. Each states
+the gap, the evidence, and the smallest amendment that would close it. **None is implemented.**
+G-10 is new in revision 1, replacing revision 0's overstated claim that the whole retrieval-trust
+boundary was missing (§6).
 
 | # | Gap | Evidence | Proposed bounded amendment |
 | --- | --- | --- | --- |
@@ -107,6 +110,7 @@ gap, the evidence, and the smallest amendment that would close it. **None is imp
 | **G-7** | No field key for a source-declared person role label. CT's `designation` ("Whether designated an officer or director") has no `RegistryFieldKey`; `representationRights` is a different concept and CT has none | **CODE-CONFIRMED FACT**, `REGISTRY_FIELD_KEYS`; matrix §4.1 D | Add `registeredRoleLabel` to `REGISTRY_FIELD_KEYS`. The person record already carries `registeredRoleCode` and `registeredRoleText` fields, so only the **capability** vocabulary is missing |
 | **G-8** | `RegistryAccessChannel` cannot cleanly classify SODA, which is a REST query interface onto a bulk open dataset. Mis-classifying it is not cosmetic: the accepted channel-consistency invariant refuses to combine observations from different channels | **CODE-CONFIRMED FACT**, `registry-field.ts:43-51` and `registry-record.ts` | Either add `OPEN_DATA_REST`, or rule that SODA is `REGISTRY_REST` and document it. A ruling is sufficient; a new value may not be needed. **CTO decision, not an engineering choice** |
 | **G-9** | CT declares `state_or_territory_formation` — the formation *jurisdiction* — but not the counterpart register's identifier. `MAPPING_EVIDENCE_KINDS` offers `REGISTER_DECLARED_CROSS_REFERENCE`, which presumes a counterpart to point at | **CODE-CONFIRMED FACT**, `registry-identity-mapping.ts:55-61`; matrix §4.1 A | **No amendment proposed.** Foreign qualification stays an *attribute* of the CT record. Cross-state mapping to a specific other record remains UNKNOWN and review-only. See §8 |
+| **G-10** | `RecordRetrievalMeta.sourceLocator` is **nullable**, there is no response-content digest member, and no retrieval host is validated against the capability's official host. So the digest binds *which locator was claimed*, not *what bytes returned* nor *from where* | **CODE-CONFIRMED FACT**, `registry-record.ts:498-505`, `registryRecordDigest` at `:663-683` | Require a non-null `sourceLocator` for registry-sourced records; add a `responseContentDigest` member; validate the locator's host against `capability.officialSourceUrl`. All three enter the digest preimage. See §6 |
 
 **Also noted, needing no amendment:** `vatIdentifier` is `NOT_SUPPORTED` for every US state because
 the United States has no VAT. The existing `NOT_SUPPORTED` status expresses this exactly.
@@ -136,22 +140,37 @@ This is the §9B boundary the directive requires the MVP to satisfy before any c
 qualified: **a canonical digest proves internal evidence integrity, not external source
 authenticity.**
 
-Required of any future implementation:
+**Correction (revision 1).** Revision 0 described this boundary as though all of it were new. Most
+of it already exists:
 
-1. A CT registry record may be constructed **only** by a parser that received bytes from a pinned,
-   robots-compliant HTTPS retrieval of `data.ct.gov` over a documented dataset path.
-2. The retrieval provenance — host, full URL, HTTP status, response content digest, retrieval time,
-   dataset id, and the dataset's own `rowsUpdatedAt` — enters the record's digest preimage.
-3. The parser-produced-document origin brand already accepted in Phase 3a extends to the registry
-   parser, so a caller cannot hand a structurally valid record to the builder
-   (**CODE-CONFIRMED FACT**, the `WeakSet` origin brands in `registry-record.ts` and
-   `b2b-organization-jsonld.ts`).
-4. A record whose retrieval provenance is absent, or whose host is not the documented official
-   host, is refused — not downgraded.
+| Already implemented (**CODE-CONFIRMED FACT**) | Where |
+| --- | --- |
+| `RecordRetrievalMeta` with `channel`, `sourceLocator`, `observedAt`, `registerAsOf`, `capabilityVersion`, `adapterPolicyVersion` | `registry-record.ts:498` |
+| All six members enter the record digest preimage | `registryRecordDigest`, `registry-record.ts:663-683` |
+| `validateRetrieval` refuses an unknown access channel or a non-canonical instant | `registry-record.ts` |
+| `WeakSet` origin brands prevent a caller forging a structurally valid record or mailbox evidence | `registry-record.ts`, `b2b-organization-jsonld.ts` |
 
-The digest then proves "this evidence was built from that retrieval"; the retrieval boundary proves
-the source. **Neither is sufficient alone, and this is a requirement on future implementation.
-Phase 3a is not reopened to add it.**
+**What is actually missing — three things, and only three:**
+
+1. **`sourceLocator` is nullable.** A record can be built today with no locator at all. It must be
+   non-null for a registry-sourced record.
+2. **No response-content digest.** The preimage binds which locator was *claimed*, not what bytes
+   came *back*. A digest of the response body must enter the preimage.
+3. **No validated retrieval host.** Nothing ties a record to `data.ct.gov` rather than to any other
+   origin. The locator's host must be validated against the capability's documented official host.
+
+Required of any future implementation, therefore:
+
+- A CT registry record may be constructed **only** by a parser that received bytes from a pinned,
+  robots-compliant HTTPS retrieval of the capability's documented official host over a documented
+  dataset path.
+- The three missing members above join the existing six in the digest preimage.
+- A record whose locator is absent, or whose host is not the documented official host, is **refused
+  — not downgraded**.
+
+The digest then proves "this evidence was built from those bytes"; the pinned retrieval proves the
+origin. **Neither is sufficient alone. This is a requirement on future implementation, and closing
+items 1–3 is part of the bounded amendment in §4, not a Phase 3a reopening.**
 
 ---
 
@@ -182,8 +201,14 @@ separate reviewed amendment with its own scoping argument.
 
 ### 7.3 Duplicate handling
 
-- **Within Connecticut:** identical `organizationRegistryKey` → `SAME_ORGANIZATION`, "the one
-  automatic merge" (**CODE-CONFIRMED FACT**, `COLLISION_OUTCOMES`).
+- **Within Connecticut:** deduplication uses the canonical **`organizationRegistryKey`**
+  (`registry-identity.ts:216` — jurisdiction + registerCode + **entityType** + normalizedIdentifier)
+  compared through `isSameOrganization` (`registry-record.ts:878`). Identical keys →
+  `SAME_ORGANIZATION`, "the one automatic merge" (**CODE-CONFIRMED FACT**, `COLLISION_OUTCOMES`).
+  No other key, and no name/address heuristic, may deduplicate organizations.
+  **Because the key includes `entityType` and CT's `business_type` vocabulary is UNKNOWN, an
+  unstable entity-type string would split one organization into two keys — so the normalization
+  risk in §5 is a dedup correctness risk, not merely an identity-tidiness one.**
 - **Across states:** never merged on name, address, registered agent, website or EIN-like string.
   `SHARED_REGISTERED_AGENT`, `SHARED_POSTAL_ADDRESS`, `SIMILAR_COMPARABLE_NAME` and
   `SHARED_EIN_LIKE_STRING` are review-only signals and can only raise a review
@@ -245,9 +270,10 @@ Design:
 
 | Item | Value |
 | --- | --- |
-| Registry monetary cost | `monetaryCostCentsPerCall` = 0, recorded in the **capability** |
-| Budget ledger | **Not used for registry calls.** `server/research-budget.js` requires "a separately validated provider-specific price contract"; a zero-fee source has none, and inventing a tariff to satisfy the ledger would corrupt it |
-| What does bound registry calls | a per-campaign registry-call cap plus the §9.2 pacing ceiling. **The per-register governance mechanism this needs does not exist yet** (Phase 2R §11.3; feasibility §6 conclusion 3) |
+| Registry monetary cost | **`monetaryCostCentsPerCall` = `null` / UNKNOWN.** Correction P1-02: revision 0 recorded `0`. No official source publishes a price for `data.ct.gov`, **and none states that access is free**. Absence of a documented fee is not a documented zero, and the capability must not assert one |
+| Consequence | **An UNKNOWN price must be established before any live call.** It is question 3 in the operator clarification list (feasibility §12.9) and a stop condition for the pilot (feasibility §13.4) |
+| Budget ledger | **Not usable for registry calls while the price is UNKNOWN.** `server/research-budget.js` admits only "a separately validated provider-specific price contract"; a source with no established price has none, and inventing a zero tariff to satisfy the ledger would corrupt it |
+| What does bound registry calls | a per-campaign registry-request cap plus the §9.2 pacing ceiling. **The per-register governance mechanism this needs does not exist yet** (Phase 2R §11.3; feasibility §6 conclusion 3) |
 | Provider spend | unchanged: existing reserve/settle, immutable approval envelope, price version, idempotency, task leases |
 | "Free" is not "no exposure" | Phase 2R §11.4 applies. Continuity risk is explicit: Connecticut reserves "the right to discontinue availability of content … at any time and for any reason" |
 
@@ -289,11 +315,12 @@ A Connecticut `RegistryCapability` would declare, and must not overstate:
 | `legalRepresentativeCharacterizationSupported` | **`UNKNOWN`.** CT publishes "officer or director"; whether that constitutes a legal-representative characterization under Connecticut law is not established and must not be assumed |
 | `search.byCriteria` | `CONDITIONAL` — source supports it, the contract cannot yet express it (G-1…G-6) |
 | `search.byRepresentativeName` | `CONDITIONAL` — source supports it, the contract requires organization scope |
-| `licence.marketingReusePermitted` | **`UNKNOWN` — the blocking gate** |
+| `licence.marketingReusePermitted` | **`UNKNOWN` — blocking gate 1 of 3** |
 | `licence.attributionRequired`, `bulkUseRestricted` | `UNKNOWN` |
-| `access.automatedAccessPermitted` | `UNKNOWN` |
-| `access.*` numeric limits | `null` |
-| `coverage` | `DOCUMENTATION_VERIFIED`. **Not `IMPLEMENTABLE`**, because licence reuse is UNKNOWN |
+| `access.automatedAccessPermitted` | **`UNKNOWN` — blocking gate 2 of 3.** A permissive `robots.txt` is an access policy, not a permission, and must not be recorded as one |
+| `access.monetaryCostCentsPerCall` | **`null` / `UNKNOWN` — blocking gate 3 of 3.** Not `0` |
+| `access.*` other numeric limits | `null` — no operator quota is published |
+| `coverage` | `DOCUMENTATION_VERIFIED`. **Not `IMPLEMENTABLE`**, because reuse permission, automated-access permission and access price are all UNKNOWN |
 | `lastTermsReviewAt` | 2026-12-05 |
 
 ---
@@ -381,7 +408,7 @@ them.
 | No parallel registry identity model | none introduced | **confirmed** |
 | No duplicate provider infrastructure | website and leadership-page retrieval reuse the existing B2C modules | **confirmed** |
 | No alternative contact persistence | none introduced; no persistence at all is proposed | **confirmed** |
-| Contract amendments | nine gaps in §4, proposed in documentation only | **not implemented** |
+| Contract amendments | ten gaps in §4, proposed in documentation only | **not implemented** |
 
 ---
 

@@ -2,8 +2,12 @@
 
 **Phase:** 3R (research and documentation only).
 **Status:** evidence record. No runtime, schema or catalogue change accompanies it.
-**Matrix version:** `us-state-registry-matrix-2026-12-05`.
+**Matrix version:** `us-state-registry-matrix-2026-12-06-r1`.
 **Date researched:** 2026-12-05. Every reachability observation in §3 was taken on that date.
+**Revision 1 (2026-12-06):** corrections P1-01 (evidence scope), P1-02 (registry access price is
+UNKNOWN, not zero) and P1-03 (robots directives are not automated-access permission) applied. The
+underlying observations are unchanged; what changed is how widely they are claimed to generalise.
+See [feasibility §14](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md) for the finding-by-finding summary.
 **Baseline:** `356cb024a76bcf72d824c96a030ff6e8b6223313` (accepted `main`; PR #217 merged).
 **Companion documents:** [Phase 3R feasibility and prioritization](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md) ·
 [First adapter MVP proposal](AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md) ·
@@ -105,14 +109,20 @@ CKAN portal, an FTP server or an ArcGIS service that this catalogue does not ind
 states therefore remain **UNKNOWN**, not NOT_SUPPORTED.
 
 **Twenty of fifty state registry portals refused a single plain HTTPS GET of their public search
-page** with an explicit block (§3.2). Per §11 no access restriction may be bypassed, so for those
-states portal-based automated discovery is not available to this system at all, whatever the pages
-behind the block may contain.
+page** with an explicit block, on one date from one network (§3.2). That is an **observed HTTP
+access restriction**, which is a different thing from an established legal restriction and a
+different thing again from a permanent property of those hosts. Per §11 no access restriction may
+be bypassed, so each observed block is binding on this system **as observed**; whether it would
+recur from another network, or reflects any legal prohibition, is **UNKNOWN**.
 
-The one state whose evidence supports a first adapter is **Connecticut**, and the reason is
-narrow and specific: it is the only state found that publishes the organization register and a
-separate **officer/director principals** register as two linked, daily-refreshed, Public Domain
-datasets, with an industry classification code on the organization record.
+The one state whose **source capability** supports a first adapter is **Connecticut**, and the
+reason is narrow and specific: it is the only state found that publishes the organization register
+and a separate **officer/director principals** register as two linked, daily-refreshed, Public
+Domain datasets, with an industry classification code on the organization record.
+
+That is a statement about capability only. **No state's access permission, reuse permission or
+access price is established by this document**, so Connecticut is a conditional candidate and not
+an implementable source (§7, §8).
 
 ---
 
@@ -205,10 +215,15 @@ Three readings follow, and the difference between them matters.
 - **OFFICIAL SOURCE FACT.** Twenty states' registry hosts returned an explicit refusal. Arizona's
   said "Access Blocked", Montana's "Access Restricted", North Dakota's "Security Check". These are
   the operators' own access controls.
-- **INFERENCE.** Portal-scraping discovery is not a viable architecture for the United States. It
-  is blocked outright in 40 % of states, requires a JavaScript runtime in others, and §11 forbids
-  bypassing any of it. This independently supports the registry-first, open-data-first design the
-  accepted architecture already took.
+- **INFERENCE, bounded to the evidence.** Portal-scraping discovery is not a viable architecture
+  **for the twenty states whose blocks were observed**, because §11 forbids bypassing them. Four
+  more states served JavaScript-only shells, which is an implementation obstacle rather than a
+  refusal. Generalising this into a nationwide conclusion would exceed the evidence: ten states
+  produced no usable observation at all. What the evidence does support is narrower and still
+  decisive — **a portal-scraping strategy cannot be relied on as the primary US discovery route,
+  being unavailable in at least 40 % of states and unverified in a further 20 %.** That is
+  consistent with the accepted registry-first design and is offered as corroboration of it, not as
+  proof that no portal route could ever work.
 - **UNKNOWN, and not to be read as a block.** The nine network failures are properties of this
   development environment, not of the states. Texas in particular failed DNS resolution for three
   separate official hosts from two different clients, so **nothing about Texas is established by
@@ -296,12 +311,19 @@ Two consequences, both load-bearing for the MVP proposal:
 | Token registration cost | "You can obtain an application token by registering for one in your Socrata profile." No contract, payment or organizational identity requirement is stated. Obtaining one is **not authorized** in this phase. |
 | Commercial-use / redistribution terms for the data | **Not addressed by the platform documentation.** Data terms come from each dataset's own licence and its portal's terms. The documentation site's own CC BY-NC-SA notice applies to the documentation, not to any dataset, and must not be read across. |
 
-**Critical UNKNOWN common to all five.** No portal publishes a numeric request quota. An adapter
-cannot therefore pin `maxRequestsPerWindow`, `windowSeconds`, `maxConcurrentRequests` or
-`maxResponsesPerDay` in `RegistryAccessPolicy` from documentation
-(**CODE-CONFIRMED FACT**, `server/b2b/registry-capability.ts`). Those slots must stay `null` and
-the adapter must derive its own self-imposed bound from `Crawl-delay: 1` — a self-imposed bound,
-explicitly not an operator-granted allowance.
+**Three critical UNKNOWNs common to all five.**
+
+1. **No numeric request quota is published.** An adapter cannot pin `maxRequestsPerWindow`,
+   `windowSeconds`, `maxConcurrentRequests` or `maxResponsesPerDay` in `RegistryAccessPolicy` from
+   documentation (**CODE-CONFIRMED FACT**, `server/b2b/registry-capability.ts`). Those slots must
+   stay `null`, and the adapter must derive its own bound from `Crawl-delay: 1` — a **self-imposed**
+   bound, explicitly not an operator-granted allowance.
+2. **No price is published, and no source states that access is free.** `monetaryCostCentsPerCall`
+   must stay `null` / UNKNOWN. Absence of a documented fee is not a documented zero.
+3. **No source grants automated access as a permission.** `robots.txt` is an access *policy* that
+   tells a crawler which paths it may request; it is not a licence, and it is emphatically not
+   commercial reuse permission. `automatedAccessPermitted` stays `UNKNOWN` for all five states, and
+   no amount of robots-level permissiveness may be read as satisfying a licensing or legal gate.
 
 ---
 
@@ -360,8 +382,8 @@ that carries an industry classification code.
 | Update frequency | "Daily" on master, principals and agents | OFFICIAL SOURCE FACT (`Details.Update Frequency`) |
 | Observed last refresh | Master 2026-12-05T12:52:19Z; Principals 2026-12-05T10:40:00Z; Agents 2026-12-05T09:15:27Z | MEASURED OBSERVATION |
 | Authentication | None for reading; app token optional/recommended (see §4.0) | OFFICIAL SOURCE FACT |
-| Contract or subscription | None documented | OFFICIAL SOURCE FACT (absence on the pages read) |
-| Monetary cost | None documented | OFFICIAL SOURCE FACT (absence) |
+| Contract or subscription | None documented on the pages read | OFFICIAL SOURCE FACT (absence) |
+| Monetary cost | **UNKNOWN.** No price is published, and **no official source states that access is free.** An absence of a documented fee is not a documented zero price, and must not be recorded as one | UNKNOWN |
 | Rate / concurrency limit | **UNKNOWN** — none published (§4.0) | UNKNOWN |
 | Separate paid bulk product | **UNKNOWN.** None found on `business.ct.gov` or `data.ct.gov`; the Secretary of the State's own business-services page returned 404 at the URL tried | UNKNOWN |
 
@@ -492,9 +514,10 @@ whether a per-record change timestamp is obtainable; total row count.
 | Incremental updates | **UNKNOWN** | No per-record change timestamp documented |
 | Companion datasets | Trade Names `u7sb-g482`, Transaction History `casm-dbbj`, Trademarks `d3m2-b6we`, UCC filings | OFFICIAL SOURCE FACT |
 
-**The Colorado verdict in one line:** the biggest, freshest, cheapest organization-discovery
-source found — and it contributes **nothing** to decision-maker discovery. A Colorado adapter would
-hand every person-finding job to the organization's own website.
+**The Colorado verdict in one line:** the biggest and freshest organization-discovery source found
+— at an **UNKNOWN** access price, like every other state here — and it contributes **nothing** to
+decision-maker discovery. A Colorado adapter would hand every person-finding job to the
+organization's own website.
 
 **Remaining uncertainty:** commercial and marketing reuse (terms are silent; the required
 disclaimer and the reserved right to compel termination of use are *constraints*, not a grant);
@@ -597,7 +620,8 @@ Agency "Department of State (DOS)".
 | Person email | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Incremental change feed | ✗ documented | UNKNOWN | partial (`k4vb-judh`, 30-day) | ✗ | ✗ |
 | Numeric rate limit published | ✗ | ✗ | ✗ | ✗ | ✗ |
-| Registry access cost | none documented | none documented | none documented | none documented | none documented |
+| **Registry access cost** | **UNKNOWN** | **UNKNOWN** | **UNKNOWN** | **UNKNOWN** | **UNKNOWN** |
+| Access cost basis | no price published and no official statement that access is free — in all five states | | | | |
 | **Marketing reuse permitted** | **UNKNOWN** | **UNKNOWN** | **UNKNOWN** | **UNKNOWN** | **UNKNOWN** |
 
 ### 5.2 Two findings that apply to every state examined
@@ -609,17 +633,25 @@ and social security numbers of business entity members … is not made of record
 `business_email_address` is an **organization** mailbox and its Agents dataset `email` is an
 **agent** mailbox; both are excluded by the accepted mailbox policy and §6.
 
-**INFERENCE, and the central architectural consequence of this phase:** in the United States the
-registry can deliver organization identity, industry, geography and *names of officers*. It can
-never deliver the email. Email attribution must come from the organization's own verified website,
-through the already-accepted named-mailbox evidence gate. Any plan that assumes a registry email
-field for the USA is unimplementable.
+**INFERENCE, and the central architectural consequence of this phase — stated at the width the
+evidence actually supports:** across the **six** state schemas inspected (CO, CT, NY, OR, PA plus
+California's documented field list), the register delivers organization identity, industry,
+geography and *names of officers*, and **no inspected schema contains a person email field**. This
+is a documented absence in inspected schemas, **not** a nationwide finding: 44 states' schemas were
+not inspected and their person-email availability is **UNKNOWN**.
 
-**No state register examined publishes the organization's website either.** Connecticut, Colorado,
+The design consequence holds regardless, because it is driven by the states that *are* candidates:
+for any adapter built on an inspected schema, email attribution must come from the organization's
+own verified website through the accepted named-mailbox evidence gate. A plan that assumes a
+registry email field in **Connecticut or Colorado** is unimplementable on the inspected evidence;
+whether some uninspected state publishes one is an open question, and a cheap one to answer if a
+state ever becomes a candidate.
+
+**No inspected state schema publishes the organization's website either.** Connecticut, Colorado,
 New York and Pennsylvania have no URL column at all; Oregon's `business_details` links back to the
 registry, not to the company. So the "official website identification" stage of the §2 pipeline
-cannot be served by the registry in any verified state and must use the existing approved search
-providers.
+cannot be served by the registry in **any of the five verified states** and must use the existing
+approved search providers. Availability in uninspected states is **UNKNOWN**.
 
 ---
 
@@ -693,6 +725,15 @@ Stated plainly, because the temptation to over-read a long document is real.
    initial-publish figure, not a current count and not a count of qualifying organizations.
 8. **No numeric rate limit is established anywhere.** `Crawl-delay: 1` is a self-imposed ceiling
    derived from a robots directive, not an operator allowance.
+9. **No registry access price is established anywhere.** Five states publish no fee *and* no
+   statement that access is free. The operating cost of every candidate is **UNKNOWN**, and this
+   document contains no zero-price finding for any state.
+10. **No state's automated-access permission is established.** A permissive `robots.txt` is not a
+    permission to reuse data commercially. Observed HTTP behaviour and legal permission are
+    separate axes, and this document establishes facts only on the first.
+11. **Nothing here is a nationwide finding.** Every schema-level statement is scoped to the six
+    schemas inspected; every access statement is scoped to one date and one network. Claims about
+    the other 44 states, or about what those hosts would do from elsewhere, are **UNKNOWN**.
 
 ---
 
@@ -705,6 +746,12 @@ authorized change would move five rows from `NOT_ASSESSED` to `DOCUMENTATION_VER
 `licence` and `access` records — with every unestablished slot left `null` or `"UNKNOWN"` exactly
 as the fail-closed builder leaves them today.
 
-No row may move to `IMPLEMENTABLE` on this evidence, because
-`licence.marketingReusePermitted` is `UNKNOWN` for all five.
+No row may move to `IMPLEMENTABLE` on this evidence, because **three** independent slots are
+`UNKNOWN` for all five states:
+
+- `licence.marketingReusePermitted` — no source grants commercial/marketing reuse;
+- `access.automatedAccessPermitted` — no source grants automated access as a permission;
+- `access.monetaryCostCentsPerCall` — no source establishes a price, and absence of a fee is not a
+  zero.
+
 `IMPLEMENTED` and `LIVE_VERIFIED` remain refused.

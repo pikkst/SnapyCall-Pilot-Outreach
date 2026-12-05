@@ -1187,7 +1187,7 @@ illustrative ones. That work is complete and lives in three documents:
   prioritization scorecard, decision-maker strategy, cost and funnel model, B2C reuse matrix,
   implementation sequence and outstanding gates.
 - [AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md](AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md) — the first
-  adapter proposal, with nine documented contract gaps and a bounded amendment that is **not
+  adapter proposal, with ten documented contract gaps and a bounded amendment that is **not
   implemented**.
 
 The four headline results, so this report is not read as still-open:
@@ -1196,15 +1196,20 @@ The four headline results, so this report is not read as still-open:
    open data (CO, CT, NY, OR, PA); **twenty** state registry portals returned an explicit
    automated-access block to a single plain GET; **forty-five** states have no verified automated
    access path and remain UNKNOWN.
-2. **No US state register examined publishes a person email or the organization's website.** The
-   US registry supplies organization identity, industry, geography and officer *names* only. This
-   confirms rather than contradicts the two-independent-role-dimension model in §10.3 and §17.3.
-3. Recommended first adapter: **Connecticut**, the only verified state publishing a linked
-   officer/director principals register alongside the organization register, with a NAICS code.
-   Fallback: **Colorado**, for organization discovery only — it publishes registered agents and no
-   officers.
-4. **Every candidate fails the licensing eligibility gate.** `marketingReusePermitted` is UNKNOWN
-   for all five states. No state is `IMPLEMENTABLE` and the binding next step is legal review, not
-   engineering.
+2. **No *inspected* state schema publishes a person email or the organization's website** — six
+   schemas inspected (CO, CT, NY, OR, PA, plus California's documented field list). Availability in
+   the 44 uninspected states is UNKNOWN. For the actual candidates the registry supplies
+   organization identity, industry, geography and officer *names* only, which confirms rather than
+   contradicts the two-independent-role-dimension model in §10.3 and §17.3.
+3. Recommended first adapter, **conditionally**: **Connecticut**, the only verified state publishing
+   a linked officer/director principals register alongside the organization register, with a NAICS
+   code. Fallback: **Colorado**, for organization discovery only — it publishes registered agents
+   and no officers.
+4. **Every candidate fails three eligibility gates, all unresolved.** For all five states,
+   `licence.marketingReusePermitted`, `access.automatedAccessPermitted` and
+   `access.monetaryCostCentsPerCall` are each UNKNOWN — no source grants commercial reuse, none
+   grants automated access as a permission, and none establishes a price or states that access is
+   free. No state is `IMPLEMENTABLE`; the binding next steps are legal counsel and registry-operator
+   clarification, not engineering.
 
 §17.9's restrictions remain unchanged and were honoured in full during Phase 3R.
