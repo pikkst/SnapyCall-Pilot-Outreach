@@ -118,9 +118,13 @@ test("AI99 #3a adapter: a search must name something and is clamped", () => {
     normalizeSearchCriteria({ organizationName: "Fixture", entityTypes: [" OÜ "], maxResults: 1 }).entityTypes,
     ["OÜ"],
   );
-  // A criteria-free search would be an enumeration request.
-  assert.throws(() => normalizeSearchCriteria({ maxResults: 5 }), /identifier or an organization name/);
-  assert.throws(() => normalizeSearchCriteria({ entityTypes: ["OÜ"], maxResults: 5 }), /identifier or an organization name/);
+  // A criteria-free search would be an enumeration request. Phase 3b-A keeps
+  // that refusal and restates it as "at least one bounded selective
+  // criterion" (directive §4, gap G-6), so the message changed and the
+  // behaviour did not: both of these are still refused, and an entity-type
+  // filter is still not a search on its own.
+  assert.throws(() => normalizeSearchCriteria({ maxResults: 5 }), /bounded selective criterion/);
+  assert.throws(() => normalizeSearchCriteria({ entityTypes: ["OÜ"], maxResults: 5 }), /bounded selective criterion/);
   assert.throws(() => normalizeSearchCriteria({ organizationName: "<b>x</b>", maxResults: 5 }), /usable text/);
   assert.throws(() => normalizeSearchCriteria({ organizationName: "Fixture", maxResults: 0 }), /positive integer/);
   assert.throws(() => normalizeSearchCriteria({ organizationName: "Fixture", maxResults: 1.5 }), /positive integer/);
