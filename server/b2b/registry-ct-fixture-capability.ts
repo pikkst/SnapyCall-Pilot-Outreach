@@ -46,6 +46,7 @@ import {
   CT_BUSINESS_MASTER_DATASET_ID,
   CT_PROJECTED_COLUMNS,
   CT_PROJECTION_POLICY_VERSION,
+  excludedColumnReasonCode,
 } from "./registry-ct-dataset.ts";
 
 /** Matches the accepted Phase 3a adapter policy version, unchanged. */
@@ -59,6 +60,56 @@ const TERMS_REVIEWED_AT = "2026-12-05";
  * comment. No code path in this slice may treat this capability as invocable.
  */
 export const CT_FIXTURE_CAPABILITY_DISPATCHABLE = false;
+
+/**
+ * What this descriptor describes, as a constant a test can assert.
+ *
+ * Revision 1 accepts the projected-view modelling only on the condition that it
+ * cannot be mistaken for a statement about the whole source. Three things carry
+ * that condition: this constant, the register display name, and
+ * `ctFieldsWithheldByProjectionPolicy` below, which names the fields whose
+ * NOT_SUPPORTED is OUR policy rather than the register's limit.
+ */
+export const CT_CAPABILITY_SCOPE = "ONE_DATASET_PROJECTED_VIEW" as const;
+
+export interface CtWithheldField {
+  /** The accepted capability field name this concerns. */
+  readonly field: string;
+  /** The Business Master column it would have come from. */
+  readonly column: string;
+  /** The exclusion reason code that column carries in the projection policy. */
+  readonly reasonCode: string;
+}
+
+/**
+ * The fields this capability declares NOT_SUPPORTED because WE do not ask for
+ * them, not because the register does not have them.
+ *
+ * This is the distinction the accepted `FieldStatus` vocabulary cannot express,
+ * reported as bounded data for exactly the two fields it applies to rather than
+ * by adding a global vocabulary value. Every other NOT_SUPPORTED on this
+ * descriptor is a fact about the source or about R-4: `vatIdentifier` because
+ * the United States has no VAT, the representative fields because the
+ * Principals and Agents datasets are not queried at all.
+ *
+ * A reviewer reading `organizationEmail: "NOT_SUPPORTED"` should be able to
+ * find out which kind it is without reading a comment, which is what this is
+ * for.
+ */
+export function ctFieldsWithheldByProjectionPolicy(): readonly CtWithheldField[] {
+  return Object.freeze([
+    Object.freeze({
+      field: "organizationEmail",
+      column: "business_email_address",
+      reasonCode: excludedColumnReasonCode("business_email_address") ?? "UNKNOWN",
+    }),
+    Object.freeze({
+      field: "alternativeNames",
+      column: "business_name_in_state_country",
+      reasonCode: excludedColumnReasonCode("business_name_in_state_country") ?? "UNKNOWN",
+    }),
+  ]);
+}
 
 export const US_CT_BUSINESS_MASTER_PROJECTED: RegistryCapability = defineRegistryCapability({
   capabilityVersion: "us-ct-business-master-projected-capability-v1",

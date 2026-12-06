@@ -1,7 +1,16 @@
 # AI99 Phase 3b-A — First Connecticut Registry Adapter, Offline Implementation
 
-**Status:** offline implementation complete and under review. **Live access, real personal data,
-paid execution, persistence, staging, deployment and merge remain on HOLD.**
+**Status:** offline implementation complete and under review; **revision 1** applies the CTO
+directive's bounded query-integrity correction. **Live access, real personal data, paid execution,
+persistence, staging, deployment and merge remain on HOLD.**
+
+**Revision 1 scope** (directive on HEAD `5cd13f7b5a0622a4a8f13c1181e9da5cdfbfe6ec`): complete the
+canonical query-plan validation at the consuming boundary (§11), preserve the enumeration refusal
+there, add the adversarial regression suite, and reconcile the projection documentation (§5). The
+accepted architecture is unchanged: no redesign of the registry-first adapter, the criteria
+contract, the identity model, the date semantics, the synthetic vocabulary boundary, the
+source-side projection, the observation and record digests, the offline isolation, or the
+fifty-state `NOT_ASSESSED` catalogue.
 
 **Baseline:** `main` at `53d7f353cefd6b31f19737815f5ec3aaa189bca9` (PR #220, documentation-only,
 merged with applicable main-push CI verified).
@@ -28,14 +37,15 @@ G-1 … G-10).
 | File | Change |
 | --- | --- |
 | `server/b2b/registry-adapter.ts` | **Amended**: `RegistrySearchCriteria` gains four optional narrowing criteria and a continuation; `normalizeSearchCriteria` gains the selectivity precondition; `searchCriteriaDigest` added |
-| `server/b2b/registry-ct-dataset.ts` | **New**: dataset identity, the projection allowlist, the named exclusions, the fail-closed column check, the fixture-only vocabulary, PD-GATE-01 … PD-GATE-04 in code |
-| `server/b2b/registry-ct-query.ts` | **New**: criteria → frozen query plan → canonical encoding; plan digest; projection assertion |
+| `server/b2b/registry-ct-dataset.ts` | **New**: dataset identity, the projection allowlist, the named exclusions, the fail-closed column check, the fixture-only vocabulary, PD-GATE-01 … PD-GATE-04 in code. **Revision 1**: the three-category column disposition and `ctProjectionPolicyStatement()`; the known-vocabulary index (`findCtVocabulary`) a consuming boundary re-checks a clause against |
+| `server/b2b/registry-ct-query.ts` | **New**: criteria → frozen query plan → canonical encoding; plan digest. **Revision 1**: `assertProjectedPlan` completed into the full canonical-plan validator; the closed clause table `CT_WHERE_TERM_SPECS`; the bounded failure vocabulary `CT_PLAN_FAILURES` |
 | `server/b2b/registry-ct-parse.ts` | **New**: synthetic page → canonical records plus Connecticut attributes; page evidence digest |
 | `server/b2b/registry-ct-discovery.ts` | **New**: keyset continuation, deduplication, terminal conditions, and the non-dispatchable adapter object |
-| `server/b2b/registry-ct-fixture-capability.ts` | **New**: the synthetic, explicitly non-dispatchable capability descriptor |
+| `server/b2b/registry-ct-fixture-capability.ts` | **New**: the synthetic, explicitly non-dispatchable capability descriptor. **Revision 1**: `CT_CAPABILITY_SCOPE` and `ctFieldsWithheldByProjectionPolicy()`, so a `NOT_SUPPORTED` that is our policy is distinguishable from one that is the source's limit |
 | `test/helpers/b2b-ct-fixtures.js` | **New**: synthetic rows, pages, retrieval metadata and criteria |
 | `test/b2b-ct-discovery-criteria.test.js` | **New** — 10 tests |
-| `test/b2b-ct-query-projection.test.js` | **New** — 9 tests |
+| `test/b2b-ct-query-projection.test.js` | **New** — 11 tests (**revision 1**: 2 added for the reconciled projection policy and the withheld-field distinction; 2 existing assertions strengthened — see §11.4) |
+| `test/b2b-ct-query-plan-integrity.test.js` | **New in revision 1** — 11 tests. Every one bypasses the planner and submits a hand-built plan, with a correctly recomputed digest, to the consuming boundary |
 | `test/b2b-ct-record-parse.test.js` | **New** — 13 tests |
 | `test/b2b-ct-pagination.test.js` | **New** — 9 tests |
 | `test/b2b-ct-offline-isolation.test.js` | **New** — 6 tests |
@@ -124,7 +134,7 @@ rather than `SUPPORTED`. The date itself is not discarded: it is reported as
 
 | Property | Evidence |
 | --- | --- |
-| Exact allowlist on every plan | `CT_PROJECTED_COLUMNS`, frozen and sorted; `assertProjectedPlan` refuses a plan that does not carry it exactly, and refuses one built under a different policy digest |
+| Exact allowlist on every plan | `CT_PROJECTED_COLUMNS`, frozen and sorted; `assertProjectedPlan` requires it **index by index**, so a reordered projection and one with a duplicated allowed column are refused as well as a widened or truncated one, and so is a plan built under a different policy version or digest |
 | No wildcard query constructible | No code path emits `*`; the encoder always emits `$select` from the allowlist |
 | No clause on an unprojected column | `term()` throws: a filter on a column we refused to retrieve would still have the source read it for us |
 | Excluded columns unreachable | Tested per column across all five exclusion groups, against the `$select` value and the whole request line |
@@ -139,14 +149,57 @@ rather than `SUPPORTED`. The date itself is not discarded: it is reported as
 self-certifications), natural-person attributes (`citizenship`, `formation_place`), all street-level
 and records/mailing addresses, `business_email_address`, and columns unnecessary for the purpose.
 
-### Correction to feasibility §12.10.4
+### The canonical projection policy — 13-versus-15 reconciled
 
 The §12.10.4 prose summarises its allowlist as "**Thirteen** of 63 columns", but the table
-**enumerates fifteen column names**. The enumeration is the policy and the count is a miscount: the
-implementation projects **15** columns and the named exclusions are **48**, not 50. The enumerated
-column set is unchanged — only the arithmetic in the prose was wrong. `ctProjectionCoverage()`
-reports projected, named-exclusion and unenumerated-remainder counts so the arithmetic is checkable
-rather than asserted.
+**enumerates fifteen column names**. The enumeration is the policy and the count is a miscount. The
+enumerated column set is unchanged; only the arithmetic in the prose was wrong.
+
+The second half of the same confusion was treating everything outside the projection as one
+category. It is three, and `ctColumnDisposition()` returns which:
+
+| Disposition | Count | What it means | Carries a reason? |
+| --- | --- | --- | --- |
+| `DOCUMENTED_AND_PROJECTED` | **15** | The source documents the column (matrix §4.1, from the operator's own metadata read 2026-12-05) and this access path asks for it | n/a |
+| `DOCUMENTED_AND_EXCLUDED_BY_POLICY` | **25** | The source documents it, we read the documentation, and our own §12.10 minimisation policy declines to collect it | **Yes** — one of five allowlisted reason codes, per column |
+| `NOT_ENUMERATED_AVAILABILITY_UNKNOWN` | **23** | Inside the operator's own 63-column count, but never enumerated by the matrix: what it carries is **UNKNOWN to us** | No — we have no fact about it to reason from |
+
+So **48 of 63 columns are not requested**, of which 25 are a minimisation decision and 23 are simply
+unassessed. Both groups are excluded by the allowlist equally firmly — an unnamed column is not
+projected — but reporting the third group as a minimisation decision would overstate what was
+assessed, and reporting it as "excluded for cause" would be false.
+
+The exact accepted projection, in canonical order, is the **policy**, bound to
+`CT_PROJECTION_POLICY_VERSION` = `us-ct-organization-only-projection-v1` and to
+`ctProjectionPolicyDigest()`, which every query plan carries and
+`assertProjectedPlan` re-derives:
+
+`accountnumber`, `billingcity`, `billingpostalcode`, `billingstate`, `business_type`,
+`country_formation`, `date_registration`, `dissolution_date`, `id`, `naics_code`,
+`naics_sub_code`, `name`, `state_or_territory_formation`, `status`, `sub_status`
+
+`ctProjectionPolicyStatement()` returns all of the above as data — the projection, the exclusion
+groups with their reasons, the three counts, the arithmetic, and `notAStatementAbout` — so the
+documentation and the tests read the same source rather than agreeing by hand.
+
+### What the projected-view modelling does NOT say
+
+The capability descriptor is declared for the Business Master **as projected**, because the accepted
+`FieldStatus` vocabulary has no value for "the channel carries this field and our own policy
+declines to collect it". Revision 1 keeps that modelling and makes it unmistakable rather than
+introducing a global `FieldStatus` value for one dataset's projection:
+
+- `CT_CAPABILITY_SCOPE` is `ONE_DATASET_PROJECTED_VIEW`, asserted by test.
+- the register display name says "projected view", and `coverageLimitations` names the policy
+  version and the fields the raw dataset does carry.
+- `ctFieldsWithheldByProjectionPolicy()` names the **two** fields whose `NOT_SUPPORTED` is ours —
+  `organizationEmail` (`business_email_address`, `MAILBOX`) and `alternativeNames`
+  (`business_name_in_state_country`, `NOT_NECESSARY_FOR_PURPOSE`) — so a reviewer can tell them from
+  a `NOT_SUPPORTED` that is a fact about the source (`vatIdentifier`: the United States has no VAT)
+  or about R-4 (the representative fields: the Principals and Agents datasets are not queried).
+
+A field this projection does not carry is **not** a field the source lacks, and nothing in the
+descriptor may be read as a statement about what the Business Master as a whole can answer.
 
 ---
 
@@ -259,20 +312,26 @@ keeps `business_email_address` off the allowlist entirely, and requirement R-4 m
 | `npm run typecheck` | **pass** (both `tsconfig.json` and `tsconfig.b2b.json`) |
 | `npm run check` | **pass** |
 | `npm run db:validate` | **pass** — schema valid, and no schema change was made |
-| `npm test` | **1299 tests: 1223 pass, 3 fail, 73 skipped** — all three failures are pre-existing. The 73 skips are the existing database-gated suites, which skip without an approved disposable database |
+| `npm test` | **revision 1: 1312 tests, 1236 pass, 3 fail, 73 skipped** (initial submission: 1299 / 1223 / 3 / 73) — all three failures are pre-existing. The 73 skips are the existing database-gated suites, which skip without an approved disposable database |
 | `npm run build` | **pass** (the chunk-size warning is pre-existing) |
 | `npm run db:deploy` | **not run.** This slice needs no migration and the gate requires a verified disposable database |
 
 The three failing tests — `renewed Gemini discovery still requires account gate and a matching new
 approval`, `enabled monitoring without a database fails closed`, and `enqueue CLI refuses enabled
 execution without explicit DB config` — were **confirmed to fail identically on the clean baseline
-at `53d7f35`** with this branch's work stashed. They are the pre-existing Prisma/`.env`
+at `53d7f35`**, and re-confirmed for revision 1 to fail identically on `5cd13f7` with the
+revision's work stashed (`git stash push --include-untracked -- server/b2b <the three CT test
+files>`, the three suites run, then `git stash pop`). They are the pre-existing Prisma/`.env`
 environment-loading issue the CTO assigned to a separate engineering task, and none of the three
 files imports the B2B layer. **It is worth noting for that task that the mechanism makes those
 fail-closed guards ineffective on any machine with a local `.env`, which is a correctness question
 and not only test hygiene.**
 
-New tests added: **47** across five files.
+New tests added: **60** across six files (47 in the initial submission, 13 more in revision 1).
+
+Per-file: `b2b-ct-discovery-criteria` 10, `b2b-ct-query-projection` 11,
+`b2b-ct-record-parse` 13, `b2b-ct-pagination` 9, `b2b-ct-offline-isolation` 6,
+`b2b-ct-query-plan-integrity` 11.
 
 ---
 
@@ -292,3 +351,143 @@ close three things at once:
 The cheaper route to the first two is the operator inquiry, which is already drafted and unsent.
 **Either route is a separate authorization**: live access, credential creation and personal-data
 processing are all on hold, and the legal gates in §7 are not addressed by either.
+
+---
+
+## 11. Revision 1 — the completed query-plan trust boundary
+
+### 11.1 The finding
+
+`assertProjectedPlan` checked projection length, allowlisted membership, and digest consistency.
+That is not a trust boundary. `encodeCtDiscoveryQuery` and `parseCtDiscoveryPage` both accept a
+plan as a VALUE, and the plan digest is **unkeyed**: anyone who can build a plan can recompute it.
+A caller could therefore hand-build a malformed plan, recompute `planDigest`, and submit it
+directly — bypassing every rule that lived only in `planCtDiscoveryQuery`.
+
+The corollary is the design rule revision 1 implements: **a matching digest never substitutes for
+semantic validation**, so the digest is checked **last** and every rule below holds without it.
+
+### 11.2 What the boundary now validates
+
+One function — the existing `assertProjectedPlan`, extended, not a second validator — called by the
+encoder, by the page parser, and by the planner on its own output, so a planner change the validator
+would refuse fails at the planner rather than one layer later.
+
+| Property | Rule | Refusal code |
+| --- | --- | --- |
+| Plan version | exactly `us-ct-query-plan-v1` | `PLAN_VERSION_UNKNOWN` |
+| Dataset identity | exactly the Business Master; the Principals and Agents ids are refused by identifier | `DATASET_NOT_PERMITTED` |
+| Dataset path | exactly `CT_BUSINESS_MASTER_PATH`, and not a refused path shape | `PATH_REFUSED` |
+| Query dialect | a member of `CT_QUERY_DIALECTS` | `QUERY_DIALECT_NOT_SUPPORTED` |
+| Projection | the allowlist index by index (order **and** uniqueness), under the exact policy version and digest | `PROJECTION_NOT_APPLIED` |
+| Order by | the state-issued legal identifier only | `ORDER_NOT_CANONICAL` |
+| Order direction | a member of `CT_ORDER_DIRECTIONS` (`ASC`) | `ORDER_NOT_CANONICAL` |
+| Limit | integer, ≥ 1, ≤ `MAX_SEARCH_RESULTS` | `LIMIT_UNUSABLE` |
+| Page index | integer, 0 … `CT_MAX_PAGE_INDEX` | `PAGE_INDEX_UNUSABLE` |
+| Keyset boundary | already-normalized register identifier shape | `CURSOR_BOUNDARY_UNUSABLE` |
+| Clause vocabulary | every clause's origin is in `CT_WHERE_TERM_SPECS`, at most once each, in canonical order | `WHERE_TERM_NOT_PERMITTED` |
+| Clause column and operator | exactly the pair its origin permits; the column is projected | `WHERE_TERM_NOT_PERMITTED` / `PROJECTION_NOT_APPLIED` |
+| Operator value cardinality | `EQUALS`/`>` one, `BETWEEN` two, `IN` 1 … the contract's bound | `WHERE_VALUE_CARDINALITY` |
+| Filter values | re-normalized through the **accepted criteria contract**: wildcards, query-hostile characters, markup, control characters, length bounds, duplicate list values | `FILTER_VALUE_NOT_SAFE` |
+| Selective criterion | at least one, by the same `SELECTIVE_CRITERION_NAMES` the criteria contract uses | `ENUMERATION_REFUSED` |
+| Criteria binding | `criteriaDigest` recomputed from the clauses the plan actually carries | `CRITERIA_BINDING_MISMATCH` |
+| Continuation binding | page index, keyset boundary and boundary clause agree, or none of the three is present | `CONTINUATION_BINDING_INCONSISTENT` |
+| Date semantics | `MIXED…` exactly when a `date_registration` clause is present | `DATE_SEMANTICS_INCONSISTENT` |
+| Vocabulary | fixture-only provenance **and** a version `findCtVocabulary` knows | `VOCABULARY_NOT_USABLE` |
+| Entity type / status values | established by the vocabulary the plan itself names | `ENTITY_TYPE_NOT_IN_VOCABULARY` / `ENTITY_STATUS_NOT_IN_VOCABULARY` |
+| Region | Connecticut, as the canonical token | `REGION_NOT_THIS_REGISTER` / `REGION_NOT_CANONICAL` |
+| Plan digest | **last**, over the whole plan | `PLAN_DIGEST_MISMATCH` |
+
+`CT_PLAN_FAILURES` is the bounded allowlisted vocabulary of those codes, and every refusal message
+is a constant: no caller-supplied filter value is interpolated into an error, so a refusal can be
+counted and logged without putting source data or a probe string into a log (AGENTS.md §4.6).
+
+Three design choices are worth a reviewer's attention:
+
+1. **The clause table is the single source of truth.** `CT_WHERE_TERM_SPECS` maps each criterion
+   origin to its column, operator, value bounds and selectivity. `term()` builds every clause from
+   it and the validator checks every clause against it, so the planner cannot emit a shape the
+   boundary refuses and the boundary cannot refuse a shape the planner emits. `selective` is read
+   from `SELECTIVE_CRITERION_NAMES` rather than restated, so the enumeration refusal here cannot
+   drift from the one in `normalizeSearchCriteria`.
+2. **Criteria are reconstructed, not re-declared.** The validator rebuilds the criteria set the
+   clauses describe and runs it back through `normalizeSearchCriteria` / `searchCriteriaDigest`.
+   That reuses the whole accepted contract — bounds, hygiene, dedup, sorting, selectivity — instead
+   of implementing a second query-validation framework, and it is what makes `criteriaDigest` a
+   check: a plan whose clauses were edited to filter one market while its digest binds another is
+   refused, because otherwise a run opened for market A would ingest organizations only market B
+   ever selected.
+3. **What the boundary admits is exactly what the planner could have built.** Pinned by test: a
+   hand-built plan with both digests correctly recomputed is accepted **only** when it is
+   byte-identical to `planCtDiscoveryQuery`'s output for those criteria, with the same plan digest
+   and the same request line.
+
+### 11.3 Two behaviour changes this required
+
+Both tighten; neither relaxes anything.
+
+1. **A page index and a keyset boundary must be supplied together.** Previously a plan could carry
+   a boundary on page 0, which is a contradiction — the first page of a search has no predecessor —
+   and would resume mid-register while the run's accounting said nothing had been returned yet.
+   Now refused at the planner and at the boundary (`CONTINUATION_BINDING_INCONSISTENT`).
+2. **A region filter must be the canonical token `CT`.** Previously `"ct"` was silently rewritten
+   to `"CT"`, which left the clause saying something the criteria digest — taken over the criteria
+   as normalized — did not, so the plan could not be reconciled with itself at the consuming
+   boundary. Now refused with `REGION_NOT_CANONICAL`, which names the token to send. `"NY"`,
+   `"MA"`, `"CA"` are unchanged: still `REGION_NOT_THIS_REGISTER`.
+
+### 11.4 Adversarial regression evidence
+
+`test/b2b-ct-query-plan-integrity.test.js`, 11 tests. Every case **bypasses the planner**, builds
+the plan by hand, **recomputes the plan digest**, and asserts that BOTH consuming entry points —
+`assertProjectedPlan` and `encodeCtDiscoveryQuery` — refuse with the same bounded code. The
+directive's sixteen required rejections, and where each is covered:
+
+| # | Required rejection | Covered by |
+| --- | --- | --- |
+| 1 | Projection with duplicate allowed columns | `the projection cannot be widened, narrowed or reordered` |
+| 2 | Projection with missing required columns | same |
+| 3 | Reordered noncanonical projection | same |
+| 4 | Modified dataset identifier | `the dataset, the path and the dialect are exact` |
+| 5 | Modified dataset path | same (sibling dataset, `/export`, `.csv`, OData, browse) |
+| 6 | Unsupported query dialect | same |
+| 7 | Unauthorized order-by column | `ordering, limit and paging are bounded` (including a projected column) |
+| 8 | Invalid order direction | same |
+| 9 | Excessive or invalid limit | same (51, 5000, 0, −1, 2.5, NaN, ∞, `"50"`, null) |
+| 10 | Empty where clause | `enumeration is refused at the consuming boundary` |
+| 11 | Narrowing-only where clause | same (each narrowing criterion alone, and all four together) |
+| 12 | Unsupported operator | `the clause vocabulary is closed` (and a supported operator on the wrong origin) |
+| 13 | Incorrect operator value count | same (and an `IN` list past the contract's bound) |
+| 14 | Invalid page or keyset boundary | `ordering, limit and paging are bounded` |
+| 15 | Inconsistent criteria or continuation binding | `criteria and continuation bindings must hold` (edited clauses, dropped clause, foreign digest, each half-state of paging, a boundary clause disagreeing with the plan, understated date semantics) |
+| 16 | Caller-modified plans carrying a correctly recomputed digest | **every case above**, plus `a recomputed digest never substitutes for semantics` and the vocabulary tests, where the adversary recomputes the **criteria** digest too and is still refused |
+
+Beyond the sixteen: a clause on an excluded column, an origin outside the table, a non-structured
+clause, duplicated and reordered clauses, unsafe and unnormalized filter values, an unknown
+vocabulary version, a non-fixture provenance, a real-looking `business_type` or `status` with both
+digests recomputed, and the noncanonical region token. The parser boundary is shown to refuse the
+same plans fail-closed (`PLAN_NOT_PROJECTED`, no row read).
+
+**Determinism preserved**, pinned by `legitimate plans still encode deterministically`: six criteria
+shapes plus a continued page each produce a byte-identical request line and plan digest across
+builds, in fixed parameter order, with no wildcard; and clause order follows the canonical table
+rather than the order the criteria arrived in.
+
+**Two existing assertions were strengthened, not relaxed.** In `b2b-ct-query-projection.test.js`
+the tamper loop now asserts a specific `CtPlanError.code` per tamper instead of matching one of
+three message substrings, and a `{ planDigest }` tamper was added; and one plan built with
+`{ afterIdentifier }` alone now passes `{ pageIndex: 1, afterIdentifier }`, per §11.3 item 1. Its
+expected `$where` string is unchanged.
+
+### 11.5 What revision 1 does NOT change
+
+No live transport, registry access, business record, personal data, credential, persistence,
+Prisma/schema/migration, candidate path, provider execution, paid request, B2C path, UI or API
+surface, staging activation or deployment. No unrelated Prisma/`.env` test was modified and no
+existing untracked file was deleted. PD-GATE-01 … PD-GATE-04, the source-access and licensing
+uncertainty, the Connecticut data-broker question, P.A. 26-64 §7(b), the GDPR obligations, Estonia
+ECA §103¹, the operator-inquiry authorization, the registry price uncertainty and the
+provider-reservation separation are all carried forward untouched (§7).
+
+**Successful offline execution authorizes no registry request. Merge and live execution remain on
+HOLD.**

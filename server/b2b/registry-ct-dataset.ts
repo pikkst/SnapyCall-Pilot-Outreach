@@ -24,11 +24,33 @@
 //      the documentation of, and `unexpectedColumns` exists precisely because
 //      the real response may not match it.
 //
-// Correction recorded while implementing: feasibility §12.10.4 summarises its
-// own allowlist as "Thirteen of 63 columns", but the table enumerates FIFTEEN
-// column names. The enumeration is the policy and the count is a miscount, so
-// fifteen columns are implemented here and 48 — not 50 — are excluded. The
-// enumerated set is unchanged; only the arithmetic in the prose was wrong.
+// Correction recorded while implementing, and reconciled in revision 1:
+// feasibility §12.10.4 summarises its own allowlist as "Thirteen of 63
+// columns", but the table enumerates FIFTEEN column names. The enumeration is
+// the policy and the count is a miscount, so fifteen columns are implemented
+// here. The enumerated set is unchanged; only the arithmetic in the prose was
+// wrong.
+//
+// The 48 columns outside the projection are NOT one category, and conflating
+// them was the second half of the same confusion. `ctColumnDisposition` and
+// `ctProjectionPolicyStatement` separate three states, which is the canonical
+// form of this policy:
+//
+//   DOCUMENTED_AND_PROJECTED            15 — the source documents it and we ask
+//                                            for it
+//   DOCUMENTED_AND_EXCLUDED_BY_POLICY   25 — the source documents it, we read
+//                                            the documentation, and our own
+//                                            minimisation policy declines it,
+//                                            with a named reason per column
+//   NOT_ENUMERATED_AVAILABILITY_UNKNOWN 23 — inside the operator's own column
+//                                            COUNT but never enumerated by the
+//                                            matrix, so what it carries is
+//                                            UNKNOWN to us
+//
+// The third group is excluded by the allowlist exactly as firmly as the second
+// — an unnamed column is simply not projected — but it carries no reason,
+// because we have no fact about it to reason from. Reporting it as though it
+// were a minimisation decision would overstate what was assessed.
 import { canonicalDigest, comparableText } from "./registry-canonical.ts";
 
 export const CT_PROJECTION_POLICY_VERSION = "us-ct-organization-only-projection-v1";
@@ -191,6 +213,81 @@ export function unexpectedColumns(row: unknown): readonly string[] {
 }
 
 /**
+ * What this policy says about one Business Master column.
+ *
+ * Three states. The distinction between the second and the third is the one
+ * §12.10.4's arithmetic blurred: a column we DECIDED not to collect is not the
+ * same as a column nobody enumerated and we know nothing about.
+ *
+ * This vocabulary is Connecticut-local and describes COLUMNS of one dataset. It
+ * is deliberately NOT a new `FieldStatus` value: the accepted field vocabulary
+ * describes what a register can answer, and adding a minimisation state to it
+ * in order to describe one dataset's projection would turn a local policy into
+ * a global type.
+ */
+export const CT_COLUMN_DISPOSITIONS = Object.freeze([
+  "DOCUMENTED_AND_PROJECTED",
+  "DOCUMENTED_AND_EXCLUDED_BY_POLICY",
+  "NOT_ENUMERATED_AVAILABILITY_UNKNOWN",
+] as const);
+
+export type CtColumnDisposition = (typeof CT_COLUMN_DISPOSITIONS)[number];
+
+export function ctColumnDisposition(name: unknown): CtColumnDisposition {
+  if (isProjectedColumn(name)) return "DOCUMENTED_AND_PROJECTED";
+  if (excludedColumnReasonCode(name) !== null) return "DOCUMENTED_AND_EXCLUDED_BY_POLICY";
+  return "NOT_ENUMERATED_AVAILABILITY_UNKNOWN";
+}
+
+/**
+ * The accepted projection, as a canonical policy statement.
+ *
+ * Exported as DATA so the documentation and the tests read the same thing: the
+ * exact projection, the exclusions with their reasons, the unenumerated
+ * remainder, the arithmetic that ties them to the operator's own column count,
+ * and — explicitly — what the statement is not about.
+ */
+export interface CtProjectionPolicyStatement {
+  readonly policyVersion: string;
+  readonly datasetId: string;
+  /** One dataset, as projected. Never a claim about the source as a whole. */
+  readonly scope: "ONE_DATASET_PROJECTED_VIEW";
+  readonly documentedColumnCount: number;
+  readonly projectedColumns: readonly string[];
+  readonly excludedByPolicy: readonly CtExcludedColumnGroup[];
+  readonly notProjectedCount: number;
+  readonly namedExclusionCount: number;
+  readonly notEnumeratedCount: number;
+  readonly arithmetic: string;
+  readonly notAStatementAbout: string;
+}
+
+export function ctProjectionPolicyStatement(): CtProjectionPolicyStatement {
+  const coverage = ctProjectionCoverage();
+  return Object.freeze({
+    policyVersion: CT_PROJECTION_POLICY_VERSION,
+    datasetId: CT_BUSINESS_MASTER_DATASET_ID,
+    scope: "ONE_DATASET_PROJECTED_VIEW" as const,
+    documentedColumnCount: coverage.documentedColumns,
+    projectedColumns: CT_PROJECTED_COLUMNS,
+    excludedByPolicy: CT_EXCLUDED_COLUMN_GROUPS,
+    notProjectedCount: coverage.documentedColumns - coverage.projected,
+    namedExclusionCount: coverage.namedExclusions,
+    notEnumeratedCount: coverage.unnamedRemainder,
+    arithmetic:
+      `${coverage.documentedColumns} documented columns = ${coverage.projected} projected + ` +
+      `${coverage.namedExclusions} excluded by a named policy reason + ` +
+      `${coverage.unnamedRemainder} never enumerated. The prose in feasibility §12.10.4 said ` +
+      "thirteen projected; its own table enumerates fifteen, and the enumeration is the policy.",
+    notAStatementAbout:
+      "What the Business Master as a whole can answer. These 15 columns are what THIS access " +
+      "path requests; the dataset documents more, including an organization mailbox and " +
+      "alternative names, which are excluded by policy and not by absence. A field this " +
+      "projection does not carry is not a field the source lacks.",
+  });
+}
+
+/**
  * Datasets this slice may plan a query against: the Business Master and nothing
  * else — requirement R-4.
  *
@@ -303,6 +400,34 @@ export const CT_EMPTY_VOCABULARY: CtValueVocabulary = Object.freeze({
   domesticFormationValues: Object.freeze([]),
 });
 
+/**
+ * The vocabularies this layer knows, by version.
+ *
+ * Both are synthetic, and that is the entire content of this map: there is no
+ * real Connecticut vocabulary to name, so a plan naming a version this map does
+ * not hold is naming a value domain nobody established.
+ *
+ * Resolving by version is what lets a CONSUMING boundary re-check an
+ * entity-type or entity-status clause without being handed the vocabulary
+ * again: a caller who hand-builds a plan carries its version string, not its
+ * value lists, so without this the clause values could not be re-validated at
+ * all and `business_type in ('LLC')` would pass a boundary that had already
+ * recorded the domain as UNKNOWN.
+ */
+const VOCABULARY_INDEX: ReadonlyMap<string, CtValueVocabulary> = new Map([
+  [CT_FIXTURE_VOCABULARY.vocabularyVersion, CT_FIXTURE_VOCABULARY],
+  [CT_EMPTY_VOCABULARY.vocabularyVersion, CT_EMPTY_VOCABULARY],
+]);
+
+export const CT_KNOWN_VOCABULARY_VERSIONS: readonly string[] =
+  Object.freeze([...VOCABULARY_INDEX.keys()]);
+
+/** The known vocabulary a version names, or null. Never a constructed one. */
+export function findCtVocabulary(version: unknown): CtValueVocabulary | null {
+  if (typeof version !== "string") return null;
+  return VOCABULARY_INDEX.get(version) ?? null;
+}
+
 export function isFixtureVocabulary(value: unknown): value is CtValueVocabulary {
   const vocabulary = value as CtValueVocabulary | null;
   return !!vocabulary && typeof vocabulary === "object" &&
@@ -413,6 +538,14 @@ export interface CtProjectionCoverage {
   readonly documentedColumns: number;
   /** Columns the documentation counts that this policy names in neither list. */
   readonly unnamedRemainder: number;
+  /**
+   * Every documented column the query does not name — the named exclusions AND
+   * the unenumerated remainder together.
+   *
+   * Reported separately because this is the number the §12.10.4 prose was
+   * reaching for: 48 columns are not requested, of which 25 carry a reason.
+   */
+  readonly notProjected: number;
 }
 
 export function ctProjectionCoverage(): CtProjectionCoverage {
@@ -422,6 +555,7 @@ export function ctProjectionCoverage(): CtProjectionCoverage {
     projected,
     namedExclusions,
     documentedColumns: CT_BUSINESS_MASTER_COLUMN_COUNT,
+    notProjected: CT_BUSINESS_MASTER_COLUMN_COUNT - projected,
     // Not zero, and deliberately reported: the matrix recorded the column COUNT
     // from the operator metadata but enumerated only the columns it discussed,
     // so this policy cannot name all 63. The remainder is excluded by the
