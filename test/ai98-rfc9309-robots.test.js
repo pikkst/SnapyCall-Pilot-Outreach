@@ -58,6 +58,38 @@ test("malformed selected rules fail closed and unselected malformed rules do not
     "/experts/ada"), true);
 });
 
+test("a leading-wildcard rule denies only the paths it names", () => {
+  // AI99 #3bB. Real policies put `*` first: data.ct.gov carries `Disallow:
+  // */alt$`, `*/alt?` and `*/edit$`. Those were previously treated as
+  // malformed, and because a malformed SELECTED rule fails closed, one such
+  // line made every path on the host unfetchable. The pattern is well formed —
+  // RFC 9309 and the de-facto parser match `*` anywhere — so it must deny
+  // exactly its own paths and nothing else.
+  const policy = "User-agent: *\nCrawl-delay: 1\n" +
+    "Disallow: */alt$\nDisallow: */alt?\nDisallow: */edit$\n" +
+    "Disallow: /api/odata/\nDisallow: /browse/embed\n";
+  assert.equal(robotsAllows(policy, "/resource/n7gp-d28j.json"), true);
+  assert.equal(robotsAllows(policy, "/api/views/n7gp-d28j.json"), true);
+  // The rules still bite, which is the half that must not regress.
+  assert.equal(robotsAllows(policy, "/resource/n7gp-d28j/alt"), false);
+  assert.equal(robotsAllows(policy, "/resource/n7gp-d28j/alt?x=1"), false);
+  assert.equal(robotsAllows(policy, "/resource/n7gp-d28j/edit"), false);
+  assert.equal(robotsAllows(policy, "/api/odata/x"), false);
+  // The end anchor still anchors: `/alt` must END the path, not appear in it.
+  assert.equal(robotsAllows(policy, "/resource/alt/rows.json"), true);
+  // A bare `*` is a whole-site disallow and must behave like one.
+  assert.equal(robotsAllows("User-agent: *\nDisallow: *\n", "/anything"), false);
+  assert.equal(robotsAllows("User-agent: *\nDisallow: */\n", "/anything"), false);
+  // An Allow with a leading wildcard is honoured against a broad Disallow.
+  assert.equal(
+    robotsAllows("User-agent: *\nDisallow: /\nAllow: */rows.json$\n", "/resource/x/rows.json"),
+    true,
+  );
+  // And a rule that is malformed for another reason still fails closed.
+  assert.equal(robotsAllows("User-agent: *\nDisallow: */bad$stuff\n", "/x"), false);
+  assert.equal(robotsAllows("User-agent: *\nDisallow: bad/stuff\n", "/x"), false);
+});
+
 test("HTTPS reader consults robots for page query too", async () => {
   const requests = [];
   const source = "https://experts.example.org/profiles/ada?view=private";

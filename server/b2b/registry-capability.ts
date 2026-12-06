@@ -478,10 +478,84 @@ export function isAssessed(capability: RegistryCapability): boolean {
   return capability.coverage !== "NOT_ASSESSED";
 }
 
+/**
+ * The coverage states that are themselves a refusal: a named access, licence
+ * or contract question blocks use, or there is no usable source at all.
+ */
+export const COVERAGE_STATES_BLOCKING_INVOCATION: readonly CoverageLifecycleState[] =
+  Object.freeze(["NOT_ASSESSED", "ACCESS_RESTRICTED", "CONTRACT_REQUIRED", "NOT_SUPPORTED"]);
+
+/**
+ * The bounded reasons a source may not be invoked, so a refusal can be counted
+ * and logged without naming a host, a URL or a payload.
+ */
+export const SOURCE_INVOCATION_REFUSALS = Object.freeze([
+  "COVERAGE_BLOCKS_INVOCATION",
+  "AUTOMATED_ACCESS_NOT_DOCUMENTED",
+  "CONTRACT_REQUIREMENT_NOT_RESOLVED",
+  "CREDENTIAL_REQUIRED",
+  "PRICE_NOT_DOCUMENTED_AS_FREE",
+] as const);
+
+export type SourceInvocationRefusal = (typeof SOURCE_INVOCATION_REFUSALS)[number];
+
+/**
+ * Why this source may not be invoked, or `null` when every access condition is
+ * satisfied.
+ *
+ * Phase 3a returned a flat `false` here with the note that this "states the
+ * rule a transport would have to satisfy". Phase 3b-B is where a transport
+ * exists, so the rule is now written out and evaluated. Every condition is a
+ * DOCUMENTED fact about the operator's own terms, and every tri-state resolves
+ * against invocation:
+ *
+ *   - an unassessed source has read no terms, and a source whose coverage is
+ *     itself an access, licence or contract refusal stays refused;
+ *   - `automatedAccessPermitted` must be an explicit `true` WITH the operator
+ *     statement that establishes it — UNKNOWN is never permission;
+ *   - `contractRequired` must be an explicit `false`; UNKNOWN is not "no";
+ *   - `credentialKind` must be NONE, because this project holds no registry
+ *     credential and is not authorized to create one;
+ *   - the price must be a documented `0`. `null` means UNKNOWN, and an unknown
+ *     price is a possible charge, so it cannot be spent without an approval
+ *     envelope this function cannot see.
+ *
+ * What it deliberately does NOT decide: whether a run is authorized, budgeted,
+ * leased, paced or organization-only. Those are the transport's and the
+ * orchestrator's, and an authorized run must satisfy all of them as well.
+ */
+export function sourceInvocationRefusal(
+  capability: RegistryCapability,
+): SourceInvocationRefusal | null {
+  if (!capability || typeof capability !== "object") return "COVERAGE_BLOCKS_INVOCATION";
+  if (COVERAGE_STATES_BLOCKING_INVOCATION.includes(capability.coverage)) {
+    return "COVERAGE_BLOCKS_INVOCATION";
+  }
+  if (!liveAccessDocumentedAsPermitted(capability)) return "AUTOMATED_ACCESS_NOT_DOCUMENTED";
+  if (capability.access.contractRequired !== false) return "CONTRACT_REQUIREMENT_NOT_RESOLVED";
+  if (capability.access.credentialKind !== "NONE") return "CREDENTIAL_REQUIRED";
+  if (capability.access.monetaryCostCentsPerCall !== 0) return "PRICE_NOT_DOCUMENTED_AS_FREE";
+  return null;
+}
+
 export function mayInvokeSource(capability: RegistryCapability): boolean {
-  // Nothing is invocable in Phase 3a; this states the rule a transport would
-  // have to satisfy, and an unassessed source fails it first.
-  return false;
+  return sourceInvocationRefusal(capability) === null;
+}
+
+/**
+ * The additional condition an ORGANIZATION-ONLY run imposes: the source must
+ * document no personal-data field exposure at all.
+ *
+ * Separate from `mayInvokeSource` on purpose. Access legality and data
+ * minimisation are different questions, and a source can be lawfully
+ * invocable while carrying registry personal data that this phase is not
+ * authorized to process — the Estonian open-data files are exactly that case.
+ * Keeping them apart means neither answer can be mistaken for the other.
+ */
+export function organizationOnlyInvocationPermitted(capability: RegistryCapability): boolean {
+  return mayInvokeSource(capability) &&
+    Array.isArray(capability.personalData?.exposedFields) &&
+    capability.personalData.exposedFields.length === 0;
 }
 
 /** True only where the source's own documentation characterizes legal representation. */
