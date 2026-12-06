@@ -801,3 +801,28 @@ SEC EDGAR is a separate supplementary disclosure source for reporting entities, 
 9. Synthetic-only tests covering all 50 capability entries, unknown states/sources, collisions, role confusion, stale evidence and the existing Phase 2R §16 invariants.
 
 No real registry records, personal data, live endpoints, scraping, bulk downloads, registry transport, persistence, migrations, Candidate changes, provider execution, staging, merge or deployment are authorized in Phase 3a.
+
+---
+
+## 12. Phase 3R — US source feasibility resolved (2026-12-05)
+
+The USA source-feasibility question this proposal left open is answered in
+[AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md](AI99_PHASE3R_US_REGISTRY_FEASIBILITY.md), with evidence
+in [AI99_US_STATE_REGISTRY_MATRIX.md](AI99_US_STATE_REGISTRY_MATRIX.md) and a first-adapter design
+in [AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md](AI99_US_REGISTRY_ADAPTER_MVP_PROPOSAL.md).
+
+Two findings bear directly on this proposal's architecture, and both corroborate it:
+
+- **The two independent role dimensions are not optional for the US candidate states.** None of
+  the six inspected state schemas publishes a person email, and the richest role data among them
+  (Connecticut) distinguishes only officer from director. A commercial decision-maker role can
+  therefore only come from the organization's own corroborated host, exactly as this proposal
+  specifies. Uninspected states' schemas are UNKNOWN.
+- **Registry-first is corroborated, on narrower grounds than first stated.** Twenty of fifty state
+  portals returned an explicit automated-access block on one date from one network, and four more
+  served JavaScript-only shells; ten produced no usable observation. That makes portal scraping
+  unusable as the *primary* US discovery route — unavailable in at least 40 % of states and
+  unverified in a further 20 % — without establishing a permanent nationwide access condition.
+
+Phase 3b, adapter implementation, live access, paid execution, staging, deployment and merge remain
+HOLD.
