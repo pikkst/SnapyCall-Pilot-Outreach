@@ -1,13 +1,14 @@
 # AI99 Phase 3b-B — B2B Organization Live Discovery Readiness
 
-**Revision 2.** Three corrections the CTO review of PR #222 required — a lease token bound to the
-server-issued lease, a cancellation that reaches the transport, and request accounting that counts
-real HTTP requests — plus the regression tests for each and a re-run Level 2 smoke. §10 records
-what each finding was and what changed. No discovery, parser, projection, identity, qualification
-or capability architecture was changed.
+**Revision 3.** Five corrections in total across two review rounds. Revision 2 bound the lease
+token to the server-issued lease, made a cancellation reach the transport, and corrected request
+accounting to count real HTTP requests. Revision 3 adds two: the call-context signal can no longer
+be substituted through the transport-dependency seam, and no path past the lease transfer can
+strand the register. §10 records each finding and what changed. No discovery, parser, projection,
+identity, qualification or capability architecture was changed in either revision.
 
 **Status:** implemented and tested. One **Level 2** public-source technical smoke was executed
-against an explicitly permitted source and **succeeded**, and was re-executed on revision 2.
+against an explicitly permitted source and **succeeded**, and was re-executed on revisions 2 and 3.
 **Level 3 (the twenty-organization pilot), merge, production deployment, paid execution and
 sending remain on HOLD.**
 
@@ -326,11 +327,11 @@ Consequences, stated rather than assumed closed:
 | `npm run typecheck` | **pass** (both `tsconfig.json` and `tsconfig.b2b.json`) |
 | `npm run check` | **pass** |
 | `npm run db:validate` | **pass** — schema valid, and no schema change was made |
-| `npm test` | **1338 tests, 1261 pass, 3 fail, 74 skipped** — all three failures pre-existing |
+| `npm test` | **1340 tests, 1263 pass, 3 fail, 74 skipped** — all three failures pre-existing |
 | `npm run build` | **pass** (the chunk-size warning is pre-existing) |
 | `npm run db:deploy` | **not run.** No migration, and the gate requires a verified disposable database |
-| `node --test test/b2b-*.test.js` | **291 pass, 0 fail, 1 skipped** (the skipped one is the live smoke, run separately below) |
-| `B2B_LIVE_SMOKE=1 node --test test/b2b-edgar-live-smoke.test.js` | **pass** (§5), re-run on revision 2 with a real server-issued lease and the corrected HTTP count |
+| `node --test test/b2b-*.test.js` | **293 pass, 0 fail, 1 skipped** (the skipped one is the live smoke, run separately below) |
+| `B2B_LIVE_SMOKE=1 node --test test/b2b-edgar-live-smoke.test.js` | **pass** (§5), re-run on revision 2 with a real server-issued lease and the corrected HTTP count, and again on revision 3 |
 | `git diff --check` | clean |
 
 The three failing tests — `renewed Gemini discovery still requires account gate and a matching new
@@ -363,6 +364,8 @@ imports the B2B layer.
 | **Lease authorization (revision 2)** | `a run must present a live server-issued lease` (7 refused token classes incl. a foreign register and a foreign contract version), `a run without a live lease makes no request` (made-up, released and foreign tokens each issue zero GETs; the live one is released exactly once) |
 | **Cancellation (revision 2)** | `a cancelled run stops and releases its lease once` — aborted before the run, during the access-policy request, during the document request and between candidates; each asserts the signal reached the request function, that no further GET was issued, and that exactly that lease was released |
 | **HTTP request accounting (revision 2)** | `the request budget counts every HTTP request` (a budget of one buys nothing and spends nothing; a budget of two buys exactly one document), `the reported HTTP count is the traffic the source saw` (the reported count equals the stub's own call log) |
+| **Signal authority (revision 3)** | `the call-context signal cannot be substituted` — a decoy signal passed through the options cannot keep a cancelled run alive, and an already-aborted foreign signal cannot cancel a healthy one; the test inspects the signal object the request function actually received |
+| **Lease ownership (revision 3)** | `no path past the lease transfer strands the register` (unreadable index, empty index, a thrown error, a foreign lease left untouched, then a later run that succeeds), plus the two refusal paths in `a non-invocable source is refused before any request` |
 
 All existing AI98 and AI99 regression tests are retained, and two Phase 3a assertions changed
 deliberately with the contract (§1.2, and the closed-layer module list).
@@ -399,10 +402,11 @@ non-invocable until its access is established.
 
 ---
 
-## 10. Revision 2 — the three corrections
+## 10. The five corrections (revisions 2 and 3)
 
-Each finding is stated as the reviewer found it, then what the code now does. All three were local;
-no architecture changed, and no acceptance or evidence contract was weakened.
+Each finding is stated as the reviewer found it, then what the code now does. §10.1–10.3 are
+revision 2, §10.4–10.5 revision 3. All five were local; no architecture changed, and no acceptance
+or evidence contract was weakened.
 
 ### 10.1 P1 — the call context's lease token proved nothing
 
@@ -456,7 +460,54 @@ from the last response, and the old single `requestsIssued` field is gone rather
 §5's smoke row and funnel now state **8**, and a regression test compares the reported count with
 the stub transport's own call log instead of with itself.
 
-### 10.4 Not done, deliberately
+### 10.4 P1 (revision 3) — the authoritative signal could be substituted
+
+**Finding.** `const transport = { signal: ctx.signal, ...transportOptions }` spread the options
+*after* the signal, so a `transportOptions.signal` silently replaced the call context's. A caller —
+or a test — could hand the transport a signal that never aborts and disable the cancellation path
+that revision 2 had just installed, while every abort check in the orchestration still appeared to
+pass.
+
+**Correction.** `transportOptions` is the test-dependency seam — the DNS resolver, the request
+function, the clock, the sleeper — and it is now kept separate from authorization: any `signal` in
+it is **deleted**, not merged, and `ctx.signal` is applied last. The transport therefore only ever
+receives the call context's own signal. Asserted in both directions: a decoy that never aborts
+cannot keep a cancelled run alive, and an already-aborted foreign signal cannot cancel a run whose
+context was never cancelled. The test inspects the signal object the request function actually
+received rather than only the run's outcome.
+
+### 10.5 P2 (revision 3) — an early return could strand the accepted lease
+
+**Finding.** The source-invocability and organization-only refusals returned *before*
+`resolveRegisterLease()`, so on those paths the run never accepted the lease and never released it.
+The issuer was left holding a lease with no signal that it could let go, and because the lease is
+keyed by register plus contract identity, the register stayed occupied for the life of the process:
+one refused run would block every later run against that source.
+
+**Correction.** The lease is resolved **first**, immediately after the call context is validated,
+and every path from that point on — refused source, organization-only refusal, cancellation,
+refused authorization, unreadable or empty index, a thrown error, normal completion — is inside the
+single `try/finally` that releases it, exactly once. Resolving opens nothing, so the source
+refusals still happen before a host is declared, a policy is read or a socket exists; only the
+ownership moved. Two rules are preserved explicitly:
+
+- **A foreign lease is never released.** If the token names no live lease *for this capability*,
+  the run refuses and releases nothing. A test presents another register's live token, confirms the
+  refusal, and confirms that register's lease is still live afterwards — a refusal must not become
+  a way to free someone else's register.
+- **The issuer owns the lease until a run accepts it.** A refused `authorizeRegistryRun()` releases
+  the lease rather than stranding the register, and the test helper does the same.
+
+The final case of the ownership test is the load-bearing one: after the unreadable index, the empty
+index and the thrown error, a further run acquires a lease and completes. A stranded lease would
+make that impossible, so the earlier assertions cannot pass vacuously.
+
+**Observed, out of scope:** a malformed `candidates` argument (a non-array) throws a `TypeError`
+out of the run rather than being refused with a bounded reason code. The lease is still released on
+that path, which is what this correction had to guarantee, and the test pins it. Turning it into a
+validated refusal would add a reason code, so it is left for a separate decision.
+
+### 10.6 Not done, deliberately
 
 The fourth finding — that the candidate source is the issuer's index rather than a commercial
 target group — is **next phase**, as the review directed. No new API, no Prisma migration and no

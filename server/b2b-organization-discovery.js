@@ -185,32 +185,22 @@ export async function discoverOrganizations({
 }) {
   validateCallContext(ctx);
 
-  const refusal = sourceInvocationRefusal(capability);
-  if (refusal !== null) {
-    return frozenResult({
-      ok: false,
-      failure: "SOURCE_NOT_INVOCABLE",
-      refusal,
-      funnel: emptyFunnel(),
-      organizations: [],
-      reasonCounts: {},
-    });
-  }
-  if (!organizationOnlyInvocationPermitted(capability)) {
-    return frozenResult({
-      ok: false,
-      failure: "SOURCE_NOT_INVOCABLE",
-      refusal: "PERSONAL_DATA_EXPOSED_BY_SOURCE",
-      funnel: emptyFunnel(),
-      organizations: [],
-      reasonCounts: {},
-    });
-  }
-
-  // The lease, before anything is spent. A token that names no live lease of
-  // ours is refused here, with nothing to release because nothing was held.
+  // THE LEASE IS RESOLVED FIRST, before every other refusal, and the reason is
+  // ownership rather than security. Resolving the token transfers the lease's
+  // release to this run, and every path below it is inside the one try/finally
+  // that performs that release. An early return taken BEFORE the transfer —
+  // a refused source, an organization-only refusal — would leave the issuer
+  // holding a lease with no signal that it may let go, and the register would
+  // stay occupied for the life of the process.
+  //
+  // Resolving opens nothing: it is a map lookup. The source refusals below
+  // still happen before a host is declared, a policy is read or a socket
+  // exists, so nothing about the access order is weakened by doing this first.
   const lease = resolveRegisterLease(capability, ctx.registerLeaseToken);
   if (lease === null) {
+    // No transfer happened, so nothing is released here. A token that names
+    // another register's live lease, or a lease this run has no claim to, is
+    // left strictly alone: this function never releases a foreign lease.
     return frozenResult({
       ok: false,
       failure: "LEASE_NOT_HELD",
@@ -244,6 +234,21 @@ export async function discoverOrganizations({
   });
 
   try {
+    const refusal = sourceInvocationRefusal(capability);
+    if (refusal !== null) {
+      return finish({
+        ok: false, failure: "SOURCE_NOT_INVOCABLE", refusal, retryClass: "TERMINAL",
+        funnel, organizations: [], reasonCounts,
+      });
+    }
+    if (!organizationOnlyInvocationPermitted(capability)) {
+      return finish({
+        ok: false, failure: "SOURCE_NOT_INVOCABLE",
+        refusal: "PERSONAL_DATA_EXPOSED_BY_SOURCE", retryClass: "TERMINAL",
+        funnel, organizations: [], reasonCounts,
+      });
+    }
+
     // A run cancelled before it began makes no request at all.
     if (ctx.signal.aborted) {
       return finish({
@@ -276,9 +281,20 @@ export async function discoverOrganizations({
       });
     }
 
-    // Every transport call carries the caller's signal, so a cancellation
-    // reaches the socket instead of being noticed only after the response.
-    const transport = { signal: ctx.signal, ...transportOptions };
+    // Every transport call carries the call context's signal, so a
+    // cancellation reaches the socket instead of being noticed only after the
+    // response.
+    //
+    // `transportOptions` is a TEST DEPENDENCY seam — the DNS resolver, the
+    // request function, the clock — and it is deliberately not a way to supply
+    // authorization. A `signal` passed there is dropped rather than merged:
+    // spreading it last would have let a caller substitute a signal that never
+    // aborts for the one the run is cancelled through, which would silently
+    // undo the cancellation path. `ctx.signal` is applied last and is the only
+    // signal the transport ever sees.
+    const transportDependencies = { ...transportOptions };
+    delete transportDependencies.signal;
+    const transport = { ...transportDependencies, signal: ctx.signal };
     let candidateList = candidates;
     if (candidateList === null) {
       try {
@@ -429,10 +445,12 @@ export async function discoverOrganizations({
       },
     });
   } finally {
-    // Released on completion, failure and abort alike, as the lease contract
-    // requires, and exactly once: this is the only release on any path, and
-    // `releaseRegisterLease` is a no-op on a lease already released. A thrown
-    // error must not leave a register leased.
+    // The ONLY release on any path past the transfer: completion, a refused
+    // source, an organization-only refusal, a refused authorization, an
+    // unreadable index, a cancellation and a thrown error all arrive here, and
+    // `releaseRegisterLease` is a no-op on a lease already released, so it is
+    // exactly once. The lease released is the one this run accepted and never
+    // another.
     releaseRegisterLease(lease);
   }
 }

@@ -681,24 +681,48 @@ test("AI99 #3bB transport: a run must present a live server-issued lease", async
 
 test("AI99 #3bB discovery: a non-invocable source is refused before any request", async () => {
   // Connecticut, and every other state, is NOT_ASSESSED. The run must refuse
-  // before a lease, a policy read or a socket, and say why.
+  // before a policy read or a socket, and say why — and it must not strand the
+  // lease it accepted on the way to refusing. The lease is resolved before the
+  // source refusals precisely so this path releases it; the refusals still
+  // happen before a host is declared or a byte is sent.
+  const ct = leasedEdgarContext(CT);
   const result = await discoverOrganizations({
-    ctx: edgarCallContext(), capability: CT, maxOrganizations: 5,
+    ctx: ct.ctx, capability: CT, maxOrganizations: 5,
   });
   assert.equal(result.ok, false);
   assert.equal(result.failure, "SOURCE_NOT_INVOCABLE");
   assert.equal(result.refusal, "COVERAGE_BLOCKS_INVOCATION");
+  assert.equal(result.retryClass, "TERMINAL");
   assert.deepEqual(result.organizations, []);
   assert.equal(result.funnel.recordsRequested, 0);
+  assert.equal(result.funnel.httpRequestsIssued, 0);
+  assert.equal(resolveRegisterLease(CT, ct.lease.token), null,
+    "a refused source must not strand the lease the run accepted");
   assert.equal(heldLeaseCount(), 0);
 
   // A source that is lawfully invocable but exposes personal data is refused by
-  // the organization-only rule, which is a different refusal.
+  // the organization-only rule, which is a different refusal — and it releases
+  // the lease just the same.
+  const ee = leasedEdgarContext(EE_ARIREGISTER_OPEN_DATA);
   const personal = await discoverOrganizations({
-    ctx: edgarCallContext(), capability: EE_ARIREGISTER_OPEN_DATA,
+    ctx: ee.ctx, capability: EE_ARIREGISTER_OPEN_DATA,
   });
   assert.equal(personal.ok, false);
+  assert.equal(personal.failure, "SOURCE_NOT_INVOCABLE");
   assert.equal(personal.refusal, "PERSONAL_DATA_EXPOSED_BY_SOURCE");
+  assert.equal(personal.funnel.httpRequestsIssued, 0);
+  assert.equal(resolveRegisterLease(EE_ARIREGISTER_OPEN_DATA, ee.lease.token), null);
+  assert.equal(heldLeaseCount(), 0);
+
+  // And a refused source reached with a token that names no live lease is
+  // still refused, still without a request. Both gates are fail-closed, so
+  // whichever reports first, nothing happens.
+  const noLease = await discoverOrganizations({
+    ctx: edgarCallContext(), capability: CT, maxOrganizations: 5,
+  });
+  assert.equal(noLease.ok, false);
+  assert.equal(noLease.failure, "LEASE_NOT_HELD");
+  assert.equal(noLease.funnel.httpRequestsIssued, 0);
   assert.equal(heldLeaseCount(), 0);
 });
 
@@ -1184,5 +1208,150 @@ test("AI99 #3bB discovery: the reported HTTP count is the traffic the source saw
   // And the run stayed inside the budget it was authorized for: two GETs for
   // each of the ceiling plus the index.
   assert.ok(result.funnel.httpRequestsIssued <= (3 + 1) * 2);
+  assert.equal(heldLeaseCount(), 0);
+});
+
+// --- revision 3: the two bounded corrections --------------------------------
+
+test("AI99 #3bB discovery: the call-context signal cannot be substituted", async () => {
+  assert.equal(heldLeaseCount(), 0);
+  const documents = {
+    "/files/company_tickers.json": edgarIndexPayload(),
+    [submissionsPath("9999000001")]: edgarSubmissionsPayload(),
+    [submissionsPath("9999000002")]: edgarSubmissionsPayload({
+      cik: "9999000002", name: "Second Fixture Company",
+    }),
+  };
+
+  // `transportOptions` is the test-dependency seam: the resolver, the request
+  // function, the clock. It must not be able to supply the signal, because the
+  // signal is authorization — it is how the run is cancelled. Spreading it
+  // after `ctx.signal` would have let a caller hand the transport a signal that
+  // never aborts and silently disable the cancellation path.
+
+  // 1. A decoy that never aborts cannot keep a cancelled run alive.
+  const real = new AbortController();
+  const decoy = new AbortController();
+  const harness = stubbedRun({ documents });
+  const signalsSeen = [];
+  const watchingRequest = async (url, address, options) => {
+    signalsSeen.push(options?.signal);
+    if (new URL(String(url)).pathname === submissionsPath("9999000001")) {
+      real.abort();
+      throw new RegistryTransportError("ABORTED", "the request was aborted");
+    }
+    return harness.options.request(url, address, options);
+  };
+  const cancelled = await discoverOrganizations({
+    ctx: leasedEdgarContext(US_SEC_EDGAR_REST, { signal: real.signal }).ctx,
+    capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 2,
+    transportOptions: {
+      ...harness.options, request: watchingRequest, signal: decoy.signal,
+    },
+  });
+  assert.equal(cancelled.ok, false);
+  assert.equal(cancelled.failure, "RUN_ABORTED");
+  assert.equal(cancelled.refusal, "ABORTED_DURING_REQUEST");
+  // THE ASSERTION THAT MATTERS: the transport saw the call context's signal and
+  // never the one passed through the options.
+  assert.ok(signalsSeen.length >= 3);
+  assert.ok(signalsSeen.every(seen => seen === real.signal));
+  assert.equal(signalsSeen.includes(decoy.signal), false);
+  assert.equal(heldLeaseCount(), 0);
+
+  // 2. And the substitution cannot work the other way either: an already
+  //    aborted signal handed in through the options cannot cancel a run whose
+  //    call context was never cancelled.
+  const foreignAborted = new AbortController();
+  foreignAborted.abort();
+  const healthy = stubbedRun({ documents });
+  const unaffected = await discoverOrganizations({
+    ctx: leasedContext(), capability: US_SEC_EDGAR_REST, maxOrganizations: 2,
+    transportOptions: { ...healthy.options, signal: foreignAborted.signal },
+  });
+  assert.equal(unaffected.ok, true, "a foreign signal must not cancel this run");
+  assert.equal(unaffected.funnel.organizationsQualified, 2);
+  assert.equal(unaffected.funnel.httpRequestsIssued, 6);
+  assert.equal(heldLeaseCount(), 0);
+});
+
+test("AI99 #3bB discovery: no path past the lease transfer strands the register",
+  async () => {
+  assert.equal(heldLeaseCount(), 0);
+  const documents = {
+    "/files/company_tickers.json": edgarIndexPayload(),
+    [submissionsPath("9999000001")]: edgarSubmissionsPayload(),
+  };
+
+  // Resolving the token transfers the lease's release to the run, so EVERY
+  // outcome from that point on has to release it. Each case below takes a
+  // different exit and asserts the same thing: that exact lease is gone, and
+  // the register is free for the next run.
+
+  // 1. The candidate index cannot be read.
+  const blind = stubbedRun({ documents: {} });
+  const unreadable = leasedEdgarContext(US_SEC_EDGAR_REST);
+  const indexFailed = await discoverOrganizations({
+    ctx: unreadable.ctx, capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 2, transportOptions: blind.options,
+  });
+  assert.equal(indexFailed.failure, "CANDIDATE_INDEX_UNREADABLE");
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, unreadable.lease.token), null);
+  assert.equal(heldLeaseCount(), 0);
+
+  // 2. The index is readable but offers nothing.
+  const emptyIndex = stubbedRun({ documents: { "/files/company_tickers.json": {} } });
+  const empty = leasedEdgarContext(US_SEC_EDGAR_REST);
+  const nothingOffered = await discoverOrganizations({
+    ctx: empty.ctx, capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 2, transportOptions: emptyIndex.options,
+  });
+  assert.equal(nothingOffered.failure, "CANDIDATE_INDEX_EMPTY");
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, empty.lease.token), null);
+  assert.equal(heldLeaseCount(), 0);
+
+  // 3. Malformed input throws out of the run entirely. The error propagates —
+  //    it is a programming error and must not be swallowed — and the lease is
+  //    still released on the way out.
+  const thrown = leasedEdgarContext(US_SEC_EDGAR_REST);
+  await assert.rejects(
+    () => discoverOrganizations({
+      ctx: thrown.ctx, capability: US_SEC_EDGAR_REST,
+      candidates: 42, transportOptions: stubbedRun({ documents }).options,
+    }),
+    error => error instanceof TypeError,
+  );
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, thrown.lease.token), null,
+    "a thrown error must not leave a register leased");
+  assert.equal(heldLeaseCount(), 0);
+
+  // 4. The register really is free afterwards: a later run gets a lease and
+  //    completes. A stranded lease would have made this impossible, which is
+  //    what makes every case above load-bearing rather than cosmetic.
+  const after = stubbedRun({ documents });
+  const recovered = await discoverOrganizations({
+    ctx: leasedContext(), capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 1, transportOptions: after.options,
+  });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.funnel.organizationsQualified, 1);
+
+  // 5. A FOREIGN lease is never released. A run that presents another
+  //    register's token is refused, and that other register's lease is left
+  //    exactly as it was — the refusal must not become a way to free someone
+  //    else's register.
+  const foreign = issueRegisterLease(EE_ARIREGISTER_OPEN_DATA);
+  assert.notEqual(foreign, null);
+  const crossed = await discoverOrganizations({
+    ctx: edgarCallContext({ registerLeaseToken: foreign.token }),
+    capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 1, transportOptions: stubbedRun({ documents }).options,
+  });
+  assert.equal(crossed.failure, "LEASE_NOT_HELD");
+  assert.equal(resolveRegisterLease(EE_ARIREGISTER_OPEN_DATA, foreign.token), foreign,
+    "the foreign register's lease must still be live");
+  assert.equal(heldLeaseCount(), 1);
+  releaseRegisterLease(foreign);
   assert.equal(heldLeaseCount(), 0);
 });
