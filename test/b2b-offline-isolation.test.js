@@ -43,6 +43,11 @@ test("AI99 #3a offline: the layer is a known, closed set of modules", () => {
     "registry-canonical.ts",
     "registry-capability-catalogue.ts",
     "registry-capability.ts",
+    "registry-ct-dataset.ts",
+    "registry-ct-discovery.ts",
+    "registry-ct-fixture-capability.ts",
+    "registry-ct-parse.ts",
+    "registry-ct-query.ts",
     "registry-field.ts",
     "registry-identity-mapping.ts",
     "registry-identity.ts",
@@ -122,7 +127,7 @@ test("AI99 #3a offline: importing every module performs no observable work", asy
   for (const { name } of b2bModules()) {
     modules.push(await import(`../server/b2b/${name}`));
   }
-  assert.equal(modules.length, 16);
+  assert.equal(modules.length, 21);
   for (const module of modules) {
     assert.equal(typeof module, "object");
   }
