@@ -53,9 +53,14 @@ test("AI99 #3a offline: the layer is a known, closed set of modules", () => {
     "registry-identity.ts",
     "registry-jurisdiction.ts",
     "registry-observation.ts",
+    "registry-organization-qualification.ts",
     "registry-parse-ee-open-data.ts",
     "registry-person-role.ts",
     "registry-record.ts",
+    // Phase 3b-B. In the PURE layer on purpose: it projects a payload a caller
+    // already holds. The transport that fetches one lives outside this layer,
+    // so the scans above keep their meaning.
+    "registry-sec-edgar.ts",
     "registry-us-state-catalogue.ts",
   ]);
   assert.ok(names.length > 0);
@@ -127,7 +132,7 @@ test("AI99 #3a offline: importing every module performs no observable work", asy
   for (const { name } of b2bModules()) {
     modules.push(await import(`../server/b2b/${name}`));
   }
-  assert.equal(modules.length, 21);
+  assert.equal(modules.length, 23);
   for (const module of modules) {
     assert.equal(typeof module, "object");
   }
