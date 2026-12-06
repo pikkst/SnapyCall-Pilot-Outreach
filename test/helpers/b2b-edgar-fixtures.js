@@ -9,6 +9,7 @@
 // FIXTURE marker. There are no real organizations, no real people and no
 // contact data of any kind here.
 import { contentDigest } from "../../server/b2b/registry-canonical.ts";
+import { issueRegisterLease } from "../../server/b2b-registry-transport.js";
 
 export const EDGAR_FIXTURE_OBSERVED_AT = "2026-12-06T12:00:00.000Z";
 
@@ -132,15 +133,39 @@ export function stubTransport({
   return { request, calls, resolve: async () => [{ address: "93.184.216.34", family: 4 }] };
 }
 
-/** A valid call context. `signal` is required by the accepted adapter contract. */
+/**
+ * A call context whose shape is valid and whose lease token is DELIBERATELY
+ * fictitious. `signal` is required by the accepted adapter contract.
+ *
+ * Use this to test what happens before the lease is resolved — a refused
+ * capability, a malformed context — and to prove that a made-up token does not
+ * get a run. A run that must actually reach the transport needs
+ * `leasedEdgarContext`.
+ */
 export function edgarCallContext(overrides = {}) {
   return {
     workspaceId: "ws-fixture",
     ownerId: "owner-fixture",
     approvalId: "approval-fixture",
-    registerLeaseToken: "lease-fixture",
+    registerLeaseToken: "lease-fixture-not-issued-by-the-server",
     observedAt: EDGAR_FIXTURE_OBSERVED_AT,
     signal: new AbortController().signal,
     ...overrides,
+  };
+}
+
+/**
+ * A call context carrying a REAL server-issued lease token, which is what a
+ * caller has to do: issue the lease, then present its token.
+ *
+ * Returns the lease too, so a test can assert the run released exactly that
+ * lease rather than merely that no lease is held.
+ */
+export function leasedEdgarContext(capability, overrides = {}) {
+  const lease = issueRegisterLease(capability);
+  if (lease === null) throw new Error("no register lease is available for this fixture");
+  return {
+    lease,
+    ctx: edgarCallContext({ registerLeaseToken: lease.token, ...overrides }),
   };
 }

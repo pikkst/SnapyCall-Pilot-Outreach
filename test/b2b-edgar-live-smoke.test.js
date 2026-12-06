@@ -28,7 +28,11 @@ import {
   discoverOrganizations,
   pilotOrganizationView,
 } from "../server/b2b-organization-discovery.js";
-import { heldLeaseCount } from "../server/b2b-registry-transport.js";
+import {
+  heldLeaseCount,
+  issueRegisterLease,
+  resolveRegisterLease,
+} from "../server/b2b-registry-transport.js";
 import { US_SEC_EDGAR_REST } from "../server/b2b/registry-capability-catalogue.ts";
 import {
   isOfficialSecEdgarLocator,
@@ -40,12 +44,20 @@ const enabled = process.env.B2B_LIVE_SMOKE === "1";
 test("AI99 #3bB live smoke: the permitted source yields qualified organizations",
   { skip: enabled ? false : "set B2B_LIVE_SMOKE=1 to run the live Level 2 smoke" },
   async () => {
+    // The lease is issued server-side, HERE, and the call context carries that
+    // exact token. The earlier revision passed the invented string
+    // "lease-live-smoke", which the run accepted without comparing it to
+    // anything — so the smoke proved less than it appeared to. A made-up token
+    // now ends the run before a socket is opened.
+    const lease = issueRegisterLease(US_SEC_EDGAR_REST);
+    assert.notEqual(lease, null, "the register lease must be available");
+
     const result = await discoverOrganizations({
       ctx: {
         workspaceId: "ws-live-smoke",
         ownerId: "owner-live-smoke",
         approvalId: "approval-live-smoke",
-        registerLeaseToken: "lease-live-smoke",
+        registerLeaseToken: lease.token,
         observedAt: new Date().toISOString(),
         signal: new AbortController().signal,
       },
@@ -60,8 +72,16 @@ test("AI99 #3bB live smoke: the permitted source yields qualified organizations"
     assert.equal(result.funnel.recordsProjected, 3);
     assert.equal(result.funnel.organizationsQualified, 3);
     assert.equal(result.funnel.duplicatesCounted, 0);
-    // One index read plus one per organization, and no more.
-    assert.equal(result.funnel.requestsIssued, 4);
+    // THE REAL TRAFFIC. Four documents — the index plus three organizations —
+    // and eight HTTP GETs, because each document is preceded by its own
+    // access-policy read. The earlier revision reported four requests, which
+    // was the document count and understated what sec.gov actually served.
+    assert.equal(result.funnel.dataRequestsIssued, 4);
+    assert.equal(result.funnel.policyRequestsIssued, 4);
+    assert.equal(result.funnel.httpRequestsIssued, 8);
+    // Inside the documented 10 requests/second: the transport paces every GET,
+    // policy reads included, at the source's own stated rate.
+    assert.ok(result.funnel.httpRequestsIssued <= (3 + 1) * 2);
 
     const keys = new Set();
     for (const entry of result.organizations) {
@@ -93,5 +113,7 @@ test("AI99 #3bB live smoke: the permitted source yields qualified organizations"
     assert.equal(keys.size, 3);
     // The only reason a qualified organization carries is the honest one.
     assert.equal(result.reasonCounts.REGISTRY_IDENTITY_NOT_ESTABLISHED, 3);
+    // Exactly the lease that was issued, released exactly once.
+    assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, lease.token), null);
     assert.equal(heldLeaseCount(), 0, "the run must release its register lease");
   });

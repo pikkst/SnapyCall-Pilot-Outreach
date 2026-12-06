@@ -1,8 +1,15 @@
 # AI99 Phase 3b-B — B2B Organization Live Discovery Readiness
 
+**Revision 2.** Three corrections the CTO review of PR #222 required — a lease token bound to the
+server-issued lease, a cancellation that reaches the transport, and request accounting that counts
+real HTTP requests — plus the regression tests for each and a re-run Level 2 smoke. §10 records
+what each finding was and what changed. No discovery, parser, projection, identity, qualification
+or capability architecture was changed.
+
 **Status:** implemented and tested. One **Level 2** public-source technical smoke was executed
-against an explicitly permitted source and **succeeded**. **Level 3 (the twenty-organization
-pilot), merge, production deployment, paid execution and sending remain on HOLD.**
+against an explicitly permitted source and **succeeded**, and was re-executed on revision 2.
+**Level 3 (the twenty-organization pilot), merge, production deployment, paid execution and
+sending remain on HOLD.**
 
 **Baseline:** `main` at `3e0a4da897f3fec25a8fd9f31bdd5b7cf5a5baf8` (PR #221, Phase 3b-A, merged).
 
@@ -111,14 +118,34 @@ failure classification, and the lease and pacing that `REGISTER_LEASE_TRUST_BOUN
 
 ### 2.3 The gate is an explicit authorization, not a feature flag
 
-`authorizeRegistryRun()` takes a capability, the hosts the run may reach and a bounded request
-count, and returns a run that holds a register lease. A flag is ambient, and ambient state is how
-an unauthorized run happens — so there is no flag here at all. Every condition is re-checked per
-request rather than trusted from authorization time, because a run may span minutes.
+`authorizeRegistryRun()` takes a capability, the hosts the run may reach, a bounded **HTTP
+request** count and the **token of a lease the server already issued**. A flag is ambient, and
+ambient state is how an unauthorized run happens — so there is no flag here at all. Every
+condition is re-checked per request rather than trusted from authorization time, because a run may
+span minutes.
 
-The lease implements the accepted contract: issued in-process, keyed by register **plus contract
-identity**, fenced so a released holder cannot act, and released on completion, failure and abort
-alike. **Stated limit:** it is in-process, so it bounds concurrency within one process and not
+The lease implements the accepted contract: issued in-process by `issueRegisterLease()`, keyed by
+register **plus contract identity**, fenced so a released holder cannot act, and released on
+completion, failure and abort alike.
+
+**The token is checked, not merely carried.** A caller issues the lease, puts that exact token in
+its call context, and the run resolves it; an unknown, released or foreign-register token ends the
+run before a socket exists. Resolving the token also transfers the release to the run, which
+releases it exactly once on every exit path. The issuer owns the lease until a run accepts it, so a
+refused authorization releases it rather than stranding the register.
+
+**The request budget is in HTTP requests, not documents.** One document costs two GETs — its
+access-policy read and the document itself — so the run reports `policyRequestsIssued`,
+`dataRequestsIssued` and `httpRequestsIssued` separately, and the budget is enforced against the
+last of the three. A budget that cannot fit both halves refuses before the policy read is spent.
+
+**A cancellation reaches the socket.** The call context's `AbortSignal` is passed to every
+transport request and combined with the request's own deadline, so neither displaces the other.
+Abort is checked before each request and between candidates, an aborted request is classified
+`AMBIGUOUS` and never replayed, and a cancelled run returns `ok: false` with
+`failure: "RUN_ABORTED"` and presents no organizations — the stage counts remain for audit.
+
+**Stated limit:** the lease is in-process, so it bounds concurrency within one process and not
 across several. A cross-process lease needs shared state that is out of scope here.
 
 ---
@@ -216,7 +243,7 @@ local environment, no staging and no production involved.
 | --- | --- |
 | Source | SEC EDGAR, `www.sec.gov` (company index) and `data.sec.gov` (submissions) |
 | Access basis | `automatedAccessPermitted: true`, no contract, no credential, documented price `0`; access policy read and honoured per request |
-| Requests | **4** — one index read plus one per organization |
+| HTTP requests | **8** — four documents (the index plus three organizations), each preceded by its own access-policy read. Two GETs per document is what the source actually served; revision 1 reported `4`, which was the document count. |
 | Cost | **zero** |
 | Personal data | **none**; the capability declares no personal-data exposure |
 | Organizations retrieved | **3 / 3 requested** |
@@ -230,7 +257,8 @@ Funnel, with every stage's own denominator:
 
 ```
 candidatesOffered 3 → considered 3 → recordsRequested 3 → retrieved 3
-  → projected 3 → qualified 3 ; duplicates 0 ; rejected 0 ; review 0 ; requestsIssued 4
+  → projected 3 → qualified 3 ; duplicates 0 ; rejected 0 ; review 0
+  → policyRequestsIssued 4 ; dataRequestsIssued 4 ; httpRequestsIssued 8
 ```
 
 One projected organization, as a reviewer sees it (a real, public US filer):
@@ -298,11 +326,11 @@ Consequences, stated rather than assumed closed:
 | `npm run typecheck` | **pass** (both `tsconfig.json` and `tsconfig.b2b.json`) |
 | `npm run check` | **pass** |
 | `npm run db:validate` | **pass** — schema valid, and no schema change was made |
-| `npm test` | **1334 tests, 1257 pass, 3 fail, 74 skipped** — all three failures pre-existing |
+| `npm test` | **1338 tests, 1261 pass, 3 fail, 74 skipped** — all three failures pre-existing |
 | `npm run build` | **pass** (the chunk-size warning is pre-existing) |
 | `npm run db:deploy` | **not run.** No migration, and the gate requires a verified disposable database |
-| `node --test test/b2b-*.test.js` | **287 pass, 0 fail** |
-| `B2B_LIVE_SMOKE=1 node --test test/b2b-edgar-live-smoke.test.js` | **pass** (§5) |
+| `node --test test/b2b-*.test.js` | **291 pass, 0 fail, 1 skipped** (the skipped one is the live smoke, run separately below) |
+| `B2B_LIVE_SMOKE=1 node --test test/b2b-edgar-live-smoke.test.js` | **pass** (§5), re-run on revision 2 with a real server-issued lease and the corrected HTTP count |
 | `git diff --check` | clean |
 
 The three failing tests — `renewed Gemini discovery still requires account gate and a matching new
@@ -328,10 +356,13 @@ imports the B2B layer.
 | Timeout and retry classification | `failures carry a retry class` (every code in the bounded vocabulary) |
 | Workspace isolation | `a run requires an authorized call context` |
 | Revoked membership | same test, which also pins the documented gap (§6) |
-| Concurrent duplicate discovery | `one register, one lease` (second run refused, stale holder fenced) |
+| Concurrent duplicate discovery | `a run must present a live server-issued lease` (no second lease is issued while one is held; a stale holder is fenced at the request) |
 | Idempotent retries | `the same request has the same identity and result` |
 | Missing provenance | `an organization without provenance cannot qualify` (10 cases) |
 | Unverified organization websites | `no website is ever accepted from this source` |
+| **Lease authorization (revision 2)** | `a run must present a live server-issued lease` (7 refused token classes incl. a foreign register and a foreign contract version), `a run without a live lease makes no request` (made-up, released and foreign tokens each issue zero GETs; the live one is released exactly once) |
+| **Cancellation (revision 2)** | `a cancelled run stops and releases its lease once` — aborted before the run, during the access-policy request, during the document request and between candidates; each asserts the signal reached the request function, that no further GET was issued, and that exactly that lease was released |
+| **HTTP request accounting (revision 2)** | `the request budget counts every HTTP request` (a budget of one buys nothing and spends nothing; a budget of two buys exactly one document), `the reported HTTP count is the traffic the source saw` (the reported count equals the stub's own call log) |
 
 All existing AI98 and AI99 regression tests are retained, and two Phase 3a assertions changed
 deliberately with the contract (§1.2, and the closed-layer module list).
@@ -365,3 +396,70 @@ shared staging data, and no legal restriction bypassed. Connecticut remains stru
 non-invocable until its access is established.
 
 **Merge, Level 3, production deployment, paid execution and sending remain on HOLD.**
+
+---
+
+## 10. Revision 2 — the three corrections
+
+Each finding is stated as the reviewer found it, then what the code now does. All three were local;
+no architecture changed, and no acceptance or evidence contract was weakened.
+
+### 10.1 P1 — the call context's lease token proved nothing
+
+**Finding.** `validateCallContext()` checked that `registerLeaseToken` was present and well formed,
+and `authorizeRegistryRun()` then minted a *new* server-side lease without ever comparing it to the
+token the context carried. The trust boundary described a check that was not being made: any string
+of the right shape passed, and the Level 2 smoke duly passed the invented `lease-live-smoke`.
+
+**Correction.** `issueRegisterLease()` mints the lease server-side with an unguessable random token
+and returns it; `resolveRegisterLease()` fail-closes on every axis a stale or foreign token differs
+on — not a string, implausible length, never issued, already released, issued for another register,
+issued for another contract version. `authorizeRegistryRun()` now *requires* `leaseToken` and
+resolves it instead of minting, and `discoverOrganizations()` resolves `ctx.registerLeaseToken`
+before anything is spent. `fetchRegistryJson()` re-resolves the token per request and checks the
+fence and record identity, so a holder whose lease was released mid-run is fenced out before the
+socket. The live smoke now issues its lease and carries that exact token.
+
+**Residual limit, restated:** the lease is in-process. It is an authorization and a concurrency
+bound, not a cross-process mutex.
+
+### 10.2 P1 — a cancellation could not reach a request in flight
+
+**Finding.** `discoverOrganizations()` validated `ctx.signal` and then never passed it to
+`fetchRegistryJson()`, so a user's or an upper orchestrator's cancellation could not abort an
+active network request, and the candidate loop could keep working after the initiating process was
+cancelled.
+
+**Correction.** The signal is threaded into every transport call. Abort is checked before each
+request, again before the document request after the policy read and its pacing wait, and once per
+candidate in the loop — so a cancellation during projection or qualification stops the *next*
+retrieval rather than letting the run walk the list. In the socket layer the caller's signal is
+combined with the request's own deadline via `AbortSignal.any`, so neither displaces the other: a
+caller can still cancel, and a hung request is still bounded. An aborted request is classified
+`AMBIGUOUS` and is never replayed. A cancelled run returns `ok: false`,
+`failure: "RUN_ABORTED"` and presents no organizations, keeping its stage counts for audit, and
+releases the lease exactly once on that path like any other.
+
+### 10.3 P2 — the request counter was not counting HTTP requests
+
+**Finding.** `fetchRegistryJson()` makes two HTTP GETs per document — `/robots.txt` and then the
+document — but only the second was counted. The reported "4 requests" in revision 1 was in fact
+**8** real GETs, so the metric and the `maxRequests` authorization understated real traffic by half,
+which matters for rate limits, audit and any later cost accounting.
+
+**Correction.** The lease carries `policyRequestsIssued`, `dataRequestsIssued` and
+`httpRequestsIssued`; the budget is declared as `maxHttpRequests` and enforced against the real
+HTTP count, requiring room for **both** halves before a policy read is spent — so a run can never
+end mid-request with the policy read gone and nothing to show. A discovery run authorizes
+`(ceiling + 1) * 2`. All three counters are reported in the funnel, read from the lease rather than
+from the last response, and the old single `requestsIssued` field is gone rather than redefined.
+§5's smoke row and funnel now state **8**, and a regression test compares the reported count with
+the stub transport's own call log instead of with itself.
+
+### 10.4 Not done, deliberately
+
+The fourth finding — that the candidate source is the issuer's index rather than a commercial
+target group — is **next phase**, as the review directed. No new API, no Prisma migration and no
+provider integration was started. The `candidates` parameter is the existing seam a controlled or
+ICP-targeted list arrives through, and using a paid provider to build one remains a separate
+decision.

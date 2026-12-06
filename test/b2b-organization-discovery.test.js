@@ -47,14 +47,16 @@ import {
   qualifyOrganization,
 } from "../server/b2b/registry-organization-qualification.ts";
 import {
+  RegistryTransportError,
   TRANSPORT_FAILURES,
-  acquireRegisterLease,
   authorizeRegistryRun,
   closeRegistryRun,
   fetchRegistryJson,
   heldLeaseCount,
+  issueRegisterLease,
   minRequestIntervalMs,
   releaseRegisterLease,
+  resolveRegisterLease,
   retryClassOf,
   supportedRegistryMediaType,
 } from "../server/b2b-registry-transport.js";
@@ -75,6 +77,7 @@ import {
   edgarIndexPayload,
   edgarProjectionInput,
   edgarSubmissionsPayload,
+  leasedEdgarContext,
   stubTransport,
 } from "./helpers/b2b-edgar-fixtures.js";
 
@@ -96,6 +99,24 @@ function stubbedRun({ documents, ...stubOptions } = {}) {
 }
 
 const submissionsPath = cik => `/submissions/CIK${cik}.json`;
+
+/** Issue a lease and authorize a run with its token, the way a caller must. */
+function leasedRun({ capability = US_SEC_EDGAR_REST, ...options }) {
+  const lease = issueRegisterLease(capability);
+  assert.notEqual(lease, null, "a lease must be available to the test");
+  try {
+    return authorizeRegistryRun({ capability, leaseToken: lease.token, ...options });
+  } catch (error) {
+    // The issuer owns the lease until a run accepts it, so a refused
+    // authorization releases it rather than stranding the register.
+    releaseRegisterLease(lease);
+    throw error;
+  }
+}
+
+/** A call context whose lease token is a real one, for a run that must proceed. */
+const leasedContext = (overrides = {}) =>
+  leasedEdgarContext(US_SEC_EDGAR_REST, overrides).ctx;
 
 test("AI99 #3bB discovery: a valid submissions payload projects into an organization", () => {
   const result = parseSecEdgarOrganization(edgarProjectionInput(US_SEC_EDGAR_REST));
@@ -405,9 +426,8 @@ test("AI99 #3bB transport: the access policy is read first and obeyed", async ()
   const refused = stubbedRun({
     documents, policyBody: "User-agent: *\nDisallow: /submissions/\n",
   });
-  const run = authorizeRegistryRun({
-    capability: US_SEC_EDGAR_REST,
-    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxRequests: 2,
+  const run = leasedRun({
+    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: 2,
   });
   try {
     await assert.rejects(
@@ -426,9 +446,8 @@ test("AI99 #3bB transport: the access policy is read first and obeyed", async ()
   const allowed = stubbedRun({
     documents, policyBody: "User-agent: *\nDisallow: */alt$\nDisallow: /cgi-bin/\n",
   });
-  const second = authorizeRegistryRun({
-    capability: US_SEC_EDGAR_REST,
-    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxRequests: 2,
+  const second = leasedRun({
+    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: 2,
   });
   try {
     const response = await fetchRegistryJson(second, {
@@ -449,9 +468,8 @@ test("AI99 #3bB transport: the access policy is read first and obeyed", async ()
 
   // A policy that cannot be read at all is not permission.
   const unreadable = stubbedRun({ documents, policyStatus: 500 });
-  const third = authorizeRegistryRun({
-    capability: US_SEC_EDGAR_REST,
-    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxRequests: 2,
+  const third = leasedRun({
+    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: 2,
   });
   try {
     await assert.rejects(
@@ -469,9 +487,8 @@ test("AI99 #3bB transport: the access policy is read first and obeyed", async ()
 test("AI99 #3bB transport: a private address and a redirect are refused", async () => {
   const documents = { [submissionsPath("9999000001")]: edgarSubmissionsPayload() };
   const attempt = async (overrides, expected) => {
-    const run = authorizeRegistryRun({
-      capability: US_SEC_EDGAR_REST,
-      declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxRequests: 2,
+    const run = leasedRun({
+      declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: 2,
     });
     const harness = stubbedRun({ documents, ...overrides });
     try {
@@ -511,9 +528,8 @@ test("AI99 #3bB transport: a private address and a redirect are refused", async 
   await attempt({ documentStatus: 403 }, "STATUS_NOT_OK");
 
   // A path that is not a simple absolute path never reaches DNS.
-  const run = authorizeRegistryRun({
-    capability: US_SEC_EDGAR_REST,
-    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxRequests: 2,
+  const run = leasedRun({
+    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: 2,
   });
   try {
     for (const path of ["submissions/x.json", "/../etc/passwd", "/a b", "/a\\b", "/a<b", ""]) {
@@ -548,9 +564,8 @@ test("AI99 #3bB transport: failures carry a retry class", async () => {
   assert.equal(retryClassOf("something nobody defined"), "TERMINAL");
 
   // A real timeout from the transport surfaces as a classified failure.
-  const run = authorizeRegistryRun({
-    capability: US_SEC_EDGAR_REST,
-    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxRequests: 2,
+  const run = leasedRun({
+    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: 2,
   });
   const harness = stubbedRun({ documents: {} });
   try {
@@ -578,37 +593,84 @@ test("AI99 #3bB transport: failures carry a retry class", async () => {
   assert.equal(minRequestIntervalMs({ access: {} }), 1000);
 });
 
-test("AI99 #3bB transport: one register, one lease", () => {
+test("AI99 #3bB transport: a run must present a live server-issued lease", async () => {
   assert.equal(heldLeaseCount(), 0, "no test may leak a lease");
+
+  // The token is issued HERE, by the server side, and is unguessable: a caller
+  // cannot construct the next one from the last.
+  const lease = issueRegisterLease(US_SEC_EDGAR_REST);
+  assert.notEqual(lease, null);
+  assert.match(lease.token, /^lease-US_SEC_EDGAR-[0-9a-f]{32}$/);
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, lease.token), lease);
+
+  // Concurrent duplicate discovery: while that lease is held, no second lease
+  // for the same register and contract identity is issued.
+  assert.equal(issueRegisterLease(US_SEC_EDGAR_REST), null);
+  assert.equal(heldLeaseCount(), 1);
+
   const first = authorizeRegistryRun({
     capability: US_SEC_EDGAR_REST,
-    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxRequests: 1,
+    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST],
+    maxHttpRequests: 2, leaseToken: lease.token,
   });
-  // Concurrent duplicate discovery: a second run against the same register and
-  // contract identity is refused while the first holds the lease.
-  assert.throws(
-    () => authorizeRegistryRun({
-      capability: US_SEC_EDGAR_REST,
-      declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxRequests: 1,
-    }),
-    error => error.failure === "LEASE_NOT_HELD",
-  );
-  assert.equal(heldLeaseCount(), 1);
+  assert.equal(first.leaseToken, lease.token);
+  assert.equal(first.leaseFence, lease.fence);
   assert.equal(closeRegistryRun(first), true);
   assert.equal(heldLeaseCount(), 0);
   // Releasing twice is safe and is not a second release.
   assert.equal(closeRegistryRun(first), false);
 
-  // A released lease cannot be used to fetch: a stale holder is fenced out.
-  const stale = acquireRegisterLease(US_SEC_EDGAR_REST);
+  // EVERY way a token can fail to name a live lease of ours is refused, and
+  // refused before a socket exists. This is the check that was missing: the
+  // call context used to carry a token nobody compared to anything.
+  const second = issueRegisterLease(US_SEC_EDGAR_REST);
+  const foreign = issueRegisterLease(EE_ARIREGISTER_OPEN_DATA);
+  assert.notEqual(foreign, null);
+  const refusedTokens = [
+    ["never issued", "lease-US_SEC_EDGAR-0000000000000000000000000000beef"],
+    ["the smoke placeholder", "lease-live-smoke"],
+    ["the fixture placeholder", edgarCallContext().registerLeaseToken],
+    ["issued for another register", foreign.token],
+    ["not a string", 1234],
+    ["empty", ""],
+    ["already released", lease.token],
+  ];
+  for (const [why, token] of refusedTokens) {
+    assert.throws(
+      () => authorizeRegistryRun({
+        capability: US_SEC_EDGAR_REST,
+        declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST],
+        maxHttpRequests: 2, leaseToken: token,
+      }),
+      error => error.failure === "LEASE_NOT_HELD" && error.retryClass === "TERMINAL", why,
+    );
+  }
+  // A token issued for another CONTRACT VERSION of the same register is just as
+  // foreign: the lease key carries the version.
+  assert.throws(
+    () => authorizeRegistryRun({
+      capability: { ...US_SEC_EDGAR_REST, capabilityVersion: "some-other-version" },
+      declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST],
+      maxHttpRequests: 2, leaseToken: second.token,
+    }),
+    error => error.failure === "LEASE_NOT_HELD",
+  );
+  releaseRegisterLease(second);
+  releaseRegisterLease(foreign);
+  assert.equal(heldLeaseCount(), 0);
+
+  // A released lease cannot be used to fetch either: a stale holder that kept
+  // its run object is fenced out at the request, not at the socket.
+  const stale = issueRegisterLease(US_SEC_EDGAR_REST);
   releaseRegisterLease(stale);
   const forged = {
     transportVersion: "b2b-registry-transport-v1",
     capability: US_SEC_EDGAR_REST,
     declaredHosts: Object.freeze([SEC_EDGAR_SUBMISSIONS_HOST]),
-    maxRequests: 1, minIntervalMs: 0, lease: stale,
+    maxHttpRequests: 2, minIntervalMs: 0,
+    leaseToken: stale.token, leaseFence: stale.fence, lease: stale,
   };
-  assert.rejects(
+  await assert.rejects(
     () => fetchRegistryJson(forged, {
       host: SEC_EDGAR_SUBMISSIONS_HOST, path: submissionsPath("9999000001"),
     }),
@@ -687,21 +749,32 @@ test("AI99 #3bB discovery: the same request has the same identity and result", a
   const runOnce = async () => {
     const harness = stubbedRun({ documents });
     const result = await discoverOrganizations({
-      ctx: edgarCallContext(), capability: US_SEC_EDGAR_REST,
+      ctx: leasedContext(), capability: US_SEC_EDGAR_REST,
       maxOrganizations: 2, transportOptions: harness.options,
     });
-    return result;
+    // The stub's own call log, so the reported counters can be checked against
+    // the requests that were really made rather than against themselves.
+    return { ...result, httpCallsObserved: harness.stub.calls.length };
   };
 
   const first = await runOnce();
   const second = await runOnce();
   assert.equal(first.ok, true);
   assert.equal(first.funnel.organizationsQualified, 2);
-  assert.equal(first.funnel.requestsIssued, 3, "one index read plus one per organization");
+  // THE ACCOUNTING, CORRECTED. Three documents — the index plus two
+  // organizations — cost six HTTP GETs, because each document is preceded by
+  // its own access-policy read. The old single `requestsIssued` reported three
+  // and so understated real traffic by half.
+  assert.equal(first.funnel.dataRequestsIssued, 3, "one index read plus one per organization");
+  assert.equal(first.funnel.policyRequestsIssued, 3, "one access-policy read per document");
+  assert.equal(first.funnel.httpRequestsIssued, 6, "what the source actually saw");
+  // And the reported count is the real one: the stub counted every GET.
+  assert.equal(first.funnel.httpRequestsIssued, first.httpCallsObserved);
 
   // Idempotent retry: the identical request produces identical evidence
   // digests, identical dedup keys and identical counters.
   assert.deepEqual(second.funnel, first.funnel);
+  assert.equal(second.httpCallsObserved, first.httpCallsObserved);
   assert.deepEqual(
     second.organizations.map(entry => entry.organization.organizationDigest),
     first.organizations.map(entry => entry.organization.organizationDigest),
@@ -743,7 +816,7 @@ test("AI99 #3bB discovery: a bounded run reports every stage and stays within bu
   };
   const harness = stubbedRun({ documents });
   const result = await discoverOrganizations({
-    ctx: edgarCallContext(), capability: US_SEC_EDGAR_REST,
+    ctx: leasedContext(), capability: US_SEC_EDGAR_REST,
     maxOrganizations: 3, transportOptions: harness.options,
   });
 
@@ -768,7 +841,7 @@ test("AI99 #3bB discovery: a bounded run reports every stage and stays within bu
   // The ceiling cannot be raised past the pilot maximum, and discovering an
   // organization authorizes nothing further.
   const capped = await discoverOrganizations({
-    ctx: edgarCallContext(), capability: US_SEC_EDGAR_REST,
+    ctx: leasedContext(), capability: US_SEC_EDGAR_REST,
     maxOrganizations: 9999,
     candidates: [
       { cik: "9999000001", sourceName: "Fixture Holdings Incorporated", indexPosition: 1 },
@@ -797,3 +870,319 @@ function qualifiable(organization) {
     evidenceDigestVerified: verifySecEdgarOrganization(organization),
   };
 }
+
+// --- the corrections PR #222 was held for -----------------------------------
+//
+// Three findings, three test groups. Each one drives the real code path rather
+// than asserting the shape of a result object: the lease is really issued and
+// really resolved, the abort really reaches the request function, and the
+// request count is really compared with the stub's own call log.
+
+test("AI99 #3bB discovery: a run without a live lease makes no request", async () => {
+  assert.equal(heldLeaseCount(), 0);
+  const documents = {
+    "/files/company_tickers.json": edgarIndexPayload(),
+    [submissionsPath("9999000001")]: edgarSubmissionsPayload(),
+  };
+
+  // A well-formed but never-issued token. `validateCallContext` accepts the
+  // shape — that was the whole problem — so this has to be refused by the
+  // lease check, before a host is resolved or a byte is sent.
+  const harness = stubbedRun({ documents });
+  const madeUp = await discoverOrganizations({
+    ctx: edgarCallContext(), capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 1, transportOptions: harness.options,
+  });
+  assert.equal(madeUp.ok, false);
+  assert.equal(madeUp.failure, "LEASE_NOT_HELD");
+  assert.equal(madeUp.refusal, "REGISTER_LEASE_NOT_LIVE");
+  assert.equal(madeUp.retryClass, "TERMINAL");
+  assert.deepEqual(madeUp.organizations, []);
+  assert.equal(harness.stub.calls.length, 0, "no HTTP request may be attempted");
+  assert.equal(madeUp.funnel.httpRequestsIssued, 0);
+  assert.equal(heldLeaseCount(), 0);
+
+  // A token that WAS issued and has since been released is just as dead, and a
+  // stale holder cannot revive it by presenting it again.
+  const expired = leasedEdgarContext(US_SEC_EDGAR_REST);
+  releaseRegisterLease(expired.lease);
+  const second = stubbedRun({ documents });
+  const stale = await discoverOrganizations({
+    ctx: expired.ctx, capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 1, transportOptions: second.options,
+  });
+  assert.equal(stale.failure, "LEASE_NOT_HELD");
+  assert.equal(second.stub.calls.length, 0);
+
+  // A token issued for a different register does not open this one.
+  const foreign = issueRegisterLease(EE_ARIREGISTER_OPEN_DATA);
+  const third = stubbedRun({ documents });
+  const crossed = await discoverOrganizations({
+    ctx: edgarCallContext({ registerLeaseToken: foreign.token }),
+    capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 1, transportOptions: third.options,
+  });
+  assert.equal(crossed.failure, "LEASE_NOT_HELD");
+  assert.equal(third.stub.calls.length, 0);
+  releaseRegisterLease(foreign);
+
+  // And the token a run presents is the one the transport enforces per
+  // request: a live lease gets through, and the run releases it.
+  const good = leasedEdgarContext(US_SEC_EDGAR_REST);
+  const fourth = stubbedRun({ documents });
+  const allowed = await discoverOrganizations({
+    ctx: good.ctx, capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 1, transportOptions: fourth.options,
+  });
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.funnel.organizationsQualified, 1);
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, good.lease.token), null,
+    "the run must have released exactly the lease it was given");
+  assert.equal(heldLeaseCount(), 0);
+});
+
+test("AI99 #3bB discovery: a cancelled run stops and releases its lease once", async () => {
+  assert.equal(heldLeaseCount(), 0);
+  const documents = {
+    "/files/company_tickers.json": edgarIndexPayload(),
+    [submissionsPath("9999000001")]: edgarSubmissionsPayload(),
+    [submissionsPath("9999000002")]: edgarSubmissionsPayload({
+      cik: "9999000002", name: "Second Fixture Company",
+    }),
+  };
+
+  // 1. Cancelled before it began: no request at all, not even one more.
+  const before = new AbortController();
+  before.abort();
+  const beforeHarness = stubbedRun({ documents });
+  const beforeLease = issueRegisterLease(US_SEC_EDGAR_REST);
+  const notStarted = await discoverOrganizations({
+    ctx: edgarCallContext({
+      registerLeaseToken: beforeLease.token, signal: before.signal,
+    }),
+    capability: US_SEC_EDGAR_REST, maxOrganizations: 2,
+    transportOptions: beforeHarness.options,
+  });
+  assert.equal(notStarted.ok, false);
+  assert.equal(notStarted.failure, "RUN_ABORTED");
+  assert.equal(beforeHarness.stub.calls.length, 0, "a cancelled run issues no GET");
+  assert.equal(notStarted.funnel.httpRequestsIssued, 0);
+  assert.equal(heldLeaseCount(), 0, "the lease is released on the abort path too");
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, beforeLease.token), null);
+
+  /**
+   * A stub that cancels the run when a named request is reached and then fails
+   * the way a real aborted socket does. It also records the signal it was
+   * handed, which is the finding: the transport used to be called without one,
+   * so a cancellation could not reach a request already in flight.
+   */
+  const cancelAt = (harness, controller, path, afterwards = false) => {
+    const base = harness.options.request;
+    const signalsSeen = [];
+    const request = async (url, address, options) => {
+      signalsSeen.push(options?.signal);
+      if (new URL(String(url)).pathname === path) {
+        if (afterwards) {
+          const response = await base(url, address, options);
+          controller.abort();
+          return response;
+        }
+        controller.abort();
+        throw new RegistryTransportError("ABORTED", "the request was aborted");
+      }
+      return base(url, address, options);
+    };
+    return { signalsSeen, options: { ...harness.options, request } };
+  };
+
+  // 2. Cancelled during the access-policy request of the very first document.
+  const duringPolicy = new AbortController();
+  const policyHarness = stubbedRun({ documents });
+  const policyStub = cancelAt(policyHarness, duringPolicy, "/robots.txt");
+  const policyCtx = leasedEdgarContext(US_SEC_EDGAR_REST, { signal: duringPolicy.signal });
+  const cancelledPolicy = await discoverOrganizations({
+    ctx: policyCtx.ctx, capability: US_SEC_EDGAR_REST, maxOrganizations: 2,
+    transportOptions: policyStub.options,
+  });
+  assert.equal(cancelledPolicy.ok, false);
+  assert.equal(cancelledPolicy.failure, "RUN_ABORTED");
+  assert.equal(cancelledPolicy.refusal, "ABORTED");
+  // Ambiguous, never retryable: an aborted request may have reached the source.
+  assert.equal(cancelledPolicy.retryClass, "AMBIGUOUS");
+  assert.equal(cancelledPolicy.funnel.recordsRetrieved, 0);
+  // The signal REACHED the transport. This is the regression.
+  assert.equal(policyStub.signalsSeen.length, 1);
+  assert.equal(policyStub.signalsSeen[0], duringPolicy.signal);
+  assert.equal(heldLeaseCount(), 0);
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, policyCtx.lease.token), null);
+
+  // 3. Cancelled during an organization's own document request.
+  const duringDoc = new AbortController();
+  const docHarness = stubbedRun({ documents });
+  const docStub = cancelAt(docHarness, duringDoc, submissionsPath("9999000001"));
+  const docCtx = leasedEdgarContext(US_SEC_EDGAR_REST, { signal: duringDoc.signal });
+  const cancelledDoc = await discoverOrganizations({
+    ctx: docCtx.ctx, capability: US_SEC_EDGAR_REST, maxOrganizations: 2,
+    transportOptions: docStub.options,
+  });
+  assert.equal(cancelledDoc.ok, false);
+  assert.equal(cancelledDoc.failure, "RUN_ABORTED");
+  assert.equal(cancelledDoc.refusal, "ABORTED_DURING_REQUEST");
+  assert.equal(cancelledDoc.funnel.recordsRequested, 1);
+  assert.equal(cancelledDoc.funnel.recordsRetrieved, 0);
+  assert.deepEqual(cancelledDoc.organizations, [], "a cancelled run presents nothing");
+  assert.equal(cancelledDoc.reasonCounts.ABORTED, 1);
+  // Every request carried the signal, the index read included.
+  assert.ok(docStub.signalsSeen.length >= 3);
+  assert.ok(docStub.signalsSeen.every(seen => seen === duringDoc.signal));
+  assert.equal(heldLeaseCount(), 0);
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, docCtx.lease.token), null);
+
+  // 4. Cancelled between candidates: the next retrieval must not happen. The
+  //    first organization completes, then the run is cancelled, and the second
+  //    candidate is never requested.
+  const between = new AbortController();
+  const betweenHarness = stubbedRun({ documents });
+  const betweenStub = cancelAt(
+    betweenHarness, between, submissionsPath("9999000001"), true,
+  );
+  const betweenCtx = leasedEdgarContext(US_SEC_EDGAR_REST, { signal: between.signal });
+  const cancelledBetween = await discoverOrganizations({
+    ctx: betweenCtx.ctx, capability: US_SEC_EDGAR_REST, maxOrganizations: 2,
+    transportOptions: betweenStub.options,
+  });
+  assert.equal(cancelledBetween.ok, false);
+  assert.equal(cancelledBetween.failure, "RUN_ABORTED");
+  assert.equal(cancelledBetween.refusal, "ABORTED_BETWEEN_CANDIDATES");
+  assert.equal(cancelledBetween.funnel.candidatesOffered, 2);
+  assert.equal(cancelledBetween.funnel.candidatesConsidered, 1, "the second is not started");
+  assert.equal(cancelledBetween.funnel.recordsRetrieved, 1);
+  assert.deepEqual(cancelledBetween.organizations, []);
+  // Four GETs: policy and document for the index, then for the first record.
+  // Nothing for the second candidate.
+  assert.equal(cancelledBetween.funnel.httpRequestsIssued, 4);
+  assert.equal(
+    betweenHarness.stub.calls.filter(
+      call => new URL(call.url).pathname === submissionsPath("9999000002"),
+    ).length,
+    0,
+    "work must not continue after the initiating process is cancelled",
+  );
+  assert.equal(heldLeaseCount(), 0);
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, betweenCtx.lease.token), null);
+});
+
+test("AI99 #3bB transport: the request budget counts every HTTP request", async () => {
+  assert.equal(heldLeaseCount(), 0);
+  const documents = {
+    [submissionsPath("9999000001")]: edgarSubmissionsPayload(),
+    [submissionsPath("9999000002")]: edgarSubmissionsPayload({
+      cik: "9999000002", name: "Second Fixture Company",
+    }),
+  };
+
+  // ONE DOCUMENT COSTS TWO GETS: the access-policy read and the document. A
+  // budget of one cannot buy a document, and the run spends nothing trying.
+  const tight = stubbedRun({ documents });
+  const tightRun = leasedRun({
+    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: 1,
+  });
+  try {
+    await assert.rejects(
+      () => fetchRegistryJson(tightRun, {
+        host: SEC_EDGAR_SUBMISSIONS_HOST, path: submissionsPath("9999000001"),
+        ...tight.options,
+      }),
+      error => error.failure === "REQUEST_BUDGET_EXHAUSTED" &&
+        error.retryClass === "TERMINAL",
+    );
+    assert.equal(tight.stub.calls.length, 0,
+      "a run must not spend a policy read it cannot follow with a document");
+  } finally {
+    closeRegistryRun(tightRun);
+  }
+
+  // A budget of two buys exactly one document, and the counters say so.
+  const exact = stubbedRun({ documents });
+  const exactRun = leasedRun({
+    declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: 2,
+  });
+  try {
+    const response = await fetchRegistryJson(exactRun, {
+      host: SEC_EDGAR_SUBMISSIONS_HOST, path: submissionsPath("9999000001"),
+      ...exact.options,
+    });
+    assert.equal(response.policyRequestsIssued, 1);
+    assert.equal(response.dataRequestsIssued, 1);
+    assert.equal(response.httpRequestsIssued, 2);
+    // The transport's own count equals the stub's call log. The old
+    // `requestsIssued` counted documents and so reported half of this.
+    assert.equal(response.httpRequestsIssued, exact.stub.calls.length);
+    assert.equal(Object.hasOwn(response, "requestsIssued"), false,
+      "the misleading document count must not come back under its old name");
+
+    // The second document does not fit, and is not begun.
+    await assert.rejects(
+      () => fetchRegistryJson(exactRun, {
+        host: SEC_EDGAR_SUBMISSIONS_HOST, path: submissionsPath("9999000002"),
+        ...exact.options,
+      }),
+      error => error.failure === "REQUEST_BUDGET_EXHAUSTED",
+    );
+    assert.equal(exact.stub.calls.length, 2, "nothing more was sent");
+  } finally {
+    closeRegistryRun(exactRun);
+  }
+
+  // A budget must be declared, bounded and an integer.
+  for (const bad of [0, -1, 1.5, null, undefined, "4", 1024]) {
+    assert.throws(
+      () => leasedRun({
+        declaredHosts: [SEC_EDGAR_SUBMISSIONS_HOST], maxHttpRequests: bad,
+      }),
+      error => error.failure === "RUN_NOT_AUTHORIZED", String(bad),
+    );
+  }
+  assert.equal(heldLeaseCount(), 0, "a refused authorization leaks no lease");
+});
+
+test("AI99 #3bB discovery: the reported HTTP count is the traffic the source saw",
+  async () => {
+  const documents = {
+    "/files/company_tickers.json": edgarIndexPayload([
+      { cik_str: 9999000001, ticker: "A", title: "Fixture Holdings Incorporated" },
+      { cik_str: 9999000002, ticker: "B", title: "Second Fixture Company" },
+      { cik_str: 9999000003, ticker: "C", title: "Third Fixture Company" },
+    ]),
+    [submissionsPath("9999000001")]: edgarSubmissionsPayload(),
+    [submissionsPath("9999000002")]: edgarSubmissionsPayload({
+      cik: "9999000002", name: "Second Fixture Company",
+    }),
+    [submissionsPath("9999000003")]: edgarSubmissionsPayload({
+      cik: "9999000003", name: "Third Fixture Company",
+    }),
+  };
+  const harness = stubbedRun({ documents });
+  const result = await discoverOrganizations({
+    ctx: leasedContext(), capability: US_SEC_EDGAR_REST,
+    maxOrganizations: 3, transportOptions: harness.options,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.funnel.organizationsQualified, 3);
+  // Four documents: the index plus three organizations. Eight GETs.
+  assert.equal(result.funnel.dataRequestsIssued, 4);
+  assert.equal(result.funnel.policyRequestsIssued, 4);
+  assert.equal(result.funnel.httpRequestsIssued, 8);
+  assert.equal(result.funnel.httpRequestsIssued, harness.stub.calls.length);
+  // Exactly one policy read per document, interleaved, never cached across
+  // requests: a run may span minutes and a policy may change within it.
+  const paths = harness.stub.calls.map(call => new URL(call.url).pathname);
+  assert.deepEqual(paths.filter(path => path === "/robots.txt").length, 4);
+  assert.deepEqual(paths.filter((path, index) => index % 2 === 0),
+    ["/robots.txt", "/robots.txt", "/robots.txt", "/robots.txt"]);
+  // And the run stayed inside the budget it was authorized for: two GETs for
+  // each of the ceiling plus the index.
+  assert.ok(result.funnel.httpRequestsIssued <= (3 + 1) * 2);
+  assert.equal(heldLeaseCount(), 0);
+});

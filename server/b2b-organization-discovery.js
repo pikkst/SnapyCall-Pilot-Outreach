@@ -56,8 +56,9 @@ import {
 import {
   RegistryTransportError,
   authorizeRegistryRun,
-  closeRegistryRun,
   fetchRegistryJson,
+  releaseRegisterLease,
+  resolveRegisterLease,
   retryClassOf,
 } from "./b2b-registry-transport.js";
 
@@ -80,6 +81,9 @@ export const DISCOVERY_STAGE_FAILURES = Object.freeze([
   "RECORD_NOT_PROJECTED",
   "RECORD_DIGEST_UNVERIFIED",
   "REQUEST_BUDGET_EXHAUSTED",
+  "LEASE_NOT_HELD",
+  "RUN_NOT_AUTHORIZED",
+  "RUN_ABORTED",
 ]);
 
 /**
@@ -102,7 +106,15 @@ function emptyFunnel() {
     organizationsReviewRequired: 0,
     organizationsRejected: 0,
     duplicatesCounted: 0,
-    requestsIssued: 0,
+    // THREE counters, because one was misleading. A single document costs two
+    // HTTP GETs: the access-policy read and the document itself. Reporting only
+    // the documents understated what the source actually saw by half, which is
+    // the number that matters for a rate limit, an audit and any later cost
+    // accounting. `httpRequestsIssued` is the real traffic and is the one the
+    // run's request budget is measured in.
+    policyRequestsIssued: 0,
+    dataRequestsIssued: 0,
+    httpRequestsIssued: 0,
   };
 }
 
@@ -149,10 +161,20 @@ export async function fetchSecEdgarCandidates(run, limit, options = {}) {
  *
  * Authorization first, and in this order: the call context must carry a
  * workspace, an owner, an approval, a lease token and a canonical observation
- * time; the source's own documented terms must permit invocation; and the
- * source must expose no personal data, because this is an organization-only
- * run. None of those is a feature flag, and a flag could not substitute for
- * any of them.
+ * time; the source's own documented terms must permit invocation; the source
+ * must expose no personal data, because this is an organization-only run; and
+ * the context's lease token must name a LIVE lease that `issueRegisterLease`
+ * minted in this process for this register and contract version. None of those
+ * is a feature flag, and a flag could not substitute for any of them.
+ *
+ * ON THE LEASE, AND WHY IT IS NOT MINTED HERE. A run that issued its own lease
+ * and then ignored the token the call context carried would make that token
+ * prove nothing: any string of the right shape would pass. So the caller issues
+ * the lease server-side, puts that exact token in its call context, and this
+ * function resolves it; an unknown, released, or foreign-register token ends
+ * the run before a socket exists. Resolving the token also transfers the
+ * lease's release to this run, which releases it exactly once on every exit
+ * path — completion, failure and abort alike.
  */
 export async function discoverOrganizations({
   ctx,
@@ -185,6 +207,21 @@ export async function discoverOrganizations({
     });
   }
 
+  // The lease, before anything is spent. A token that names no live lease of
+  // ours is refused here, with nothing to release because nothing was held.
+  const lease = resolveRegisterLease(capability, ctx.registerLeaseToken);
+  if (lease === null) {
+    return frozenResult({
+      ok: false,
+      failure: "LEASE_NOT_HELD",
+      refusal: "REGISTER_LEASE_NOT_LIVE",
+      retryClass: "TERMINAL",
+      funnel: emptyFunnel(),
+      organizations: [],
+      reasonCounts: {},
+    });
+  }
+
   const ceiling = Number.isInteger(maxOrganizations) && maxOrganizations > 0
     ? Math.min(maxOrganizations, MAX_PILOT_ORGANIZATIONS)
     : MAX_PILOT_ORGANIZATIONS;
@@ -194,30 +231,69 @@ export async function discoverOrganizations({
   const organizations = [];
   let runState = emptyOrganizationRunState();
 
-  // One request for the index plus one per candidate, and never more: the
-  // transport enforces this independently as the run's request budget.
-  const run = authorizeRegistryRun({
-    capability,
-    declaredHosts: [SEC_EDGAR_INDEX_HOST, SEC_EDGAR_SUBMISSIONS_HOST],
-    maxRequests: ceiling + 1,
-    organizationOnly: true,
+  // Stamped onto every result, so what the run reports is what the lease
+  // actually counted rather than what the last response happened to carry.
+  const finish = result => frozenResult({
+    ...result,
+    funnel: {
+      ...result.funnel,
+      policyRequestsIssued: lease.policyRequestsIssued,
+      dataRequestsIssued: lease.dataRequestsIssued,
+      httpRequestsIssued: lease.httpRequestsIssued,
+    },
   });
 
   try {
+    // A run cancelled before it began makes no request at all.
+    if (ctx.signal.aborted) {
+      return finish({
+        ok: false, failure: "RUN_ABORTED", refusal: null, retryClass: "TERMINAL",
+        funnel, organizations: [], reasonCounts,
+      });
+    }
+
+    // The budget is in HTTP requests, not documents: two GETs per document —
+    // the access-policy read and the document — for the index plus one per
+    // candidate. The transport enforces it independently and counts both.
+    let run;
+    try {
+      run = authorizeRegistryRun({
+        capability,
+        declaredHosts: [SEC_EDGAR_INDEX_HOST, SEC_EDGAR_SUBMISSIONS_HOST],
+        maxHttpRequests: (ceiling + 1) * 2,
+        leaseToken: ctx.registerLeaseToken,
+        organizationOnly: true,
+      });
+    } catch (error) {
+      if (!(error instanceof RegistryTransportError)) throw error;
+      return finish({
+        ok: false,
+        failure: DISCOVERY_STAGE_FAILURES.includes(error.failure)
+          ? error.failure : "RUN_NOT_AUTHORIZED",
+        refusal: error.failure,
+        retryClass: error.retryClass,
+        funnel, organizations: [], reasonCounts,
+      });
+    }
+
+    // Every transport call carries the caller's signal, so a cancellation
+    // reaches the socket instead of being noticed only after the response.
+    const transport = { signal: ctx.signal, ...transportOptions };
     let candidateList = candidates;
     if (candidateList === null) {
       try {
-        const index = await fetchSecEdgarCandidates(run, ceiling, transportOptions);
+        const index = await fetchSecEdgarCandidates(run, ceiling, transport);
         candidateList = index.candidates;
         funnel.candidatesSkippedByIndex = index.skipped;
       } catch (error) {
-        return frozenResult({
+        const failure = error instanceof RegistryTransportError
+          ? error.failure : null;
+        return finish({
           ok: false,
-          failure: error instanceof RegistryTransportError &&
-            error.failure === "REQUEST_BUDGET_EXHAUSTED"
-            ? "REQUEST_BUDGET_EXHAUSTED"
-            : "CANDIDATE_INDEX_UNREADABLE",
-          refusal: error instanceof RegistryTransportError ? error.failure : null,
+          failure: failure === "REQUEST_BUDGET_EXHAUSTED" ? "REQUEST_BUDGET_EXHAUSTED"
+            : failure === "ABORTED" ? "RUN_ABORTED"
+              : "CANDIDATE_INDEX_UNREADABLE",
+          refusal: failure,
           retryClass: error instanceof RegistryTransportError ? error.retryClass : "TERMINAL",
           funnel,
           organizations: [],
@@ -227,13 +303,24 @@ export async function discoverOrganizations({
     }
     funnel.candidatesOffered = candidateList.length;
     if (candidateList.length === 0) {
-      return frozenResult({
+      return finish({
         ok: false, failure: "CANDIDATE_INDEX_EMPTY", refusal: null,
         funnel, organizations: [], reasonCounts,
       });
     }
 
+    // Set when the run was cancelled rather than finished, by the loop's own
+    // check or by the transport refusing a request mid-flight.
+    let abortRefusal = null;
+
     for (const candidate of candidateList.slice(0, ceiling)) {
+      // Checked per candidate, not only per request: a cancellation during
+      // projection, qualification or pacing must stop the next retrieval
+      // instead of letting the run walk the whole list.
+      if (ctx.signal.aborted) {
+        abortRefusal = "ABORTED_BETWEEN_CANDIDATES";
+        break;
+      }
       funnel.candidatesConsidered += 1;
       const path = secEdgarSubmissionsPath(candidate.cik);
       if (path === null) {
@@ -248,7 +335,7 @@ export async function discoverOrganizations({
           host: SEC_EDGAR_SUBMISSIONS_HOST,
           path,
           maxBytes: MAX_SEC_EDGAR_SUBMISSIONS_BYTES,
-          ...transportOptions,
+          ...transport,
         });
       } catch (error) {
         const failure = error instanceof RegistryTransportError
@@ -257,13 +344,15 @@ export async function discoverOrganizations({
         // A spent request budget ends the run rather than being retried per
         // candidate: the bound is the authorization, not a transient condition.
         if (failure === "REQUEST_BUDGET_EXHAUSTED") break;
-        // An ambiguous outcome is not replayed here. The caller decides, with
-        // the retry class in hand.
+        // A cancelled request ends the run as cancelled, and is never replayed:
+        // an aborted request may or may not have reached the source.
+        if (failure === "ABORTED") { abortRefusal = "ABORTED_DURING_REQUEST"; break; }
+        // Any other ambiguous outcome is not replayed here either. The caller
+        // decides, with the retry class in hand.
         if (retryClassOf(failure) === "AMBIGUOUS") break;
         continue;
       }
       funnel.recordsRetrieved += 1;
-      funnel.requestsIssued = response.requestsIssued;
 
       const projected = parseSecEdgarOrganization({
         payload: response.payload,
@@ -314,7 +403,18 @@ export async function discoverOrganizations({
       }
     }
 
-    return frozenResult({
+    if (abortRefusal !== null) {
+      // A cancelled run is not a completed run. The stage counts stay, so the
+      // cancellation is auditable, but no organization is handed back: nothing
+      // persisted these and a partial list must not be read as a result.
+      return finish({
+        ok: false, failure: "RUN_ABORTED", refusal: abortRefusal,
+        retryClass: "AMBIGUOUS",
+        funnel, organizations: [], reasonCounts,
+      });
+    }
+
+    return finish({
       ok: true,
       failure: null,
       refusal: null,
@@ -330,8 +430,10 @@ export async function discoverOrganizations({
     });
   } finally {
     // Released on completion, failure and abort alike, as the lease contract
-    // requires. A thrown error must not leave a register leased.
-    closeRegistryRun(run);
+    // requires, and exactly once: this is the only release on any path, and
+    // `releaseRegisterLease` is a no-op on a lease already released. A thrown
+    // error must not leave a register leased.
+    releaseRegisterLease(lease);
   }
 }
 

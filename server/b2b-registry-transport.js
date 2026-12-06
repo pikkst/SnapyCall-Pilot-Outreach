@@ -38,6 +38,7 @@
 // documents a zero price, which the gate requires.
 import { request as httpsRequest } from "node:https";
 import { lookup as dnsLookup } from "node:dns/promises";
+import { randomBytes } from "node:crypto";
 import { contentDigest } from "./b2b/registry-canonical.ts";
 import {
   mayInvokeSource,
@@ -178,8 +179,31 @@ export function supportedRegistryMediaType(value) {
 const activeLeases = new Map();
 let leaseCounter = 0;
 
-export function acquireRegisterLease(capability, { maxConcurrent = null } = {}) {
-  const key = `${capability.registerCode}\u0000${capability.capabilityVersion}`;
+/** The register plus the exact contract identity. Two versions are two leases. */
+const leaseKeyOf = capability =>
+  `${capability.registerCode}\u0000${capability.capabilityVersion}`;
+
+/**
+ * Issue a lease SERVER-SIDE and return the token a caller must then carry in
+ * its call context.
+ *
+ * This is the half that was missing. `validateCallContext` checks that a
+ * `registerLeaseToken` is present and well formed, which proves only that a
+ * caller supplied a string — exactly what the trust-boundary note warns about.
+ * The token is now issued here, is unguessable, and is bound to this process's
+ * own lease record: a run must present the token of a LIVE lease that this code
+ * issued for THIS register and contract version, or it does not run.
+ *
+ * Random rather than a counter, so a caller cannot construct the next one, and
+ * carrying no register data beyond the register code.
+ */
+export function issueRegisterLease(capability, { maxConcurrent = null } = {}) {
+  if (!capability || typeof capability !== "object" ||
+      typeof capability.registerCode !== "string" ||
+      typeof capability.capabilityVersion !== "string") {
+    return null;
+  }
+  const key = leaseKeyOf(capability);
   const limit = Number.isInteger(maxConcurrent) && maxConcurrent > 0
     ? maxConcurrent
     : Number.isInteger(capability.access?.maxConcurrentRequests) &&
@@ -191,13 +215,40 @@ export function acquireRegisterLease(capability, { maxConcurrent = null } = {}) 
   leaseCounter += 1;
   const lease = {
     key,
-    token: `lease-${capability.registerCode}-${leaseCounter}`,
+    token: `lease-${capability.registerCode}-${randomBytes(16).toString("hex")}`,
     fence: leaseCounter,
     released: false,
     lastRequestAt: 0,
-    requestsIssued: 0,
+    // Counted separately AND together: an access-policy read is a real HTTP
+    // request to the source, so it cannot be invisible in the accounting.
+    policyRequestsIssued: 0,
+    dataRequestsIssued: 0,
+    httpRequestsIssued: 0,
   };
   activeLeases.set(key, [...held, lease]);
+  return lease;
+}
+
+/**
+ * Resolve a caller-supplied token to the live lease it names.
+ *
+ * Fail-closed on every axis a stale or foreign token can differ on: it must be
+ * a string of plausible length, it must name a lease this process issued, that
+ * lease must be for this register and contract version, it must not have been
+ * released, and it must still be the record the map holds. A released lease is
+ * removed from the map, so a stale holder resolves to nothing — which is the
+ * fencing the trust boundary asks for.
+ */
+export function resolveRegisterLease(capability, token) {
+  if (typeof token !== "string" || token.length < 8 || token.length > 128) return null;
+  if (!capability || typeof capability !== "object" ||
+      typeof capability.registerCode !== "string" ||
+      typeof capability.capabilityVersion !== "string") {
+    return null;
+  }
+  const held = activeLeases.get(leaseKeyOf(capability)) ?? [];
+  const lease = held.find(entry => entry.token === token);
+  if (!lease || lease.released) return null;
   return lease;
 }
 
@@ -241,7 +292,13 @@ function pinnedJsonRequest(url, address, { maxBytes, timeoutMs, signal }) {
     const req = httpsRequest(url, {
       method: "GET",
       timeout: timeoutMs,
-      signal: signal ?? AbortSignal.timeout(timeoutMs),
+      // BOTH, never one or the other: a caller's cancellation must reach the
+      // socket, and it must not displace the request's own deadline. Passing
+      // only the caller's signal would leave a hung request bounded solely by
+      // the socket timeout, and passing only the deadline would make an
+      // upstream cancellation unable to stop work already in flight.
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs),
       agent: false,
       maxRedirects: 0,
       headers: {
@@ -316,12 +373,26 @@ function pinnedJsonRequest(url, address, { maxBytes, timeoutMs, signal }) {
  * Deliberately an explicit object a caller must construct and pass, not a
  * feature flag and not an environment variable: a flag is ambient, and ambient
  * state is how an unauthorized run happens. It names the hosts the run may
- * reach and the number of requests it may make, and both are enforced.
+ * reach, the number of HTTP requests it may make, and the lease token it holds,
+ * and all three are enforced.
+ *
+ * `leaseToken` is REQUIRED and is checked against the lease this process issued
+ * via `issueRegisterLease`. Previously this function minted a fresh lease and
+ * ignored the token the call context carried, which meant the context's token
+ * proved nothing at all — the trust boundary described a check that was not
+ * being made. A caller now issues the lease first, puts that token in its call
+ * context, and passes it here; an unknown, stale or foreign token is refused
+ * before a socket is opened.
+ *
+ * `maxHttpRequests` counts EVERY HTTP GET the run may make, access-policy reads
+ * included. A policy read is a real request to the source, so it is not
+ * invisible in the budget.
  */
 export function authorizeRegistryRun({
   capability,
   declaredHosts,
-  maxRequests,
+  maxHttpRequests,
+  leaseToken,
   organizationOnly = true,
 }) {
   const refusal = sourceInvocationRefusal(capability);
@@ -338,19 +409,24 @@ export function authorizeRegistryRun({
         host.length > 253 || !/^[a-z0-9.-]+$/.test(host))) {
     fail("RUN_NOT_AUTHORIZED", "A run must declare the hosts it may reach");
   }
-  if (!Number.isInteger(maxRequests) || maxRequests < 1 ||
-      maxRequests > TRANSPORT_MAX_REQUESTS_PER_RUN) {
-    fail("RUN_NOT_AUTHORIZED", "A run must declare a bounded request count");
+  if (!Number.isInteger(maxHttpRequests) || maxHttpRequests < 1 ||
+      maxHttpRequests > TRANSPORT_MAX_REQUESTS_PER_RUN) {
+    fail("RUN_NOT_AUTHORIZED", "A run must declare a bounded HTTP request count");
   }
-  const lease = acquireRegisterLease(capability);
+  const lease = resolveRegisterLease(capability, leaseToken);
   if (lease === null) {
-    fail("LEASE_NOT_HELD", "The source's documented concurrency limit is already in use");
+    // One code for every way a token can fail to name a live lease of ours:
+    // never issued, already released, issued for another register or another
+    // contract version, or simply made up.
+    fail("LEASE_NOT_HELD", "A run must present the token of a live server-issued register lease");
   }
   return {
     transportVersion: REGISTRY_TRANSPORT_VERSION,
     capability,
     declaredHosts: Object.freeze([...declaredHosts]),
-    maxRequests,
+    maxHttpRequests,
+    leaseToken: lease.token,
+    leaseFence: lease.fence,
     organizationOnly,
     minIntervalMs: minRequestIntervalMs(capability),
     lease,
@@ -385,14 +461,26 @@ export async function fetchRegistryJson(run, {
   if (!run || run.transportVersion !== REGISTRY_TRANSPORT_VERSION || !run.lease) {
     fail("RUN_NOT_AUTHORIZED", "A registry fetch requires an authorized run");
   }
-  if (run.lease.released) fail("LEASE_NOT_HELD", "The run's register lease was already released");
+  // The lease is re-resolved from the token per request, not read off the run
+  // object. A run that kept a reference to a released lease, or whose record was
+  // replaced by a later holder, is fenced out here rather than at the socket.
+  const live = resolveRegisterLease(run.capability, run.leaseToken);
+  if (live === null || live.fence !== run.leaseFence || live !== run.lease) {
+    fail("LEASE_NOT_HELD", "The run's register lease is no longer the live one");
+  }
   if (!mayInvokeSource(run.capability)) {
     // Re-checked per request rather than trusted from authorization time.
     fail("SOURCE_NOT_INVOCABLE", "The source's documented terms do not permit invocation");
   }
-  if (run.lease.requestsIssued >= run.maxRequests) {
-    fail("REQUEST_BUDGET_EXHAUSTED", "The run's declared request count is spent");
+  // A single request costs TWO HTTP GETs — the access policy and the document —
+  // so both must fit in what is left of the budget. Checking for one would let
+  // a run end mid-request with the policy read spent and nothing to show.
+  if (run.lease.httpRequestsIssued + 2 > run.maxHttpRequests) {
+    fail("REQUEST_BUDGET_EXHAUSTED", "The run's declared HTTP request count is spent");
   }
+  // Abort is checked before anything is spent, so a cancelled run makes no
+  // request at all rather than one more.
+  if (signal?.aborted) fail("ABORTED", "The run was aborted before the request");
   if (typeof host !== "string" || !run.declaredHosts.includes(host)) {
     fail("HOST_NOT_DECLARED", "A fetch may only reach a host the run declared");
   }
@@ -429,6 +517,10 @@ export async function fetchRegistryJson(run, {
     fail("DNS_REFUSED", "A source host did not resolve to a permitted public address");
   }
   let policy;
+  // Counted BEFORE the await, so a request that fails or is aborted still shows
+  // in the accounting: the source saw it either way.
+  run.lease.policyRequestsIssued += 1;
+  run.lease.httpRequestsIssued += 1;
   try {
     policy = await request(new URL("/robots.txt", target), policyAddress, {
       maxBytes: 128 * 1024, timeoutMs: timeout, signal,
@@ -439,8 +531,9 @@ export async function fetchRegistryJson(run, {
       fail("ACCESS_POLICY_UNREADABLE", "A source's access policy could not be read");
     }
     throw error;
+  } finally {
+    run.lease.lastRequestAt = now();
   }
-  run.lease.lastRequestAt = now();
   if (policy.redirected) fail("ACCESS_POLICY_UNREADABLE", "A source's access policy redirected");
   if (policy.status !== 404) {
     // 404 means the source publishes no policy, which the existing reader
@@ -458,13 +551,18 @@ export async function fetchRegistryJson(run, {
   const elapsed = now() - run.lease.lastRequestAt;
   if (elapsed < run.minIntervalMs) await sleep(run.minIntervalMs - elapsed);
 
+  // Re-checked after the policy read and its pacing wait, both of which take
+  // time a caller may cancel during.
+  if (signal?.aborted) fail("ABORTED", "The run was aborted before the document request");
+
   let address;
   try {
     address = await resolvePublicAddress(host, resolve);
   } catch {
     fail("DNS_REFUSED", "A source host did not resolve to a permitted public address");
   }
-  run.lease.requestsIssued += 1;
+  run.lease.dataRequestsIssued += 1;
+  run.lease.httpRequestsIssued += 1;
   let response;
   try {
     response = await request(target, address, { maxBytes: bytes, timeoutMs: timeout, signal });
@@ -510,6 +608,11 @@ export async function fetchRegistryJson(run, {
     observedAt: new Date(now()).toISOString(),
     responseContentDigest: contentDigest(body),
     payloadBytes: Buffer.byteLength(body, "utf8"),
-    requestsIssued: run.lease.requestsIssued,
+    // All three, so a caller cannot report a document count as a request count.
+    // `httpRequestsIssued` is the one that matches what the source saw, and it
+    // is the one the budget is measured in.
+    policyRequestsIssued: run.lease.policyRequestsIssued,
+    dataRequestsIssued: run.lease.dataRequestsIssued,
+    httpRequestsIssued: run.lease.httpRequestsIssued,
   };
 }
