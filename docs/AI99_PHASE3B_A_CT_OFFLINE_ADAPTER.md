@@ -1,8 +1,15 @@
 # AI99 Phase 3b-A — First Connecticut Registry Adapter, Offline Implementation
 
-**Status:** offline implementation complete and under review; **revision 1** applies the CTO
-directive's bounded query-integrity correction. **Live access, real personal data, paid execution,
-persistence, staging, deployment and merge remain on HOLD.**
+**Status:** offline implementation complete and under review; **revision 2** applies the CTO
+follow-up review's bounded correction (P1-04, §12) on top of revision 1's query-integrity
+correction (§11). **Live access, real personal data, paid execution, persistence, staging,
+deployment and merge remain on HOLD.**
+
+**Revision 2 scope** (follow-up review on HEAD `5ec646f92bca59a62ed99689efde76d6502b5af5`, which
+accepted P1-01 … P1-03, the exact-HEAD CI and the restricted-runtime evidence, and left P1-04
+open): a clause value must be the **canonical form** of its criterion, not merely a form that
+normalizes to it (§12). No change to the discovery, parser, pagination, identity or capability
+architecture.
 
 **Revision 1 scope** (directive on HEAD `5cd13f7b5a0622a4a8f13c1181e9da5cdfbfe6ec`): complete the
 canonical query-plan validation at the consuming boundary (§11), preserve the enumeration refusal
@@ -38,14 +45,14 @@ G-1 … G-10).
 | --- | --- |
 | `server/b2b/registry-adapter.ts` | **Amended**: `RegistrySearchCriteria` gains four optional narrowing criteria and a continuation; `normalizeSearchCriteria` gains the selectivity precondition; `searchCriteriaDigest` added |
 | `server/b2b/registry-ct-dataset.ts` | **New**: dataset identity, the projection allowlist, the named exclusions, the fail-closed column check, the fixture-only vocabulary, PD-GATE-01 … PD-GATE-04 in code. **Revision 1**: the three-category column disposition and `ctProjectionPolicyStatement()`; the known-vocabulary index (`findCtVocabulary`) a consuming boundary re-checks a clause against |
-| `server/b2b/registry-ct-query.ts` | **New**: criteria → frozen query plan → canonical encoding; plan digest. **Revision 1**: `assertProjectedPlan` completed into the full canonical-plan validator; the closed clause table `CT_WHERE_TERM_SPECS`; the bounded failure vocabulary `CT_PLAN_FAILURES` |
+| `server/b2b/registry-ct-query.ts` | **New**: criteria → frozen query plan → canonical encoding; plan digest. **Revision 1**: `assertProjectedPlan` completed into the full canonical-plan validator; the closed clause table `CT_WHERE_TERM_SPECS`; the bounded failure vocabulary `CT_PLAN_FAILURES`. **Revision 2**: `assertCanonicalClauseValues` / `canonicalCriterionValues` and the `FILTER_VALUE_NOT_CANONICAL` code, so a clause value must be the canonical form the criteria contract emits (§12) |
 | `server/b2b/registry-ct-parse.ts` | **New**: synthetic page → canonical records plus Connecticut attributes; page evidence digest |
 | `server/b2b/registry-ct-discovery.ts` | **New**: keyset continuation, deduplication, terminal conditions, and the non-dispatchable adapter object |
 | `server/b2b/registry-ct-fixture-capability.ts` | **New**: the synthetic, explicitly non-dispatchable capability descriptor. **Revision 1**: `CT_CAPABILITY_SCOPE` and `ctFieldsWithheldByProjectionPolicy()`, so a `NOT_SUPPORTED` that is our policy is distinguishable from one that is the source's limit |
 | `test/helpers/b2b-ct-fixtures.js` | **New**: synthetic rows, pages, retrieval metadata and criteria |
 | `test/b2b-ct-discovery-criteria.test.js` | **New** — 10 tests |
 | `test/b2b-ct-query-projection.test.js` | **New** — 11 tests (**revision 1**: 2 added for the reconciled projection policy and the withheld-field distinction; 2 existing assertions strengthened — see §11.4) |
-| `test/b2b-ct-query-plan-integrity.test.js` | **New in revision 1** — 11 tests. Every one bypasses the planner and submits a hand-built plan, with a correctly recomputed digest, to the consuming boundary |
+| `test/b2b-ct-query-plan-integrity.test.js` | **New in revision 1** — 12 tests after revision 2. Every one bypasses the planner and submits a hand-built plan, with a correctly recomputed digest, to the consuming boundary. **Revision 2**: the canonical-clause-value case, whose `bent()` helper asserts both digests are consistent with the forged plan first |
 | `test/b2b-ct-record-parse.test.js` | **New** — 13 tests |
 | `test/b2b-ct-pagination.test.js` | **New** — 9 tests |
 | `test/b2b-ct-offline-isolation.test.js` | **New** — 6 tests |
@@ -317,7 +324,7 @@ keeps `business_email_address` off the allowlist entirely, and requirement R-4 m
 | `npm run typecheck` | **pass** (both `tsconfig.json` and `tsconfig.b2b.json`) |
 | `npm run check` | **pass** |
 | `npm run db:validate` | **pass** — schema valid, and no schema change was made |
-| `npm test` | **revision 1: 1312 tests, 1236 pass, 3 fail, 73 skipped** (initial submission: 1299 / 1223 / 3 / 73) — all three failures are pre-existing. The 73 skips are the existing database-gated suites, which skip without an approved disposable database |
+| `npm test` | **revision 2: 1313 tests, 1237 pass, 3 fail, 73 skipped** (revision 1: 1312 / 1236 / 3 / 73; initial submission: 1299 / 1223 / 3 / 73) — all three failures are pre-existing. The 73 skips are the existing database-gated suites, which skip without an approved disposable database |
 | `npm run build` | **pass** (the chunk-size warning is pre-existing) |
 | `npm run db:deploy` | **not run.** This slice needs no migration and the gate requires a verified disposable database |
 
@@ -332,11 +339,15 @@ files imports the B2B layer. **It is worth noting for that task that the mechani
 fail-closed guards ineffective on any machine with a local `.env`, which is a correctness question
 and not only test hygiene.**
 
-New tests added: **60** across six files (47 in the initial submission, 13 more in revision 1).
+New tests added: **61** across six files (47 in the initial submission, 13 more in revision 1,
+1 more in revision 2).
 
 Per-file: `b2b-ct-discovery-criteria` 10, `b2b-ct-query-projection` 11,
 `b2b-ct-record-parse` 13, `b2b-ct-pagination` 9, `b2b-ct-offline-isolation` 6,
-`b2b-ct-query-plan-integrity` 11.
+`b2b-ct-query-plan-integrity` 12.
+
+All **269** `test/b2b-*.test.js` tests pass, which is the discovery-criteria, parser, pagination,
+identity, capability, observation and plan-integrity surface this slice touches.
 
 ---
 
@@ -394,6 +405,7 @@ would refuse fails at the planner rather than one layer later.
 | Clause column and operator | exactly the pair its origin permits; the column is projected | `WHERE_TERM_NOT_PERMITTED` / `PROJECTION_NOT_APPLIED` |
 | Operator value cardinality | `EQUALS`/`>` one, `BETWEEN` two, `IN` 1 … the contract's bound | `WHERE_VALUE_CARDINALITY` |
 | Filter values | re-normalized through the **accepted criteria contract**: wildcards, query-hostile characters, markup, control characters, length bounds, duplicate list values | `FILTER_VALUE_NOT_SAFE` |
+| Filter value **form** | each clause value is byte-identical to the value that contract emits for it (**revision 2**, §12) | `FILTER_VALUE_NOT_CANONICAL` |
 | Selective criterion | at least one, by the same `SELECTIVE_CRITERION_NAMES` the criteria contract uses | `ENUMERATION_REFUSED` |
 | Criteria binding | `criteriaDigest` recomputed from the clauses the plan actually carries | `CRITERIA_BINDING_MISMATCH` |
 | Continuation binding | page index, keyset boundary and boundary clause agree, or none of the three is present | `CONTINUATION_BINDING_INCONSISTENT` |
@@ -443,7 +455,8 @@ Both tighten; neither relaxes anything.
 
 ### 11.4 Adversarial regression evidence
 
-`test/b2b-ct-query-plan-integrity.test.js`, 11 tests. Every case **bypasses the planner**, builds
+`test/b2b-ct-query-plan-integrity.test.js`, 12 tests after revision 2 (11 in revision 1; the
+twelfth is §12's). Every case **bypasses the planner**, builds
 the plan by hand, **recomputes the plan digest**, and asserts that BOTH consuming entry points —
 `assertProjectedPlan` and `encodeCtDiscoveryQuery` — refuse with the same bounded code. The
 directive's sixteen required rejections, and where each is covered:
@@ -495,4 +508,106 @@ ECA §103¹, the operator-inquiry authorization, the registry price uncertainty 
 provider-reservation separation are all carried forward untouched (§7).
 
 **Successful offline execution authorizes no registry request. Merge and live execution remain on
+HOLD.**
+
+---
+
+## 12. Revision 2 — a clause value must be canonical, not merely normalizable
+
+### 12.1 The finding (P1-04), and that it reproduced
+
+`searchCriteriaDigest` normalizes **before** it hashes. The digest is therefore a statement about
+what a criteria set *means*, not about the bytes a plan carries: `comparableText` applies NFKC,
+collapses runs of whitespace and trims, and `boundedFilterList` sorts and de-duplicates. Revision
+1's boundary reconstructed criteria from the clauses and compared that digest — so a clause whose
+value merely *normalized to* the right value matched a digest nobody had tampered with, while
+`encodeCtDiscoveryQuery` wrote the request line from the clause's own bytes.
+
+Reproduced offline before the fix, each with the plan digest recomputed and the planner's own
+criteria digest left untouched — so neither digest was wrong:
+
+| Forged clause value | Pre-fix verdict | `$where` the encoder emitted |
+| --- | --- | --- |
+| `'Fixture  City'` (doubled space) | accepted | `billingcity = 'Fixture  City'` |
+| `'  Fixture City  '` | accepted | `billingcity = '  Fixture City  '` |
+| `'Ｆixture City'` (NFKC fullwidth) | accepted | `billingcity = 'Ｆixture City'` |
+| `['541512', '541511']` (sorted set, permuted) | accepted | `naics_code in ('541512', '541511')` |
+
+The consequence is the one the review names: the criteria digest stopped uniquely describing the
+query actually emitted, and because that digest is the identity a pagination cursor is bound to,
+two materially different request lines could page as one search.
+
+### 12.2 The correction
+
+`assertCanonicalClauseValues` in `server/b2b/registry-ct-query.ts`, inside the **existing**
+boundary — no new validator, no new layer, no architectural change:
+
+- the criteria the clauses describe are normalized once through the accepted
+  `normalizeSearchCriteria` (previously that call was buried inside `searchCriteriaDigest`);
+- each clause's values are then compared, **position by position**, with the exact values that
+  normalized set holds for that origin, via `canonicalCriterionValues`;
+- any difference is refused with the new bounded code `FILTER_VALUE_NOT_CANONICAL`.
+
+Three properties of the fix worth a reviewer's attention:
+
+1. **Reuse, not restatement.** The expected value is whatever the accepted contract emits. Nothing
+   about NFKC, whitespace or sort order is restated here, so this check cannot drift from the
+   normalizer, and it covers list **order** and value **form** with the same comparison.
+2. **Fail-closed, not canonicalizing**, as the review recommends. A non-canonical value is refused;
+   it is never rewritten. Rewriting would make the boundary a second normalizer — a place where a
+   plan's meaning changes after its digest was taken — which is the shape of the bug, not its fix.
+3. **The keyset boundary is deliberately exempt** from this comparison: it is adapter-issued paging
+   state, outside the criteria digest by design, and it is checked instead against
+   `isCanonicalKeysetBoundary` and against `afterIdentifier` (`CONTINUATION_BINDING_INCONSISTENT`).
+
+The digest comparison now runs immediately **before** this check, so the reason codes stay specific:
+clauses naming values the digest does not cover are a `CRITERIA_BINDING_MISMATCH` (a different
+search), and clauses naming the right values in a form the digest cannot distinguish are
+`FILTER_VALUE_NOT_CANONICAL` (the same search, not the query that was described). Both checks are
+mandatory and neither depends on the other.
+
+### 12.3 Regression evidence
+
+`a clause value must be canonical, not merely normalizable`, in the existing adversarial file. Every
+case uses the new `bent()` helper, which asserts **both digests are consistent with the forged
+plan** before submitting it — so no refusal below can be a digest refusal:
+
+| Required case | Covered |
+| --- | --- |
+| Leading/trailing whitespace | `'  Fixture City  '`; also a padded identifier and a padded postal code |
+| Repeated whitespace | `'Fixture  City'`; also a doubled space in an organization name; also an interior tab and a newline |
+| Unicode NFKC variant | fullwidth `Ｆ`, a non-breaking space, and a postal code in fullwidth digits |
+| Unsorted IN values, **same value set** | a permutation of the planner's own `activityCodes` list and of its `entityStatuses` list, with the value set asserted identical (`[...permuted].sort()` deep-equals `[...sorted].sort()`) and the criteria digest asserted equal to the planner's |
+| All of the above with recomputed `criteriaDigest` and `planDigest` | `bent()` asserts both, every case |
+
+Two cases turned out to be refused **earlier and on stronger grounds**, and are asserted as what
+they are rather than reshaped to the new code: a padded `entityTypes`/`entityStatuses` value is not
+a member of the plan's named vocabulary at all (`ENTITY_TYPE_NOT_IN_VOCABULARY` /
+`ENTITY_STATUS_NOT_IN_VOCABULARY`), and a padded formation bound is not a date — `isCanonicalDate`
+is applied to the raw value, so there is no normalization leniency there to exploit
+(`FILTER_VALUE_NOT_SAFE`). The permuted-list cases are what prove the new check for the two
+vocabulary-bound origins, since membership passes and only order differs.
+
+**Fail-closed at both consuming boundaries**, pinned by the same test: `encodeCtDiscoveryQuery`
+throws, and `parseCtDiscoveryPage` returns `ok: false` with `PLAN_NOT_PROJECTED` and reads no row.
+**Nothing legitimate was narrowed**: every canonical criteria shape still passes both entry points,
+and every clause value a criterion produces is asserted to already be its own canonical form.
+
+**The review's note about the earlier test is accepted and fixed.** Revision 1's
+`unsorted in-list` case also changed *which* values were named, so it passed on the digest check
+and never exercised ordering. It is kept — a clause naming an uncovered value is a real case — but
+renamed `in-list naming an uncovered value` and commented for what it actually proves, and the
+same-value-set permutation it was mistaken for is now covered explicitly.
+
+### 12.4 What revision 2 does NOT change
+
+One bounded correction inside PR #221. No discovery, parser, pagination, identity or capability
+architecture change; no planner redesign; no change to the criteria contract itself. No live
+transport, registry access, business record, personal data, credential, persistence,
+Prisma/schema/migration, candidate path, provider execution, paid request, B2C path, UI or API
+surface, staging activation or deployment. No unrelated Prisma/`.env` test was modified and no
+existing untracked file was deleted. Every legal and financial gate in §7 is carried forward
+untouched.
+
+**Merge, live registry access, personal-data processing, paid requests and deployment remain on
 HOLD.**

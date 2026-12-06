@@ -287,6 +287,7 @@ export const CT_PLAN_FAILURES = Object.freeze([
   "WHERE_TERM_NOT_PERMITTED",
   "WHERE_VALUE_CARDINALITY",
   "FILTER_VALUE_NOT_SAFE",
+  "FILTER_VALUE_NOT_CANONICAL",
   "ENUMERATION_REFUSED",
   "DATE_SEMANTICS_INCONSISTENT",
   "CRITERIA_BINDING_MISMATCH",
@@ -607,6 +608,13 @@ function assertCanonicalProjection(plan: CtQueryPlan): void {
  * order-sensitive: `AND` commutes semantically, but two orderings produce two
  * request lines and two plan digests, and determinism is the property a cursor
  * and a page digest are bound to.
+ *
+ * What this function deliberately does NOT decide is whether a value is the
+ * CANONICAL form of itself. That is `assertCanonicalClauseValues`, and it has
+ * to run later: the only non-restating way to know a value's canonical form is
+ * to put the clauses back through the accepted `normalizeSearchCriteria`, and
+ * that cannot be done until the clause STRUCTURE is known to be sound. So the
+ * two halves are ordered structure-then-value, and both run before the digest.
  */
 function assertCanonicalWhere(plan: CtQueryPlan, vocabulary: CtValueVocabulary): void {
   if (!Array.isArray(plan.where)) {
@@ -705,6 +713,80 @@ interface CtCriteriaDraft {
   // digest — a cursor stays valid across the pages of one search — so it
   // affects nothing here beyond satisfying the contract's own bound.
   maxResults: number;
+}
+
+/**
+ * The canonical values a normalized criteria set holds for one clause origin.
+ *
+ * `null` means "this origin carries no criterion": the keyset boundary is
+ * adapter-issued paging state, deliberately outside the criteria digest, and it
+ * is checked instead against `afterIdentifier` and `isCanonicalKeysetBoundary`.
+ */
+function canonicalCriterionValues(
+  origin: string,
+  criteria: RegistrySearchCriteria,
+): readonly string[] | null {
+  switch (origin) {
+    case "registryIdentifier":
+      return criteria.registryIdentifier === undefined ? [] : [criteria.registryIdentifier];
+    case "organizationName":
+      return criteria.organizationName === undefined ? [] : [criteria.organizationName];
+    case "entityTypes": return criteria.entityTypes ?? [];
+    case "entityStatuses": return criteria.entityStatuses ?? [];
+    case "activityCodes": return criteria.activityCodes ?? [];
+    case "geography.region":
+      return criteria.geography?.region === undefined ? [] : [criteria.geography.region];
+    case "geography.locality":
+      return criteria.geography?.locality === undefined ? [] : [criteria.geography.locality];
+    case "geography.postalCode":
+      return criteria.geography?.postalCode === undefined ? [] : [criteria.geography.postalCode];
+    case "incorporatedBetween":
+      return criteria.incorporatedBetween === undefined
+        ? []
+        : [criteria.incorporatedBetween.from, criteria.incorporatedBetween.to];
+    default: return null;
+  }
+}
+
+/**
+ * Every clause value, against the exact value the accepted criteria contract
+ * emits for it.
+ *
+ * Why the criteria digest alone was not enough. `searchCriteriaDigest`
+ * normalizes before it hashes, so it is taken over the values a criteria set
+ * MEANS, not over the bytes a plan carries: `comparableText` applies NFKC,
+ * collapses runs of whitespace and trims, and `boundedFilterList` sorts. A
+ * clause reading `'Fixture  City'`, `'  Fixture City  '` or a fullwidth variant
+ * therefore reconstructed to `'Fixture City'` and matched the untouched digest,
+ * and an IN list in a different order matched the digest of the sorted one —
+ * while `encodeCtDiscoveryQuery` emitted the clause's own raw bytes. The digest
+ * described one query and the request line asked another.
+ *
+ * That matters beyond tidiness: the criteria digest is the identity a
+ * pagination cursor is bound to, so two materially different request lines
+ * could page as though they were one search, and the plan's own record of what
+ * it asked would not be a record of what it sent.
+ *
+ * FAIL-CLOSED, not canonicalizing: the encoder's contract is that it receives
+ * a plan that is already canonical. Rewriting a value here would make the
+ * boundary a second normalizer — a place where a plan's meaning can change
+ * after its digest was taken — which is the shape of the bug, not its fix.
+ */
+function assertCanonicalClauseValues(
+  plan: CtQueryPlan,
+  normalized: RegistrySearchCriteria,
+): void {
+  for (const entry of plan.where) {
+    const expected = canonicalCriterionValues(entry.origin, normalized);
+    if (expected === null) continue;
+    if (expected.length !== entry.values.length ||
+        expected.some((value, index) => value !== entry.values[index])) {
+      fail(
+        "FILTER_VALUE_NOT_CANONICAL",
+        "A clause must carry the exact canonical values its criterion normalizes to",
+      );
+    }
+  }
 }
 
 function reconstructCriteria(plan: CtQueryPlan): RegistrySearchCriteria {
@@ -845,23 +927,32 @@ export function assertProjectedPlan(plan: CtQueryPlan): void {
       "A plan must carry at least one bounded selective criterion",
     );
   }
-  let expectedCriteriaDigest: string | null = null;
+  let normalized: RegistrySearchCriteria | null = null;
   try {
     // Reuses the accepted criteria contract rather than restating it: every
     // bound, every wildcard refusal, every value-shape rule and every
     // dedup/sort rule in `normalizeSearchCriteria` is applied to the values the
     // plan carries, and a value that could not have come from a normalized
     // criteria set is refused here.
-    expectedCriteriaDigest = searchCriteriaDigest(rebuilt);
+    normalized = normalizeSearchCriteria(rebuilt);
   } catch {
-    expectedCriteriaDigest = null;
+    normalized = null;
   }
-  if (expectedCriteriaDigest === null) {
+  if (normalized === null) {
     fail("FILTER_VALUE_NOT_SAFE", "A plan's filter values must satisfy the criteria contract");
   }
-  if (expectedCriteriaDigest !== plan.criteriaDigest) {
+
+  if (searchCriteriaDigest(normalized) !== plan.criteriaDigest) {
     fail("CRITERIA_BINDING_MISMATCH", "A plan's criteria digest must cover the clauses it carries");
   }
+
+  // Both checks are mandatory and they answer different questions, so the
+  // digest comparison goes first only to keep the reason codes specific: a
+  // clause naming values the digest does not cover is reported as a binding
+  // mismatch (a different search), and a clause naming the right values in a
+  // form the digest cannot distinguish is reported here (the same search, not
+  // the query that was described). Neither refusal depends on the other.
+  assertCanonicalClauseValues(plan, normalized);
 
   // --- and only then the digest -------------------------------------------
   if (ctQueryPlanDigest(plan) !== plan.planDigest) {

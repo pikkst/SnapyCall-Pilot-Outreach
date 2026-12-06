@@ -79,6 +79,32 @@ function clause(origin, values, overrides = {}) {
   };
 }
 
+/**
+ * A plan for `criteria` with one clause's values replaced, carrying a correctly
+ * recomputed plan digest AND the criteria digest the planner itself wrote.
+ *
+ * This is the shape the P1-04 finding describes: because the criteria digest is
+ * taken over NORMALIZED criteria, a non-canonical spelling of the same value
+ * reconstructs to the canonical one and the untouched digest still verifies. So
+ * a refusal here cannot be a digest refusal — there is nothing wrong with
+ * either digest.
+ */
+function bent(origin, values, criteria = ctFixtureCriteria()) {
+  const planned = basePlan(criteria);
+  const where = planned.where.map(
+    entry => (entry.origin === origin ? { ...entry, values } : entry),
+  );
+  assert.ok(
+    where.some(entry => entry.origin === origin),
+    `${origin} must be a clause the planned criteria produce`,
+  );
+  const plan = forged({ where }, planned);
+  // The two digests are consistent with the forged plan, by construction.
+  assert.equal(plan.planDigest, ctQueryPlanDigest({ ...plan, planDigest: undefined }));
+  assert.equal(plan.criteriaDigest, searchCriteriaDigest(criteria));
+  return plan;
+}
+
 /** Refused by BOTH consuming entry points, with the same bounded code. */
 function refuses(plan, code, label) {
   assert.ok(CT_PLAN_FAILURES.includes(code), `${code} must be an allowlisted failure code`);
@@ -373,21 +399,150 @@ test("AI99 #3bA-r1 plan integrity: filter values must satisfy the criteria contr
       "FILTER_VALUE_NOT_SAFE", "empty filter value",
     );
   }
-  // A repeated value in an IN list is refused by the contract; an unsorted one
-  // normalizes to a different list than the plan carries, so its digest cannot
-  // cover it.
+  // A repeated value in an IN list is refused by the criteria contract itself.
   refuses(
     forged({ where: [clause("activityCodes", ["541511", "541511"])] }),
     "FILTER_VALUE_NOT_SAFE", "repeated in-list value",
   );
+  // A DIFFERENT value set than the criteria digest covers. Kept, but named for
+  // what it actually proves: the digest-binding check, because `541512` is not
+  // in the fixture criteria at all. Ordering with the value set HELD IDENTICAL
+  // is the next test's subject, and that is the case this one never covered.
   refuses(
     forged({ where: [
       clause("activityCodes", ["541512", "541511"]),
       clause("geography.region", ["CT"]),
       clause("geography.locality", ["Fixture City"]),
     ] }),
-    "CRITERIA_BINDING_MISMATCH", "unsorted in-list",
+    "CRITERIA_BINDING_MISMATCH", "in-list naming an uncovered value",
   );
+});
+
+test("AI99 #3bA-r2 plan integrity: a clause value must be canonical, not merely normalizable",
+  () => {
+  // P1-04. `searchCriteriaDigest` normalizes BEFORE it hashes — `comparableText`
+  // applies NFKC, collapses whitespace runs and trims, and `boundedFilterList`
+  // sorts — so the digest covers what a criteria set MEANS, not the bytes a
+  // clause carries. Every plan below therefore has two perfectly consistent
+  // digests and still asks a different question than they describe: the
+  // encoder writes the request line from the clause's own bytes.
+  //
+  // `bent()` asserts that BOTH digests verify against the forged plan before it
+  // is submitted, which is what made these plans acceptable to the previous
+  // revision — four of them were reproduced as accepted against `5ec646f`
+  // before the fix, with the emitted `$where` carrying the forged bytes.
+  const normalizable = [
+    ["repeated whitespace", "geography.locality", ["Fixture  City"]],
+    ["leading and trailing whitespace", "geography.locality", ["  Fixture City  "]],
+    ["an interior tab", "geography.locality", ["Fixture\tCity"]],
+    ["a newline", "geography.locality", ["Fixture\nCity"]],
+    // NFKC folds fullwidth and compatibility forms, so these are three more
+    // spellings of the same normalized city.
+    ["an NFKC fullwidth variant", "geography.locality", ["\uFF26ixture City"]],
+    ["an NFKC non-breaking space", "geography.locality", ["Fixture\u00a0City"]],
+  ];
+  for (const [label, origin, values] of normalizable) {
+    refuses(bent(origin, values), "FILTER_VALUE_NOT_CANONICAL", label);
+  }
+
+  // Not confined to one criterion: every origin that carries a criterion value.
+  refuses(
+    bent("registryIdentifier", ["  C1000001  "], { registryIdentifier: "C1000001", maxResults: 1 }),
+    "FILTER_VALUE_NOT_CANONICAL", "identifier with padding",
+  );
+  refuses(
+    bent("organizationName", ["Fixture  Holdings LLC"],
+      { organizationName: "Fixture Holdings LLC", maxResults: 5 }),
+    "FILTER_VALUE_NOT_CANONICAL", "name with a doubled space",
+  );
+  const byPostalCode = { geography: { postalCode: "06100" }, maxResults: 20 };
+  refuses(
+    bent("geography.postalCode", [" 06100"], byPostalCode),
+    "FILTER_VALUE_NOT_CANONICAL", "postal code with padding",
+  );
+  refuses(
+    // Fullwidth digits: NFKC folds them to `06100`, so the criteria digest is
+    // unchanged and the clause's own bytes are the only difference.
+    bent("geography.postalCode", ["\uFF10\uFF16\uFF11\uFF10\uFF10"], byPostalCode),
+    "FILTER_VALUE_NOT_CANONICAL", "postal code in fullwidth digits",
+  );
+  const narrowed = {
+    activityCodes: ["541511"],
+    entityTypes: ["FIXTURE_LLC"],
+    entityStatuses: ["FIXTURE_ACTIVE"],
+    incorporatedBetween: { from: "2020-01-01", to: "2024-12-31" },
+    geography: { locality: "Fixture City" },
+    maxResults: 10,
+  };
+  // The two vocabulary-bound origins are refused EARLIER and on stronger
+  // grounds: a padded value is not a member of the plan's named vocabulary at
+  // all. Asserted as what it is rather than reshaped to the new code — the
+  // closed-vocabulary rule is the tighter of the two checks here.
+  refuses(
+    bent("entityTypes", [" FIXTURE_LLC"], narrowed),
+    "ENTITY_TYPE_NOT_IN_VOCABULARY", "entity type with padding",
+  );
+  refuses(
+    bent("entityStatuses", ["FIXTURE_ACTIVE "], narrowed),
+    "ENTITY_STATUS_NOT_IN_VOCABULARY", "entity status with padding",
+  );
+  // A formation bound has no normalization leniency to exploit in the first
+  // place: `isCanonicalDate` is applied to the raw value, so a padded date is
+  // not a date. Refused by the criteria contract, one step earlier.
+  refuses(
+    bent("incorporatedBetween", ["2020-01-01 ", "2024-12-31"], narrowed),
+    "FILTER_VALUE_NOT_SAFE", "formation bound with padding",
+  );
+
+  // ORDERING, with the value SET held identical. This is the case the previous
+  // revision did not actually cover: the earlier unsorted-list test also
+  // changed which values were named, so it could pass on the digest check
+  // alone. Here the forged list is a permutation of the planner's own, the
+  // criteria digest is the planner's own, and the only difference is order.
+  const twoCodes = { ...ctFixtureCriteria(), activityCodes: ["541511", "541512"] };
+  const sorted = basePlan(twoCodes).where
+    .find(entry => entry.origin === "activityCodes")?.values ?? [];
+  const permuted = [...sorted].reverse();
+  assert.deepEqual([...permuted].sort(), [...sorted].sort(), "the value set must be identical");
+  assert.notDeepEqual(permuted, sorted, "the order must differ");
+  const unsorted = bent("activityCodes", permuted, twoCodes);
+  assert.equal(unsorted.criteriaDigest, searchCriteriaDigest(twoCodes));
+  refuses(unsorted, "FILTER_VALUE_NOT_CANONICAL", "permuted in-list, identical value set");
+  const twoStatuses = {
+    ...ctFixtureCriteria(), entityStatuses: ["FIXTURE_ACTIVE", "FIXTURE_INACTIVE"],
+  };
+  refuses(
+    bent("entityStatuses", ["FIXTURE_INACTIVE", "FIXTURE_ACTIVE"], twoStatuses),
+    "FILTER_VALUE_NOT_CANONICAL", "permuted status list, identical value set",
+  );
+
+  // The refusal is FAIL-CLOSED: nothing is canonicalized on the way through, so
+  // no non-canonical value reaches a request line by either entry point.
+  const bypassed = bent("geography.locality", ["Fixture  City"]);
+  assert.throws(() => encodeCtDiscoveryQuery(bypassed), CtPlanError);
+  const rows = ctFixturePage(2);
+  const parsed = parseCtDiscoveryPage(
+    rows, bypassed, ctFixtureRetrieval(rows), ctFixtureCapability(), CT_FIXTURE_VOCABULARY,
+  );
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.reason, "PLAN_NOT_PROJECTED");
+
+  // And the canonical spellings still pass, by both entry points: the check
+  // refuses non-canonical FORM, it does not narrow what the contract accepts.
+  for (const criteria of [ctFixtureCriteria(), twoCodes, narrowed, twoStatuses,
+    { registryIdentifier: "C1000001", maxResults: 1 },
+    { organizationName: "Fixture Holdings LLC", maxResults: 5 },
+    byPostalCode]) {
+    const planned = basePlan(criteria);
+    assert.doesNotThrow(() => assertProjectedPlan(planned));
+    assert.doesNotThrow(() => encodeCtDiscoveryQuery(planned));
+    // Every clause value a criterion produced is already its own canonical form.
+    for (const entry of planned.where) {
+      for (const value of entry.values) {
+        assert.equal(value, value.normalize("NFKC").replace(/\s+/g, " ").trim(), entry.origin);
+      }
+    }
+  }
 });
 
 test("AI99 #3bA-r1 plan integrity: criteria and continuation bindings must hold", () => {
