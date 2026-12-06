@@ -8,8 +8,10 @@ import assert from "node:assert/strict";
 import {
   CAPABILITY_SUPPORT_STATES,
   COVERAGE_LIFECYCLE_STATES,
+  COVERAGE_STATES_BLOCKING_INVOCATION,
   COVERAGE_STATES_REQUIRING_RUNTIME,
   REGISTRY_FIELD_KEYS,
+  SOURCE_INVOCATION_REFUSALS,
   isCapabilitySupport,
   isRegistryFieldKey,
   isDocumentedFlag,
@@ -19,6 +21,8 @@ import {
   liveAccessDocumentedAsPermitted,
   isAssessed,
   mayInvokeSource,
+  organizationOnlyInvocationPermitted,
+  sourceInvocationRefusal,
   supportsLegalRepresentativeCharacterization,
   freshnessVerdict,
   capabilityDigest,
@@ -91,7 +95,22 @@ test("AI99 #3a slice3: the coverage lifecycle is the only coverage vocabulary", 
       COVERAGE_STATES_REQUIRING_RUNTIME.includes(capability.coverage), false,
       `${capabilityKey(capability)} must not claim a runtime adapter`,
     );
-    assert.equal(mayInvokeSource(capability), false, "nothing is invocable in Phase 3a");
+    // Phase 3b-B: invocability is now evaluated from the operator's own
+    // documented terms rather than returning a flat false. What must hold for
+    // EVERY row is that the answer is derived and consistent — a row that may
+    // be invoked must carry documented permission, no contract, no credential
+    // and a documented zero price, and a row that may not must name why.
+    const refusal = sourceInvocationRefusal(capability);
+    assert.equal(mayInvokeSource(capability), refusal === null);
+    if (refusal === null) {
+      assert.equal(liveAccessDocumentedAsPermitted(capability), true);
+      assert.equal(capability.access.contractRequired, false);
+      assert.equal(capability.access.credentialKind, "NONE");
+      assert.equal(capability.access.monetaryCostCentsPerCall, 0);
+      assert.equal(COVERAGE_STATES_BLOCKING_INVOCATION.includes(capability.coverage), false);
+    } else {
+      assert.ok(SOURCE_INVOCATION_REFUSALS.includes(refusal), refusal);
+    }
   }
 });
 
@@ -211,10 +230,32 @@ test("AI99 #3a slice3: EDGAR is labelled as unsuitable, not as partial coverage"
     US_SEC_EDGAR_REST.coverageLimitations.some(note => /not a register of US businesses/i.test(note)),
     "the limitation must be written down, not implied",
   );
-  // Live access to EDGAR is documented as permitted, and nothing is invocable
-  // regardless: documented permission and coverage are independent decisions.
+  // Live access to EDGAR is documented as permitted: no contract, no
+  // credential, a documented zero price and no personal-data field exposure.
+  // Phase 3b-B therefore makes it invocable, and the ONLY catalogue entry that
+  // an organization-only run may invoke. That is a deliberate contract change
+  // from Phase 3a's flat refusal, and it is why each condition is asserted
+  // here rather than only the conclusion.
   assert.equal(liveAccessDocumentedAsPermitted(US_SEC_EDGAR_REST), true);
-  assert.equal(mayInvokeSource(US_SEC_EDGAR_REST), false);
+  assert.equal(US_SEC_EDGAR_REST.access.contractRequired, false);
+  assert.equal(US_SEC_EDGAR_REST.access.credentialKind, "NONE");
+  assert.equal(US_SEC_EDGAR_REST.access.monetaryCostCentsPerCall, 0);
+  assert.deepEqual(US_SEC_EDGAR_REST.personalData.exposedFields, []);
+  assert.equal(sourceInvocationRefusal(US_SEC_EDGAR_REST), null);
+  assert.equal(mayInvokeSource(US_SEC_EDGAR_REST), true);
+  assert.equal(organizationOnlyInvocationPermitted(US_SEC_EDGAR_REST), true);
+
+  // The Estonian open-data files are lawfully invocable on access terms and
+  // still NOT usable by an organization-only run, because they expose registry
+  // personal data. The two questions must not collapse into one answer.
+  assert.equal(mayInvokeSource(EE_ARIREGISTER_OPEN_DATA), true);
+  assert.equal(organizationOnlyInvocationPermitted(EE_ARIREGISTER_OPEN_DATA), false);
+  assert.ok(EE_ARIREGISTER_OPEN_DATA.personalData.exposedFields.length > 0);
+
+  // Every other catalogue entry names its own blocker.
+  assert.equal(sourceInvocationRefusal(UK_COMPANIES_HOUSE_REST), "COVERAGE_BLOCKS_INVOCATION");
+  assert.equal(sourceInvocationRefusal(EE_ARIREGISTER_REST), "COVERAGE_BLOCKS_INVOCATION");
+  assert.equal(sourceInvocationRefusal(EU_BRIS_PORTAL), "COVERAGE_BLOCKS_INVOCATION");
 });
 
 test("AI99 #3a slice3: unsupported coverage is enumerated explicitly", () => {

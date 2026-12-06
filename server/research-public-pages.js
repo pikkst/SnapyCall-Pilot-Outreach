@@ -120,8 +120,15 @@ function pinnedHttps(url, address, { maxBytes = MAX_BYTES } = {}) {
 // Follow RFC 9309's longest-match rule (including '*' and terminal '$').
 // Rules for other agents never block this crawler. Unknown directives are
 // ignored. Robots retrieval/authorization remains in the HTTPS reader.
+// A rule's path pattern may begin with a wildcard. RFC 9309 and the de-facto
+// parser both match `*` anywhere in the pattern, including first, and real
+// policies use that form: data.ct.gov disallows `*/alt$` and `*/edit$`.
+// Treating those as malformed made the fail-closed branch below refuse EVERY
+// path on the host, which is not what the policy says — so a leading `*` is
+// accepted and matched, and the rule still denies exactly the paths it names.
 function robotsPatternMatch(value, path) {
-  if (!value || !value.startsWith("/") || value.length > 2048 ||
+  if (!value || !(value.startsWith("/") || value.startsWith("*")) ||
+      value.length > 2048 ||
       /[\r\n\x00-\x1f]/.test(value) ||
       (value.includes("$") && !value.endsWith("$"))) return null;
   const anchored = value.endsWith("$");
