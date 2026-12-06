@@ -1,14 +1,16 @@
 # AI99 Phase 3b-B — B2B Organization Live Discovery Readiness
 
-**Revision 3.** Five corrections in total across two review rounds. Revision 2 bound the lease
+**Revision 4.** Six corrections in total across three review rounds. Revision 2 bound the lease
 token to the server-issued lease, made a cancellation reach the transport, and corrected request
-accounting to count real HTTP requests. Revision 3 adds two: the call-context signal can no longer
-be substituted through the transport-dependency seam, and no path past the lease transfer can
-strand the register. §10 records each finding and what changed. No discovery, parser, projection,
-identity, qualification or capability architecture was changed in either revision.
+accounting to count real HTTP requests. Revision 3 stopped the call-context signal being
+substituted through the transport-dependency seam and closed the paths that could strand the
+register. Revision 4 closes the last of them: call-context validation now runs inside the
+ownership-protected block. §10 records each finding and what changed. No discovery, parser,
+projection, identity, qualification or capability architecture was changed in any revision.
 
 **Status:** implemented and tested. One **Level 2** public-source technical smoke was executed
-against an explicitly permitted source and **succeeded**, and was re-executed on revisions 2 and 3.
+against an explicitly permitted source and **succeeded**, and was re-executed on revisions 2, 3
+and 4.
 **Level 3 (the twenty-organization pilot), merge, production deployment, paid execution and
 sending remain on HOLD.**
 
@@ -331,7 +333,7 @@ Consequences, stated rather than assumed closed:
 | `npm run build` | **pass** (the chunk-size warning is pre-existing) |
 | `npm run db:deploy` | **not run.** No migration, and the gate requires a verified disposable database |
 | `node --test test/b2b-*.test.js` | **293 pass, 0 fail, 1 skipped** (the skipped one is the live smoke, run separately below) |
-| `B2B_LIVE_SMOKE=1 node --test test/b2b-edgar-live-smoke.test.js` | **pass** (§5), re-run on revision 2 with a real server-issued lease and the corrected HTTP count, and again on revision 3 |
+| `B2B_LIVE_SMOKE=1 node --test test/b2b-edgar-live-smoke.test.js` | **pass** (§5), re-run on revision 2 with a real server-issued lease and the corrected HTTP count, and again on revisions 3 and 4 |
 | `git diff --check` | clean |
 
 The three failing tests — `renewed Gemini discovery still requires account gate and a matching new
@@ -366,6 +368,7 @@ imports the B2B layer.
 | **HTTP request accounting (revision 2)** | `the request budget counts every HTTP request` (a budget of one buys nothing and spends nothing; a budget of two buys exactly one document), `the reported HTTP count is the traffic the source saw` (the reported count equals the stub's own call log) |
 | **Signal authority (revision 3)** | `the call-context signal cannot be substituted` — a decoy signal passed through the options cannot keep a cancelled run alive, and an already-aborted foreign signal cannot cancel a healthy one; the test inspects the signal object the request function actually received |
 | **Lease ownership (revision 3)** | `no path past the lease transfer strands the register` (unreadable index, empty index, a thrown error, a foreign lease left untouched, then a later run that succeeds), plus the two refusal paths in `a non-invocable source is refused before any request` |
+| **Context validation under ownership (revision 4)** | `a run requires an authorized call context` — five rejected contexts each held with a real lease (missing `workspaceId`, `ownerId`, `approvalId`, a non-canonical `observedAt`, a missing `AbortSignal`), each asserting the throw, zero requests and the accepted lease released; four unresolvable-token contexts refused with `LEASE_NOT_HELD`; an unknown token plus a malformed context leaving an incumbent lease live; then a later run that acquires, completes and releases |
 
 All existing AI98 and AI99 regression tests are retained, and two Phase 3a assertions changed
 deliberately with the contract (§1.2, and the closed-layer module list).
@@ -402,11 +405,11 @@ non-invocable until its access is established.
 
 ---
 
-## 10. The five corrections (revisions 2 and 3)
+## 10. The six corrections (revisions 2, 3 and 4)
 
 Each finding is stated as the reviewer found it, then what the code now does. §10.1–10.3 are
-revision 2, §10.4–10.5 revision 3. All five were local; no architecture changed, and no acceptance
-or evidence contract was weakened.
+revision 2, §10.4–10.5 revision 3, §10.6 revision 4. All six were local; no architecture changed,
+and no acceptance or evidence contract was weakened.
 
 ### 10.1 P1 — the call context's lease token proved nothing
 
@@ -507,7 +510,42 @@ out of the run rather than being refused with a bounded reason code. The lease i
 that path, which is what this correction had to guarantee, and the test pins it. Turning it into a
 validated refusal would add a reason code, so it is left for a separate decision.
 
-### 10.6 Not done, deliberately
+### 10.6 P2 (revision 4) — validation could throw before ownership was accepted
+
+**Finding.** `validateCallContext(ctx)` was the first statement in the run, executing *before* the
+lease was resolved. A caller holding a perfectly good server-issued lease but passing a malformed
+context — no workspace, no approval, a non-canonical `observedAt`, no `AbortSignal` — threw straight
+past the transfer, so the run never accepted the lease and never released it. Since the lease is
+keyed by register plus contract identity, one such call left the register occupied for the life of
+the process: the same stranding revision 3 closed for returns was still open for throws.
+
+**Correction.** The order is now: inspect, resolve, transfer, then validate.
+
+1. `presentedLeaseToken(ctx)` reads one optional property off the context and returns a string or
+   nothing. It is deliberately the narrowest read in the file — not an object, no token; a property
+   getter that throws, no token — because something has to reach the token before validation and
+   that something must be incapable of either throwing or accepting anything.
+2. `resolveRegisterLease()` must match it to a live lease **for this exact capability**. If it does
+   not, the run refuses with `LEASE_NOT_HELD` and releases nothing, because it owns nothing.
+3. Ownership is accepted only on that match, and only then does anything that can fail begin.
+4. `validateCallContext(ctx)` runs as the first statement *inside* the `try`, so it still throws —
+   a malformed context is a caller error, not a run outcome — but the `finally` releases the
+   accepted lease exactly once on the way out. Validation still precedes every source access:
+   each rejected-context test asserts zero HTTP requests.
+5. An unknown or foreign lease is still never released. A test has an incumbent legitimately
+   holding the register's lease while an intruder arrives with a made-up token *and* a broken
+   context, and asserts the incumbent's lease is still live afterwards.
+
+**One consequence, stated plainly.** A context that presents no resolvable token — a missing token,
+a made-up token, `null`, or something that is not an object at all — is now refused with
+`LEASE_NOT_HELD` *before* validation, so a caller who previously received a thrown validation error
+for a malformed context receives a refusal result instead unless it holds a lease. Both outcomes are
+fail-closed and neither consults the source; with a lease in hand, a malformed context throws
+exactly as it always did. The alternative — validating first — is the defect being fixed, and
+validating twice would mean deciding which copy is authoritative. Both behaviours are pinned by
+tests so the boundary is visible rather than incidental.
+
+### 10.7 Not done, deliberately
 
 The fourth finding — that the candidate source is the issuer's index rather than a commercial
 target group — is **next phase**, as the review directed. No new API, no Prisma migration and no

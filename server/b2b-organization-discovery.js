@@ -157,6 +157,31 @@ export async function fetchSecEdgarCandidates(run, limit, options = {}) {
 }
 
 /**
+ * Read the lease token a context presents, WITHOUT validating the context.
+ *
+ * Deliberately the narrowest possible read. Full validation has to happen
+ * inside the run's ownership-protected block — a context that fails validation
+ * must not be able to throw past the release of a lease the caller already
+ * holds — so something has to get at the token before validation, and that
+ * something must be incapable of throwing or of accepting anything. Hence:
+ * one optional property, a string or nothing, and a property getter that
+ * misbehaves is treated as presenting no token at all.
+ *
+ * This is an inspection, not a trust decision. The token it returns still has
+ * to resolve to a live lease this process issued for this exact capability
+ * before anything is accepted.
+ */
+function presentedLeaseToken(ctx) {
+  if (typeof ctx !== "object" || ctx === null) return null;
+  try {
+    const token = ctx.registerLeaseToken;
+    return typeof token === "string" ? token : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Run one bounded organization discovery pass.
  *
  * Authorization first, and in this order: the call context must carry a
@@ -174,7 +199,16 @@ export async function fetchSecEdgarCandidates(run, limit, options = {}) {
  * function resolves it; an unknown, released, or foreign-register token ends
  * the run before a socket exists. Resolving the token also transfers the
  * lease's release to this run, which releases it exactly once on every exit
- * path — completion, failure and abort alike.
+ * path — completion, failure, a rejected context and abort alike.
+ *
+ * ORDER OF EVENTS, since it is load-bearing. The context is inspected for a
+ * token; the token must resolve to a live lease for this exact capability, or
+ * the run refuses and releases NOTHING, because it owns nothing — a foreign or
+ * unknown lease is never touched. Only then is ownership accepted, and only
+ * then does anything that can fail begin. A context that presents no resolvable
+ * token is therefore refused with `LEASE_NOT_HELD` rather than a thrown
+ * validation error; with a lease in hand, a malformed context throws exactly as
+ * it always did.
  */
 export async function discoverOrganizations({
   ctx,
@@ -183,20 +217,25 @@ export async function discoverOrganizations({
   candidates = null,
   transportOptions = {},
 }) {
-  validateCallContext(ctx);
-
-  // THE LEASE IS RESOLVED FIRST, before every other refusal, and the reason is
-  // ownership rather than security. Resolving the token transfers the lease's
-  // release to this run, and every path below it is inside the one try/finally
-  // that performs that release. An early return taken BEFORE the transfer —
-  // a refused source, an organization-only refusal — would leave the issuer
-  // holding a lease with no signal that it may let go, and the register would
-  // stay occupied for the life of the process.
+  // THE LEASE IS RESOLVED FIRST — before the context is validated, before the
+  // source refusals, before everything — and the reason is ownership rather
+  // than security. Resolving the token transfers the lease's release to this
+  // run, and every path below it is inside the one try/finally that performs
+  // that release. Anything that returns or throws BEFORE the transfer leaves
+  // the issuer holding a lease with no signal that it may let go, and because
+  // the lease is keyed by register plus contract identity, the register then
+  // stays occupied for the life of the process.
   //
-  // Resolving opens nothing: it is a map lookup. The source refusals below
-  // still happen before a host is declared, a policy is read or a socket
-  // exists, so nothing about the access order is weakened by doing this first.
-  const lease = resolveRegisterLease(capability, ctx.registerLeaseToken);
+  // That is why `validateCallContext()` is no longer the first statement: a
+  // caller holding a perfectly good lease but passing a malformed context —
+  // no workspace, no approval, a non-canonical `observedAt`, no AbortSignal —
+  // would have thrown straight past the release and blocked the register.
+  // Validation is still mandatory and still precedes every source access; it
+  // simply happens one step later, inside the protected block.
+  //
+  // Resolving opens nothing: it is a map lookup against leases this process
+  // issued. The context is only INSPECTED here, never trusted.
+  const lease = resolveRegisterLease(capability, presentedLeaseToken(ctx));
   if (lease === null) {
     // No transfer happened, so nothing is released here. A token that names
     // another register's live lease, or a lease this run has no claim to, is
@@ -234,6 +273,13 @@ export async function discoverOrganizations({
   });
 
   try {
+    // Full validation, inside the ownership-protected block: a workspace, an
+    // owner, an approval, a well-formed lease token, a canonical observation
+    // time and an AbortSignal. It still throws — a malformed context is a
+    // caller error, not a run outcome — but the lease is released on the way
+    // out now, so one bad call no longer costs the register.
+    validateCallContext(ctx);
+
     const refusal = sourceInvocationRefusal(capability);
     if (refusal !== null) {
       return finish({

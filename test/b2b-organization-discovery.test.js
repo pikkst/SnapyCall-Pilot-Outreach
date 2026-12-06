@@ -734,30 +734,94 @@ test("AI99 #3bB discovery: a run requires an authorized call context", async () 
   // here — it belongs to the route that would call this, and that route does
   // not exist yet. This test pins what the contract does enforce so the gap is
   // visible rather than assumed closed.
-  for (const missing of ["workspaceId", "ownerId", "approvalId", "registerLeaseToken"]) {
+  //
+  // AND, SINCE REVISION 4: a caller holding a perfectly good lease who passes a
+  // malformed context must not lose the register. Validation throws — a
+  // malformed context is a caller error, not a run outcome — but it now throws
+  // from INSIDE the ownership-protected block, so the lease it accepted is
+  // released on the way out. Each case below issues a real lease, so the
+  // throw is reached with ownership held, and then asserts that exact lease is
+  // gone.
+  assert.equal(heldLeaseCount(), 0);
+  const rejectedContexts = [
+    ["missing workspaceId", { workspaceId: "" }, /registry call context requires/],
+    ["missing ownerId", { ownerId: "" }, /registry call context requires/],
+    ["missing approvalId", { approvalId: "" }, /registry call context requires/],
+    ["invalid observedAt", { observedAt: "2026-12-06" }, /canonical observedAt/],
+    ["missing AbortSignal", { signal: undefined }, /AbortSignal/],
+  ];
+  for (const [why, overrides, expected] of rejectedContexts) {
+    const held = leasedEdgarContext(US_SEC_EDGAR_REST, overrides);
+    const harness = stubbedRun({ documents: {} });
     await assert.rejects(
       () => discoverOrganizations({
-        ctx: edgarCallContext({ [missing]: "" }), capability: US_SEC_EDGAR_REST,
+        ctx: held.ctx, capability: US_SEC_EDGAR_REST,
+        transportOptions: harness.options,
       }),
-      /registry call context requires/, missing,
+      expected, why,
     );
+    // Validation precedes every source access, so nothing was requested.
+    assert.equal(harness.stub.calls.length, 0, why);
+    // And the accepted lease was released exactly once on the throw path.
+    assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, held.lease.token), null, why);
+    assert.equal(heldLeaseCount(), 0, why);
   }
-  await assert.rejects(
-    () => discoverOrganizations({
-      ctx: edgarCallContext({ observedAt: "2026-12-06" }), capability: US_SEC_EDGAR_REST,
+
+  // A context presenting no resolvable token owns nothing, so it is refused
+  // with LEASE_NOT_HELD rather than a thrown validation error. Both are
+  // fail-closed and neither consults the source.
+  for (const [why, ctx] of [
+    ["no token", edgarCallContext({ registerLeaseToken: "" })],
+    ["a token nobody issued", edgarCallContext()],
+    ["no context at all", null],
+    ["a context that is not an object", "not a context"],
+  ]) {
+    const harness = stubbedRun({ documents: {} });
+    const refused = await discoverOrganizations({
+      ctx, capability: US_SEC_EDGAR_REST, transportOptions: harness.options,
+    });
+    assert.equal(refused.ok, false, why);
+    assert.equal(refused.failure, "LEASE_NOT_HELD", why);
+    assert.equal(harness.stub.calls.length, 0, why);
+  }
+
+  // UNKNOWN TOKEN PLUS A MALFORMED CONTEXT: still no foreign release. Another
+  // run legitimately holds this register's lease; a caller arriving with a
+  // made-up token and a broken context must not free it, and must not be able
+  // to use the malformed context to reach the source either.
+  const incumbent = issueRegisterLease(US_SEC_EDGAR_REST);
+  assert.notEqual(incumbent, null);
+  const intruderHarness = stubbedRun({ documents: {} });
+  const intruder = await discoverOrganizations({
+    ctx: edgarCallContext({
+      registerLeaseToken: "lease-US_SEC_EDGAR-00000000000000000000000000000000",
+      workspaceId: "", observedAt: "nonsense", signal: undefined,
     }),
-    /canonical observedAt/,
-  );
-  await assert.rejects(
-    () => discoverOrganizations({
-      ctx: edgarCallContext({ signal: undefined }), capability: US_SEC_EDGAR_REST,
-    }),
-    /AbortSignal/,
-  );
-  await assert.rejects(
-    () => discoverOrganizations({ ctx: null, capability: US_SEC_EDGAR_REST }),
-    /call context is required/,
-  );
+    capability: US_SEC_EDGAR_REST, transportOptions: intruderHarness.options,
+  });
+  assert.equal(intruder.ok, false);
+  assert.equal(intruder.failure, "LEASE_NOT_HELD");
+  assert.equal(intruderHarness.stub.calls.length, 0);
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, incumbent.token), incumbent,
+    "the incumbent's lease must be untouched");
+  assert.equal(heldLeaseCount(), 1);
+  releaseRegisterLease(incumbent);
+
+  // And the register is genuinely free afterwards: a well-formed run acquires a
+  // lease, completes and releases it. A lease stranded by any case above would
+  // make this impossible.
+  const documents = {
+    "/files/company_tickers.json": edgarIndexPayload(),
+    [submissionsPath("9999000001")]: edgarSubmissionsPayload(),
+  };
+  const after = leasedEdgarContext(US_SEC_EDGAR_REST);
+  const recovered = await discoverOrganizations({
+    ctx: after.ctx, capability: US_SEC_EDGAR_REST, maxOrganizations: 1,
+    transportOptions: stubbedRun({ documents }).options,
+  });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.funnel.organizationsQualified, 1);
+  assert.equal(resolveRegisterLease(US_SEC_EDGAR_REST, after.lease.token), null);
   assert.equal(heldLeaseCount(), 0, "a refused run must not hold a lease");
 });
 
