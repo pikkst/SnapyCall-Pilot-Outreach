@@ -38,6 +38,13 @@
 //      alternative-name column genuinely are not carried. The underlying
 //      dataset DOES carry them, and `coverageLimitations` says so. The missing
 //      vocabulary value is reported as a finding, not papered over.
+//
+//      Revision 1: the CTO accepted this modelling on the condition that it
+//      cannot be read as a statement about the whole source, and declined a new
+//      global FieldStatus value for it. `CT_CAPABILITY_SCOPE` and
+//      `ctFieldsWithheldByProjectionPolicy` below carry that condition, so a
+//      reviewer can tell a NOT_SUPPORTED that is OUR policy from one that is a
+//      fact about the register without reading this comment.
 import {
   type RegistryCapability,
   defineRegistryCapability,

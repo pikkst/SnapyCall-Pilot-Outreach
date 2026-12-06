@@ -234,8 +234,13 @@ descriptor may be read as a statement about what the Business Master as a whole 
 8. **`FieldStatus` has no minimisation state.** There is no value for "the channel carries this
    field and our own policy declines to collect it". Rather than invent one, the capability is
    declared for the **projected view** — under which the excluded columns genuinely are not carried
-   — and the underlying dataset's possession of them is stated in `coverageLimitations`. **This
-   modelling choice should be confirmed or replaced by the CTO**, not inherited.
+   — and the underlying dataset's possession of them is stated in `coverageLimitations`.
+   **Revision 1: the CTO accepted this modelling on the condition that it cannot be mistaken for a
+   statement about the entire source's capabilities, and explicitly declined a new global
+   `FieldStatus` for it.** `CT_CAPABILITY_SCOPE`, the register display name and
+   `ctFieldsWithheldByProjectionPolicy()` carry that condition (§5). The residual gap is unchanged:
+   the accepted vocabulary still cannot express a withheld field, so the distinction lives in a
+   Connecticut-local report rather than in the type.
 
 ---
 
