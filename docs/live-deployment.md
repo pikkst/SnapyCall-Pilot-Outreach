@@ -21,7 +21,8 @@ We do not create a second API or move the Prisma backend into another runtime.
 1. Connect the **Render** app to ChatGPT or open the Render Dashboard, select
    **New → Blueprint**, and select this GitHub repository.
 2. Review `render.yaml` and create the staging service. It uses the Free plan,
-   Frankfurt region and **manual deployment**.
+   Frankfurt region and **Render-native auto-deploy disabled**. The repository's
+   CI-gated GitHub Actions workflow is the only automatic staging deploy path.
 3. During initial Blueprint creation provide the following secret environment
    variables in the Render Dashboard:
    - `DATABASE_URL`: Neon **pooled** PostgreSQL connection string from the
