@@ -48,8 +48,6 @@ We do not create a second API or move the Prisma backend into another runtime.
      **Deploys: Run** only; do not use an account-wide key with service/config
      write permissions.
    - Variable `RENDER_SERVICE_ID`: the staging web service ID.
-   - Variable `RENDER_STAGING_URL`: the canonical staging origin, e.g.
-     `https://pilot.eventnexus.eu`.
    The workflow waits for CI, Pilot app CI, Staging read-only smoke and every
    other main-push workflow present for the exact SHA. It verifies that the SHA
    is still main HEAD, reads the latest successful Render deploy, and compares
