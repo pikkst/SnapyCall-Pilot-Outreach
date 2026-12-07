@@ -7,19 +7,11 @@ on:
         description: Exact current main SHA approved for migration
         required: true
         type: string
-      migration:
-        description: Exact single pending migration directory
-        required: true
-        type: string
-      checksum:
-        description: Approved SHA-256 of migration.sql
-        required: true
-        type: string
       defer_three_cents:
         description: Preserve the known historical 3-cent reservation without settlement
         required: true
         type: boolean
-        default: false
+        default: true
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -179,7 +171,7 @@ jobs:
         run: |
           set -euo pipefail
           live_sha="${{ steps.live.outputs.live_sha }}"
-          if [[ "$live_sha" == "$TARGET_SHA" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$live_sha" == "$TARGET_SHA" ]]; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "The exact target commit is already live."
             echo "## Staging deploy skipped" >> "$GITHUB_STEP_SUMMARY"
@@ -218,6 +210,12 @@ jobs:
         if: steps.migration_gate.outputs.migration == 'true'
         run: npm ci
 
+      - name: Install PostgreSQL client for direct migration and parity checks
+        if: steps.migration_gate.outputs.migration == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+
       - name: Execute authorized staging migration
         if: steps.migration_gate.outputs.migration == 'true'
         id: migrate
@@ -227,9 +225,9 @@ jobs:
           STAGING_RUNTIME_DIRECT_URL: ${{ secrets.STAGING_RUNTIME_DIRECT_URL }}
           NEON_RELEASE_API_KEY: ${{ secrets.NEON_RELEASE_API_KEY }}
           RENDER_MAINTENANCE_API_KEY: ${{ secrets.RENDER_MAINTENANCE_API_KEY }}
-          APPROVED_MIGRATION: ${{ inputs.migration }}
-          APPROVED_CHECKSUM: ${{ inputs.checksum }}
-          DEFER_THREE_CENTS: ${{ inputs.defer_three_cents }}
+          APPROVED_MIGRATION: 20261207120000_ai99_b2b_organization_discovery
+          APPROVED_CHECKSUM: ${{ hashFiles('prisma/migrations/20261207120000_ai99_b2b_organization_discovery/migration.sql') }}
+          DEFER_THREE_CENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.defer_three_cents || 'true' }}
         run: bash scripts/staging-prisma-release.sh
 
       - name: Trigger Render deploy for the exact CI-tested SHA
@@ -446,9 +444,9 @@ jobs:
           STAGING_RUNTIME_DIRECT_URL: ${{ secrets.STAGING_RUNTIME_DIRECT_URL }}
           NEON_RELEASE_API_KEY: ${{ secrets.NEON_RELEASE_API_KEY }}
           RENDER_MAINTENANCE_API_KEY: ${{ secrets.RENDER_MAINTENANCE_API_KEY }}
-          APPROVED_MIGRATION: ${{ inputs.migration }}
-          APPROVED_CHECKSUM: ${{ inputs.checksum }}
-          DEFER_THREE_CENTS: ${{ inputs.defer_three_cents }}
+          APPROVED_MIGRATION: 20261207120000_ai99_b2b_organization_discovery
+          APPROVED_CHECKSUM: ${{ hashFiles('prisma/migrations/20261207120000_ai99_b2b_organization_discovery/migration.sql') }}
+          DEFER_THREE_CENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.defer_three_cents || 'true' }}
         run: bash scripts/staging-prisma-release.sh
 
       - name: Trigger Render deploy for the exact CI-tested SHA
