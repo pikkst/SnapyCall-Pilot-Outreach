@@ -6,12 +6,18 @@
 // somewhere they can be asserted in a plain Node test. The React component
 // renders what this module decides; it does not decide anything itself.
 //
+// The one thing this module does NOT define itself is what makes two company-
+// name queries the same query. That fold is the server's, imported from the
+// crypto-free half of its contract so the two sides cannot drift apart.
+//
 // THE RULE THESE FUNCTIONS EXIST TO ENFORCE: the interface may never present
 // something the server did not establish. A field the register could not answer
 // is named as unanswered rather than shown blank, a supplementary reference is
 // labelled as supplementary, and a control appears only when the action behind
 // it is actually available. "No decorative controls that do not perform their
 // advertised actions" is a testable property, and these are the tests' seam.
+
+import { organizationQueryComparison } from "../server/b2b/registry-organization-query-text.ts";
 
 /**
  * The workspace's sections, in the order the sidebar's single B2B entry opens
@@ -233,4 +239,69 @@ export function b2bFunnelRows(funnel) {
     count: funnel && Number.isInteger(funnel[row.key]) ? funnel[row.key] : null,
     measured: Boolean(funnel) && Number.isInteger(funnel[row.key]),
   }));
+}
+
+// ---------------------------------------------------------------------------
+// The pending idempotency key, and the query it identifies.
+//
+// WHY A KEY IS REMEMBERED AT ALL. A submission that fails may have reached the
+// server: a campaign may exist even though the partner saw an error. Retrying
+// with the same idempotency key resolves to that same campaign, so a retry
+// cannot start a second bounded run against the source. That is the whole
+// reason the browser holds a key across a failure.
+//
+// WHY IT IS BOUND TO A QUERY. The server binds a key to the query digest it
+// first saw, and refuses the pair with `B2B_IDEMPOTENCY_CONFLICT` if the key
+// comes back carrying a different query. So a key is only reusable for the
+// query it was issued for. Keeping it after the partner edits the search box
+// turns the next, entirely legitimate search into a 409 the partner can neither
+// understand nor clear. The fix is to remember WHICH query the key identifies
+// and reuse it only for that one.
+//
+// Comparison uses the server's own fold, imported rather than reimplemented, so
+// "the same query" cannot come to mean two different things.
+
+/**
+ * The comparison identity of a raw query string, or `null` if it has none.
+ * Re-exported so the component and its tests never reach past this module.
+ */
+export const b2bQueryComparison = organizationQueryComparison;
+
+/**
+ * Which idempotency key a submission of `query` must use.
+ *
+ * `pending` is what a previous submission left behind, or `null`. `mintKey` is
+ * called only when a new key is actually needed, so a reused submission does
+ * not consume one.
+ *
+ * A query with no comparison identity — empty, punctuation only, or past the
+ * contract's bounds — never reuses and is never reusable. The server refuses
+ * such a query without creating a campaign, so a fresh key cannot duplicate
+ * anything, and reusing one across two queries we cannot even compare would be
+ * guessing.
+ */
+export function b2bSubmissionKey(pending, query, mintKey) {
+  const comparison = b2bQueryComparison(query);
+  const reusable = comparison !== null && pending !== null &&
+    typeof pending === "object" && typeof pending.key === "string" &&
+    pending.comparison === comparison;
+  return Object.freeze({
+    key: reusable ? pending.key : mintKey(),
+    comparison,
+    reused: reusable,
+  });
+}
+
+/**
+ * What to remember while a submission is in flight or after it failed.
+ *
+ * Recorded BEFORE the request goes out, so a failure mid-flight — including one
+ * where the response never arrives — still leaves the key bound to the query it
+ * was sent with. A submission whose query has no comparison identity is not
+ * remembered at all: there would be nothing to compare it to later.
+ */
+export function b2bPendingSubmission(submission) {
+  if (!submission || typeof submission !== "object") return null;
+  if (typeof submission.key !== "string" || submission.comparison === null) return null;
+  return Object.freeze({ key: submission.key, comparison: submission.comparison });
 }

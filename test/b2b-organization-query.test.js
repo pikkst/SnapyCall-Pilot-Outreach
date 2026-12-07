@@ -13,9 +13,18 @@ import {
   ORGANIZATION_QUERY_REFUSALS,
   ORGANIZATION_QUERY_VERSION,
   normalizeOrganizationQuery,
+  organizationQueryComparison,
   organizationQueryMatches,
   organizationQueryPredicate,
 } from "../server/b2b/registry-organization-query.ts";
+// Imported under distinct names as well, to assert the two sides are literally
+// the same function and the same bounds rather than merely equal in behaviour.
+import {
+  MAX_ORGANIZATION_QUERY_LENGTH as textModuleMaxLength,
+  MAX_ORGANIZATION_QUERY_TOKENS as textModuleMaxTokens,
+  organizationQueryComparison as textModuleComparison,
+  organizationQueryTokens,
+} from "../server/b2b/registry-organization-query-text.ts";
 import { parseSecEdgarCandidateIndex } from "../server/b2b/registry-sec-edgar.ts";
 import { edgarIndexPayload } from "./helpers/b2b-edgar-fixtures.js";
 
@@ -182,4 +191,102 @@ test("AI99 b2b query: the predicate cannot add or alter a candidate", () => {
     selects: name => { name.replace(/./g, "x"); return true; },
   });
   assert.equal(result.candidates[0].sourceName, "Fixture Holdings Incorporated");
+});
+
+test("AI99 b2b query: the browser's comparison fold agrees with the server's canonical",
+  () => {
+    // The workspace decides whether a pending idempotency key still belongs to
+    // what is in the search box, and it must reach that decision the same way
+    // the server reaches its query digest. Two folds that could disagree would
+    // show up as `B2B_IDEMPOTENCY_CONFLICT` on a search the partner is entitled
+    // to run, which is the defect this guards. So the agreement is asserted,
+    // not asserted-in-a-comment: for every query the server ACCEPTS, the
+    // comparison fold must equal the canonical the server derived.
+    const accepted = [
+      "Fixture Holdings",
+      "  Fixture   Holdings  ",
+      "FIXTURE HOLDINGS",
+      "Fixture, Holdings.",
+      "ACME, Inc.",
+      "acme inc",
+      "AB-C",
+      "ABC",
+      "Ångström Systems",
+      "Angstrom Systems",
+      "Ｆｕｌｌｗｉｄｔｈ Ｃｏｒｐ",
+      "Œuvre Group",
+      "3M",
+      "a1 b2 c3",
+      "Säästöpankki Oyj",
+      "Grüner Weg GmbH & Co. KG",
+      "x".repeat(MAX_ORGANIZATION_QUERY_LENGTH),
+      Array.from({ length: MAX_ORGANIZATION_QUERY_TOKENS }, (_, i) => "t" + i).join(" "),
+    ];
+    for (const value of accepted) {
+      const normalized = normalizeOrganizationQuery(value);
+      assert.equal(normalized.ok, true, value);
+      assert.equal(organizationQueryComparison(value), normalized.query.canonical, value);
+      // Equal canonical forms mean an equal digest, which is what the server
+      // actually compares a reused key against.
+      assert.equal(
+        normalizeOrganizationQuery(normalized.query.canonical).query.queryDigest,
+        normalized.query.queryDigest, value);
+    }
+
+    // Cosmetic differences the fold is meant to absorb really do collapse, so a
+    // retyped name reuses its key instead of opening a second campaign.
+    for (const [left, right] of [
+      ["Fixture Holdings", "  fixture,  HOLDINGS "],
+      ["ACME, Inc.", "acme inc"],
+      ["Ångström Systems", "Angstrom Systems"],
+    ]) {
+      assert.equal(organizationQueryComparison(left), organizationQueryComparison(right),
+        `${left} vs ${right}`);
+    }
+
+    // Genuinely different queries stay different, including the separator case
+    // the fold is careful about: a non-alphanumeric run separates rather than
+    // disappearing, so "AB-C" must never compare equal to "ABC".
+    for (const [left, right] of [
+      ["Fixture Holdings", "Other Industries"],
+      ["AB-C", "ABC"],
+      ["Fixture Holdings", "Fixture"],
+      ["acme inc", "acme incorporated"],
+    ]) {
+      assert.notEqual(organizationQueryComparison(left), organizationQueryComparison(right),
+        `${left} vs ${right}`);
+    }
+
+    // A letter with no Unicode compatibility decomposition has no ASCII fold,
+    // so it becomes a separator like any other non-alphanumeric character
+    // rather than being guessed at. "Œuvre" folds to "uvre", not "oeuvre":
+    // the fold never invents a transliteration it cannot derive.
+    assert.equal(organizationQueryComparison("Œuvre Group"), "uvre group");
+    assert.notEqual(organizationQueryComparison("Œuvre Group"),
+      organizationQueryComparison("OEuvre Group"));
+
+    // A query the server refuses has no comparison identity at all, so it can
+    // neither reuse a key nor have one bound to it.
+    for (const refused of [
+      "", "   ", "!!!", "...", "-", null, undefined, 42, {},
+      "x".repeat(MAX_ORGANIZATION_QUERY_LENGTH + 1),
+      "y".repeat(MAX_ORGANIZATION_QUERY_LENGTH * 4 + 1),
+      Array.from({ length: MAX_ORGANIZATION_QUERY_TOKENS + 1 }, (_, i) => "t" + i).join(" "),
+      "a",
+    ]) {
+      assert.equal(normalizeOrganizationQuery(refused).ok, false, String(refused));
+      assert.equal(organizationQueryComparison(refused), null, String(refused));
+    }
+  });
+
+test("AI99 b2b query: the fold has exactly one implementation", () => {
+  // The crypto-free module is the single definition, and the query contract
+  // re-exports it rather than keeping a copy. If someone adds a second fold,
+  // this identity check is what notices.
+  assert.equal(organizationQueryComparison, textModuleComparison);
+  assert.equal(typeof organizationQueryTokens, "function");
+  // The bounds come from the same place too, so the two sides cannot be
+  // configured differently.
+  assert.equal(MAX_ORGANIZATION_QUERY_LENGTH, textModuleMaxLength);
+  assert.equal(MAX_ORGANIZATION_QUERY_TOKENS, textModuleMaxTokens);
 });

@@ -54,6 +54,10 @@ test("AI99 #3a offline: the layer is a known, closed set of modules", () => {
     "registry-jurisdiction.ts",
     "registry-observation.ts",
     "registry-organization-qualification.ts",
+    // The query fold on its own, with no digest and so no node:crypto, which is
+    // what lets the browser import the same definition of "the same query"
+    // instead of growing a second one that could disagree with this layer.
+    "registry-organization-query-text.ts",
     // AI99 B2B workspace. The company-name query contract: what a partner typed
     // decides which index rows a bounded run retrieves, so it is a contract,
     // and it is pure because it only ever reads a string it is handed.
@@ -136,7 +140,7 @@ test("AI99 #3a offline: importing every module performs no observable work", asy
   for (const { name } of b2bModules()) {
     modules.push(await import(`../server/b2b/${name}`));
   }
-  assert.equal(modules.length, 24);
+  assert.equal(modules.length, 25);
   for (const module of modules) {
     assert.equal(typeof module, "object");
   }

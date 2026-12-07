@@ -31,10 +31,13 @@ import {
   b2bFailureText,
   b2bField,
   b2bFunnelRows,
+  b2bPendingSubmission,
   b2bRetryAvailable,
+  b2bSubmissionKey,
   b2bViewState,
   type B2bCampaignView,
   type B2bOrganizationView,
+  type B2bPendingSubmission,
   type B2bSectionId,
 } from "../src/b2b-workspace.js";
 
@@ -239,7 +242,11 @@ export function B2bWorkspace({ api, workspaceId }: {
   // arrives after the partner switched workspaces is discarded instead of being
   // rendered under the new workspace's heading.
   const activeWorkspace = useRef(workspaceId);
-  const pendingKey = useRef<string | null>(null);
+  // A key kept across a failed submission, together with the logical query it
+  // is bound to. The server binds a key to the query it first saw, so reusing
+  // one for a different query is a 409 the partner can neither understand nor
+  // clear. `src/b2b-workspace.js` decides when it may be reused.
+  const pendingKey = useRef<B2bPendingSubmission | null>(null);
 
   useEffect(() => {
     activeWorkspace.current = workspaceId;
@@ -320,11 +327,15 @@ export function B2bWorkspace({ api, workspaceId }: {
     setError(null);
     setNotice(null);
     setDetailState("loading");
-    // One key per submission. A retry of this submission reuses it, so a
+    // One key per logical query. Resubmitting the same query reuses it, so a
     // repeated POST resolves to the same campaign instead of starting a second
-    // search against the source.
-    const idempotencyKey = pendingKey.current ?? newIdempotencyKey();
-    pendingKey.current = idempotencyKey;
+    // search against the source; editing the search box to something else gets
+    // a new one, because the old key belongs to the old query.
+    const submission = b2bSubmissionKey(pendingKey.current, query, newIdempotencyKey);
+    const idempotencyKey = submission.key;
+    // Remembered BEFORE the request, so a failure that never returns a response
+    // still leaves the key bound to the query it was actually sent with.
+    pendingKey.current = b2bPendingSubmission(submission);
     try {
       const data = await api<CampaignDetail & { created: boolean }>(
         scoped("/b2b/campaigns"), {

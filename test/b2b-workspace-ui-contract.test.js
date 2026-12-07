@@ -185,12 +185,41 @@ test("AI99 b2b UI: a workspace switch discards everything from the previous one"
   });
 
 test("AI99 b2b UI: a repeated submission is one campaign, not two searches", () => {
-  // One idempotency key per submission, reused by a retry of that submission:
-  // the key identifies the request, not the click.
-  assert.match(workspace, /const idempotencyKey = pendingKey\.current \?\? newIdempotencyKey\(\);/);
-  assert.match(workspace, /pendingKey\.current = idempotencyKey;/);
+  // One idempotency key per LOGICAL QUERY, reused by a resubmission of that same
+  // query so a repeated POST resolves to the same campaign instead of starting a
+  // second bounded run. The behaviour itself — including that a changed query
+  // gets a new key and no longer collides — is asserted against the real
+  // campaign backend in b2b-workspace-submission.test.js. These assertions only
+  // pin that the component asks the shared contract rather than deciding again.
+  assert.match(workspace,
+    /const submission = b2bSubmissionKey\(pendingKey\.current, query, newIdempotencyKey\);/);
+  assert.match(workspace, /const idempotencyKey = submission\.key;/);
+  assert.match(workspace, /pendingKey\.current = b2bPendingSubmission\(submission\);/);
   assert.match(workspace, /if \(busy\) return;/);
   assert.match(workspace, /body: JSON\.stringify\(\{ query, idempotencyKey \}\)/);
+
+  // The pending key is recorded BEFORE the request is sent. A failure that never
+  // returns a response must still leave the key bound to the query it went out
+  // with, so the order here is the contract, not a formatting detail.
+  const search = workspace.slice(workspace.indexOf("const runSearch ="),
+    workspace.indexOf("const retryCampaign ="));
+  assert.ok(search.length > 200);
+  assert.ok(search.indexOf("pendingKey.current = b2bPendingSubmission(submission);") <
+    search.indexOf("await api<CampaignDetail & { created: boolean }>"),
+  "the pending key must be recorded before the request goes out");
+  // Success clears it, so the next search starts from nothing.
+  assert.ok(search.indexOf("pendingKey.current = null;") >
+    search.indexOf("await api<CampaignDetail & { created: boolean }>"));
+
+  // The component must not hand-roll the comparison: no second definition of
+  // "the same query" may exist in the browser.
+  assert.doesNotMatch(workspace, /pendingKey\.current = (idempotencyKey|submission\.key)/);
+  assert.doesNotMatch(workspace, /\.normalize\(/);
+  assert.doesNotMatch(workspace, /toLowerCase\(\)/);
+  // And the key itself is still minted per submission, never derived from the
+  // query, which would make two partners' identical searches collide.
+  assert.match(workspace, /function newIdempotencyKey\(\)/);
+  assert.doesNotMatch(workspace, /newIdempotencyKey\(query/);
 });
 
 test("AI99 b2b API: every route is tenant-scoped, and writes are origin-guarded", () => {

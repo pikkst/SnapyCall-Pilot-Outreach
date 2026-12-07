@@ -18,7 +18,10 @@ import {
   b2bField,
   b2bFieldStatusText,
   b2bFunnelRows,
+  b2bPendingSubmission,
+  b2bQueryComparison,
   b2bRetryAvailable,
+  b2bSubmissionKey,
   b2bSection,
   b2bSelectableSection,
   b2bViewState,
@@ -222,4 +225,56 @@ test("AI99 b2b view: an unmeasured funnel stage is unknown and never zero", () =
   for (const row of B2B_FUNNEL_ROWS) {
     assert.ok(B2B_FUNNEL_KEYS.includes(row.key), row.key);
   }
+});
+
+test("AI99 b2b view: a pending key belongs to one query and only that query", () => {
+  // The eight invariants the correction has to hold, as plain propositions. The
+  // same lifecycle is driven against the real campaign backend in
+  // b2b-workspace-submission.test.js; these are the rules it relies on.
+  let issued = 0;
+  const mint = () => "key-" + ++issued;
+
+  // 1. A first submission mints a key.
+  const first = b2bSubmissionKey(null, "Fixture Holdings", mint);
+  assert.equal(first.key, "key-1");
+  assert.equal(first.reused, false);
+  assert.equal(first.comparison, "fixture holdings");
+  const pending = b2bPendingSubmission(first);
+  assert.deepEqual(pending, { key: "key-1", comparison: "fixture holdings" });
+
+  // 2. The same logical query reuses it, and mints nothing.
+  assert.deepEqual(b2bSubmissionKey(pending, "Fixture Holdings", mint),
+    { key: "key-1", comparison: "fixture holdings", reused: true });
+  assert.equal(issued, 1);
+
+  // 3 and 4. A different query does not reuse it, and gets its own.
+  const second = b2bSubmissionKey(pending, "Other Industries", mint);
+  assert.equal(second.reused, false);
+  // 5. The two keys differ.
+  assert.equal(second.key, "key-2");
+  assert.notEqual(second.key, first.key);
+
+  // 6. Logical equality, not string equality, decides: a retyped name is the
+  // same search and must not open a second campaign.
+  for (const retyped of [
+    "  Fixture   Holdings  ", "FIXTURE HOLDINGS", "Fixture, Holdings.", "fixture-holdings",
+  ]) {
+    assert.equal(b2bSubmissionKey(pending, retyped, mint).reused, true, retyped);
+  }
+  // But a genuinely different query never reuses, including the separator case.
+  for (const different of ["Fixture", "Fixture Holding", "FixtureHoldings"]) {
+    assert.equal(b2bSubmissionKey(pending, different, mint).reused, false, different);
+  }
+
+  // 7. Nothing is remembered for a query with no comparison identity, so a
+  // refused submission cannot leave a key bound to something uncomparable.
+  assert.equal(b2bPendingSubmission(b2bSubmissionKey(null, "!!!", mint)), null);
+  assert.equal(b2bPendingSubmission(null), null);
+  assert.equal(b2bPendingSubmission(undefined), null);
+
+  // 8. The comparison is the server's own fold, not a second one.
+  assert.equal(b2bQueryComparison("  ACME,  Inc. "), "acme inc");
+  assert.equal(b2bQueryComparison(""), null);
+  assert.equal(b2bQueryComparison(null), null);
+  assert.equal(b2bQueryComparison(42), null);
 });

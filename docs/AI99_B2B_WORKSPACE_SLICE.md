@@ -47,6 +47,7 @@ An uninstrumented funnel stage is reported as `unknown`, never `0`. `b2bFunnelRo
 | Module | Responsibility |
 | --- | --- |
 | `server/b2b/registry-organization-query.ts` | NEW pure layer: the company-name query contract — normalization, conjunctive token-prefix matching, refusal codes, digest domain |
+| `server/b2b/registry-organization-query-text.ts` | NEW pure layer: the query fold alone, with no digest and so no `node:crypto`, so the browser imports the server's definition of "the same query" instead of growing a second one |
 | `server/b2b/registry-sec-edgar.ts` | EDITED: `parseSecEdgarCandidateIndex` takes an optional `selects` predicate and reports `filtered` separately from `skipped` |
 | `server/b2b-organization-discovery.js` | EDITED: accepts `selectsCandidate`, records `candidatesFilteredByQuery`, folds a `queryDigest` into the run digest |
 | `server/b2b-organization-campaign.js` | NEW: campaign contract, request normalization, idempotent create, lease claim/commit/abandon, bounded funnel and reason counts, wire shapes, source coverage |
@@ -56,7 +57,7 @@ An uninstrumented funnel stage is reported as `unknown`, never `0`. `b2bFunnelRo
 | `web/b2b-workspace.tsx` | NEW: the one screen |
 | `web/main.tsx` | EDITED: one tab, one label, one mount, one exclusion — four surgical edits |
 
-`server/b2b/` remains a closed, source-scanned pure layer: no transport, no filesystem, no `process.env`, no campaign or persistence concern. `test/b2b-offline-isolation.test.js` enforces that and now covers 24 modules.
+`server/b2b/` remains a closed, source-scanned pure layer: no transport, no filesystem, no `process.env`, no campaign or persistence concern. `test/b2b-offline-isolation.test.js` enforces that and now covers 25 modules.
 
 ### API
 
@@ -80,6 +81,19 @@ Every handler resolves `b2bWorkspaceScope` before touching the database, and tha
 - **Attempts are bounded** at `MAX_B2B_RUN_ATTEMPTS = 3`, then `ATTEMPTS_EXHAUSTED`.
 - **An `AMBIGUOUS` outcome is never replayed automatically.** A run that threw — where it is not known whether the source was reached — is recorded as `AMBIGUOUS` with nothing stored, and the screen says exactly that rather than reporting an empty result.
 - The campaign's stored query text is re-normalized at run time and its digest compared; a changed query contract refuses with 409 `B2B_QUERY_CONTRACT_CHANGED` rather than running a query the stored digest does not describe.
+
+### The browser's pending key is bound to its query
+
+Because a key is bound server-side to the query digest it was first seen with, a key is only reusable for *that* query. The workspace therefore remembers **which logical query** its pending key identifies, and reuses it only for that one:
+
+- a submission that fails keeps its key, so retrying cannot start a second bounded run against the source;
+- editing the search box to a different query gets a new key, because the old one belongs to the old query;
+- retyping the same name with different spacing, case or punctuation is the *same* logical query, so it reuses the key and does not open a second campaign;
+- a successful submission clears the key, and a workspace switch clears it with everything else.
+
+Equality is decided by the server's own fold, imported from `server/b2b/registry-organization-query-text.ts` rather than reimplemented, so "the same query" cannot come to mean two different things on the two sides. `test/b2b-organization-query.test.js` asserts that agreement directly against `normalizeOrganizationQuery`.
+
+Without this binding, a partner whose search failed and who then edited the query sent the old key with the new query and received `409 B2B_IDEMPOTENCY_CONFLICT` for a search they were entitled to run, with no way to clear it short of reloading. `test/b2b-workspace-submission.test.js` reproduces that old lifecycle as a regression anchor.
 
 ### Membership
 
@@ -126,9 +140,10 @@ Tests, by what they are for:
 | `test/b2b-organization-query.test.js` | Query normalization, refusals, conservative matching, separator handling |
 | `test/b2b-organization-campaign.test.js` | Request contract, idempotency matching, bounded funnel, run status, row building, coverage, wire shapes |
 | `test/b2b-workspace-contract.test.js` | The eight view states, retry availability, field and address rendering, failure vocabulary, unmeasured funnel stages |
+| `test/b2b-workspace-submission.test.js` | The search submission lifecycle against the real campaign backend: a changed query gets a new key and no conflict, a resubmitted query reuses its key, a retyped name is one campaign, A→B→A reuses A's key, a workspace switch carries no key across tenants |
 | `test/b2b-workspace-ui-contract.test.js` | One sidebar entry and no second shell, B2C navigation untouched, five sections, no decorative control, every route tenant-scoped and origin-guarded, no person or mailbox rendered |
 | `test/b2b-organization-persistence.postgres.integration.test.js` | Full run and provenance, audit redaction, idempotent replay, retry convergence, the attempt bound, cross-tenant refusal, revoked membership, stale-executor fencing, nine constraint violations, the ceiling refusal |
-| `test/b2b-offline-isolation.test.js` | The pure layer stayed pure (24 modules) |
+| `test/b2b-offline-isolation.test.js` | The pure layer stayed pure (25 modules) |
 
 The integration test is gated on `B2B_TEST_POSTGRES === "isolated-ci"` and refuses any non-loopback database host.
 

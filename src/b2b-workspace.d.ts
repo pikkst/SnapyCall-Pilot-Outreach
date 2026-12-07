@@ -107,3 +107,27 @@ export function b2bCampaignSummary(campaign: B2bCampaignView | null | undefined)
 export function b2bFailureText(failureCode: string | null | undefined): string | null;
 export function b2bFunnelRows(funnel: Record<string, number> | null | undefined):
   Array<{ key: string; label: string; count: number | null; measured: boolean }>;
+
+/** A pending idempotency key, bound to the logical query it identifies. */
+export interface B2bPendingSubmission {
+  readonly key: string;
+  readonly comparison: string;
+}
+
+export interface B2bSubmission {
+  readonly key: string;
+  /** The logical identity of the query, or null if it has none. */
+  readonly comparison: string | null;
+  /** True when `key` came from `pending` rather than from `mintKey`. */
+  readonly reused: boolean;
+}
+
+export function b2bQueryComparison(query: unknown): string | null;
+export function b2bSubmissionKey(
+  pending: B2bPendingSubmission | null,
+  query: unknown,
+  mintKey: () => string,
+): B2bSubmission;
+export function b2bPendingSubmission(
+  submission: B2bSubmission | null | undefined,
+): B2bPendingSubmission | null;

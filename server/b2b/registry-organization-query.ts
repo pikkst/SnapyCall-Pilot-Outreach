@@ -34,18 +34,25 @@
 //
 // This module performs no I/O and holds no state.
 import { canonicalDigest, comparableText } from "./registry-canonical.ts";
+// The fold itself lives in a crypto-free sibling, because the browser needs the
+// same definition of "the same query" and cannot import a module that digests.
+// This module is still the only place that says what a normalized query IS.
+import {
+  MAX_ORGANIZATION_QUERY_LENGTH,
+  MAX_ORGANIZATION_QUERY_TOKENS,
+  MIN_ORGANIZATION_QUERY_LENGTH,
+  organizationQueryTokens,
+} from "./registry-organization-query-text.ts";
 
 export const ORGANIZATION_QUERY_VERSION = "b2b-organization-name-query-v1" as const;
 export const ORGANIZATION_QUERY_DIGEST_DOMAIN = "b2b.organization.name-query";
 
-/**
- * Bounds. A query is a company name a human typed, not a document: the length
- * cap is the index's own name cap, and the token cap keeps the per-row match a
- * fixed small amount of work no matter what arrives.
- */
-export const MAX_ORGANIZATION_QUERY_LENGTH = 120;
-export const MAX_ORGANIZATION_QUERY_TOKENS = 12;
-export const MIN_ORGANIZATION_QUERY_LENGTH = 2;
+export {
+  MAX_ORGANIZATION_QUERY_LENGTH,
+  MAX_ORGANIZATION_QUERY_TOKENS,
+  MIN_ORGANIZATION_QUERY_LENGTH,
+  organizationQueryComparison,
+} from "./registry-organization-query-text.ts";
 
 /** The longest candidate name this contract will read. The index's own bound. */
 export const MAX_ORGANIZATION_NAME_LENGTH = 200;
@@ -81,29 +88,6 @@ export type OrganizationQueryResult =
   | { readonly ok: true; readonly query: NormalizedOrganizationQuery }
   | { readonly ok: false; readonly refusal: OrganizationQueryRefusal };
 
-/**
- * Fold a name or a query to its comparison tokens.
- *
- * Case and diacritics are folded, and anything that is not a letter or a digit
- * becomes a token boundary. That is what makes "ACME, Inc." and "acme inc"
- * compare equal while keeping the fold explainable: no character is deleted in a
- * way that could join two words into one, because every non-alphanumeric run
- * separates rather than disappears.
- */
-function comparisonTokens(text: string, maxTokens: number): string[] {
-  const folded = text
-    .normalize("NFKD")
-    // Combining marks, so "Ã…" and "A" compare equal.
-    .replace(/[̀-ͯ]/g, "")
-    .toLowerCase();
-  const tokens: string[] = [];
-  for (const token of folded.split(/[^a-z0-9]+/)) {
-    if (token === "") continue;
-    if (tokens.length >= maxTokens) break;
-    tokens.push(token);
-  }
-  return tokens;
-}
 
 /**
  * Normalize a partner's company-name query, or refuse it with a reason.
@@ -132,7 +116,7 @@ export function normalizeOrganizationQuery(value: unknown): OrganizationQueryRes
   if (text.length < MIN_ORGANIZATION_QUERY_LENGTH) {
     return { ok: false, refusal: "QUERY_TOO_SHORT" };
   }
-  const allTokens = comparisonTokens(text, MAX_ORGANIZATION_QUERY_TOKENS + 1);
+  const allTokens = organizationQueryTokens(text, MAX_ORGANIZATION_QUERY_TOKENS + 1);
   if (allTokens.length === 0) return { ok: false, refusal: "QUERY_NO_USABLE_TOKEN" };
   if (allTokens.length > MAX_ORGANIZATION_QUERY_TOKENS) {
     return { ok: false, refusal: "QUERY_TOO_MANY_TOKENS" };
@@ -171,7 +155,7 @@ export function organizationQueryMatches(
   }
   const name = comparableText(candidateName, MAX_ORGANIZATION_NAME_LENGTH);
   if (name === null) return false;
-  const nameTokens = comparisonTokens(name, MAX_ORGANIZATION_NAME_TOKENS);
+  const nameTokens = organizationQueryTokens(name, MAX_ORGANIZATION_NAME_TOKENS);
   if (nameTokens.length === 0) return false;
   for (const token of query.tokens) {
     let found = false;
