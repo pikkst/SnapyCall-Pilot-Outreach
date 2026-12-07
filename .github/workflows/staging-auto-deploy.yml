@@ -12,6 +12,7 @@ on:
         required: true
         type: boolean
         default: true
+  pull_request:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
