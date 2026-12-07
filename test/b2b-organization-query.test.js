@@ -205,6 +205,17 @@ test("AI99 b2b query: the browser's comparison fold agrees with the server's can
     const accepted = [
       "Fixture Holdings",
       "  Fixture   Holdings  ",
+      // The exact case an earlier version of the comparison got wrong. The
+      // minimum length is a bound on the TEXT, and a canonical form can be
+      // SHORTER than its text, so bounding the canonical refused queries the
+      // server accepts -- and a retry of one minted a new idempotency key and
+      // could open a duplicate campaign.
+      "a-",
+      "a.",
+      "-a-",
+      "x-",
+      "ab",
+      "3M.",
       "FIXTURE HOLDINGS",
       "Fixture, Holdings.",
       "ACME, Inc.",
@@ -226,10 +237,13 @@ test("AI99 b2b query: the browser's comparison fold agrees with the server's can
       const normalized = normalizeOrganizationQuery(value);
       assert.equal(normalized.ok, true, value);
       assert.equal(organizationQueryComparison(value), normalized.query.canonical, value);
-      // Equal canonical forms mean an equal digest, which is what the server
-      // actually compares a reused key against.
+      // The property the run path depends on: re-normalizing the STORED TEXT
+      // reproduces the same digest, so a campaign resumed later still describes
+      // the query it was created with. Note the canonical form is deliberately
+      // not re-normalized here — it is a comparison form, not a query, and
+      // "a-" legitimately folds to "a", which is itself too short to be one.
       assert.equal(
-        normalizeOrganizationQuery(normalized.query.canonical).query.queryDigest,
+        normalizeOrganizationQuery(normalized.query.text).query.queryDigest,
         normalized.query.queryDigest, value);
     }
 

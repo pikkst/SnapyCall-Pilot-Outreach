@@ -122,12 +122,20 @@ export interface B2bSubmission {
   readonly reused: boolean;
 }
 
+export const MAX_B2B_PENDING_SUBMISSIONS: number;
+export const B2B_NO_PENDING_SUBMISSIONS: readonly B2bPendingSubmission[];
+
 export function b2bQueryComparison(query: unknown): string | null;
 export function b2bSubmissionKey(
-  pending: B2bPendingSubmission | null,
+  pending: readonly B2bPendingSubmission[] | null | undefined,
   query: unknown,
   mintKey: () => string,
 ): B2bSubmission;
-export function b2bPendingSubmission(
+export function b2bRememberSubmission(
+  pending: readonly B2bPendingSubmission[] | null | undefined,
   submission: B2bSubmission | null | undefined,
-): B2bPendingSubmission | null;
+): readonly B2bPendingSubmission[];
+export function b2bForgetSubmission(
+  pending: readonly B2bPendingSubmission[] | null | undefined,
+  submission: B2bSubmission | null | undefined,
+): readonly B2bPendingSubmission[];

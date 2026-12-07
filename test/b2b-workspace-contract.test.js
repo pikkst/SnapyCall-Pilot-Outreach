@@ -9,6 +9,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   B2B_FUNNEL_ROWS,
+  B2B_NO_PENDING_SUBMISSIONS,
+  MAX_B2B_PENDING_SUBMISSIONS,
   B2B_SECTIONS,
   B2B_SECTION_IDS,
   B2B_VIEW_STATES,
@@ -17,9 +19,10 @@ import {
   b2bFailureText,
   b2bField,
   b2bFieldStatusText,
+  b2bForgetSubmission,
   b2bFunnelRows,
-  b2bPendingSubmission,
   b2bQueryComparison,
+  b2bRememberSubmission,
   b2bRetryAvailable,
   b2bSubmissionKey,
   b2bSection,
@@ -228,31 +231,39 @@ test("AI99 b2b view: an unmeasured funnel stage is unknown and never zero", () =
 });
 
 test("AI99 b2b view: a pending key belongs to one query and only that query", () => {
-  // The eight invariants the correction has to hold, as plain propositions. The
-  // same lifecycle is driven against the real campaign backend in
+  // The eight invariants the correction has to hold, as plain propositions,
+  // threaded through ONE pending value the way the component's ref is. The same
+  // lifecycle is driven against the real campaign backend in
   // b2b-workspace-submission.test.js; these are the rules it relies on.
   let issued = 0;
   const mint = () => "key-" + ++issued;
+  let pending = B2B_NO_PENDING_SUBMISSIONS;
+  const submit = query => {
+    const submission = b2bSubmissionKey(pending, query, mint);
+    pending = b2bRememberSubmission(pending, submission);
+    return submission;
+  };
 
   // 1. A first submission mints a key.
-  const first = b2bSubmissionKey(null, "Fixture Holdings", mint);
-  assert.equal(first.key, "key-1");
-  assert.equal(first.reused, false);
-  assert.equal(first.comparison, "fixture holdings");
-  const pending = b2bPendingSubmission(first);
-  assert.deepEqual(pending, { key: "key-1", comparison: "fixture holdings" });
+  const first = submit("Fixture Holdings");
+  assert.deepEqual(first, { key: "key-1", comparison: "fixture holdings", reused: false });
 
   // 2. The same logical query reuses it, and mints nothing.
-  assert.deepEqual(b2bSubmissionKey(pending, "Fixture Holdings", mint),
+  assert.deepEqual(submit("Fixture Holdings"),
     { key: "key-1", comparison: "fixture holdings", reused: true });
   assert.equal(issued, 1);
 
-  // 3 and 4. A different query does not reuse it, and gets its own.
-  const second = b2bSubmissionKey(pending, "Other Industries", mint);
+  // 3, 4 and 5. A different query gets its own, different key.
+  const second = submit("Other Industries");
   assert.equal(second.reused, false);
-  // 5. The two keys differ.
   assert.equal(second.key, "key-2");
   assert.notEqual(second.key, first.key);
+
+  // The one a single slot got wrong: returning to the earlier query must reuse
+  // the key it already has, not mint a third and duplicate its campaign.
+  assert.deepEqual(submit("Fixture Holdings"),
+    { key: "key-1", comparison: "fixture holdings", reused: true });
+  assert.equal(issued, 2);
 
   // 6. Logical equality, not string equality, decides: a retyped name is the
   // same search and must not open a second campaign.
@@ -266,14 +277,37 @@ test("AI99 b2b view: a pending key belongs to one query and only that query", ()
     assert.equal(b2bSubmissionKey(pending, different, mint).reused, false, different);
   }
 
-  // 7. Nothing is remembered for a query with no comparison identity, so a
-  // refused submission cannot leave a key bound to something uncomparable.
-  assert.equal(b2bPendingSubmission(b2bSubmissionKey(null, "!!!", mint)), null);
-  assert.equal(b2bPendingSubmission(null), null);
-  assert.equal(b2bPendingSubmission(undefined), null);
+  // 7. Success forgets that query's key, and ONLY that query's: another
+  // unresolved search still needs its own key to make its retry idempotent.
+  pending = b2bForgetSubmission(pending, first);
+  assert.deepEqual([...pending], [{ key: "key-2", comparison: "other industries" }]);
+  assert.equal(b2bSubmissionKey(pending, "Fixture Holdings", mint).reused, false);
+  assert.equal(b2bSubmissionKey(pending, "Other Industries", mint).reused, true);
 
-  // 8. The comparison is the server's own fold, not a second one.
+  // 8. The set is bounded, newest first, and forgets the oldest rather than
+  // growing without limit.
+  let bounded = B2B_NO_PENDING_SUBMISSIONS;
+  for (let index = 0; index <= MAX_B2B_PENDING_SUBMISSIONS; index += 1) {
+    bounded = b2bRememberSubmission(bounded,
+      b2bSubmissionKey(bounded, "Fixture Number " + index, mint));
+  }
+  assert.equal(bounded.length, MAX_B2B_PENDING_SUBMISSIONS);
+  assert.equal(bounded[0].comparison,
+    "fixture number " + MAX_B2B_PENDING_SUBMISSIONS);
+  assert.equal(bounded.some(entry => entry.comparison === "fixture number 0"), false);
+
+  // Nothing is remembered for a query with no comparison identity, so a refused
+  // submission cannot leave a key bound to something uncomparable.
+  const unusable = b2bSubmissionKey(null, "!!!", mint);
+  assert.equal(unusable.comparison, null);
+  assert.deepEqual([...b2bRememberSubmission(null, unusable)], []);
+
+  // The comparison is the server's own normalization, not a second one. "a-"
+  // is accepted by the server with canonical "a", so it must compare, which an
+  // earlier version of this contract got wrong.
   assert.equal(b2bQueryComparison("  ACME,  Inc. "), "acme inc");
+  assert.equal(b2bQueryComparison("a-"), "a");
+  assert.equal(b2bQueryComparison("a"), null);
   assert.equal(b2bQueryComparison(""), null);
   assert.equal(b2bQueryComparison(null), null);
   assert.equal(b2bQueryComparison(42), null);

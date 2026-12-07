@@ -25,13 +25,15 @@
 //     discarded rather than rendered under the new workspace's heading.
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  B2B_NO_PENDING_SUBMISSIONS,
   B2B_SECTIONS,
   b2bAddressLine,
   b2bCampaignSummary,
   b2bFailureText,
   b2bField,
+  b2bForgetSubmission,
   b2bFunnelRows,
-  b2bPendingSubmission,
+  b2bRememberSubmission,
   b2bRetryAvailable,
   b2bSubmissionKey,
   b2bViewState,
@@ -242,11 +244,13 @@ export function B2bWorkspace({ api, workspaceId }: {
   // arrives after the partner switched workspaces is discarded instead of being
   // rendered under the new workspace's heading.
   const activeWorkspace = useRef(workspaceId);
-  // A key kept across a failed submission, together with the logical query it
-  // is bound to. The server binds a key to the query it first saw, so reusing
-  // one for a different query is a 409 the partner can neither understand nor
-  // clear. `src/b2b-workspace.js` decides when it may be reused.
-  const pendingKey = useRef<B2bPendingSubmission | null>(null);
+  // Keys kept across failed submissions, each bound to the logical query it was
+  // issued for. The server binds a key to the query it first saw, so reusing one
+  // for a different query is a 409 the partner can neither understand nor clear.
+  // A bounded set rather than one slot, so a partner who tries A, then B, then
+  // returns to A reuses A's key instead of opening a duplicate campaign for it.
+  // `src/b2b-workspace.js` decides what may be reused and what is forgotten.
+  const pendingKeys = useRef<readonly B2bPendingSubmission[]>(B2B_NO_PENDING_SUBMISSIONS);
 
   useEffect(() => {
     activeWorkspace.current = workspaceId;
@@ -260,7 +264,7 @@ export function B2bWorkspace({ api, workspaceId }: {
     setDetailState("idle");
     setError(null);
     setNotice(null);
-    pendingKey.current = null;
+    pendingKeys.current = B2B_NO_PENDING_SUBMISSIONS;
   }, [workspaceId]);
 
   const scoped = useCallback((path: string) =>
@@ -331,11 +335,11 @@ export function B2bWorkspace({ api, workspaceId }: {
     // repeated POST resolves to the same campaign instead of starting a second
     // search against the source; editing the search box to something else gets
     // a new one, because the old key belongs to the old query.
-    const submission = b2bSubmissionKey(pendingKey.current, query, newIdempotencyKey);
+    const submission = b2bSubmissionKey(pendingKeys.current, query, newIdempotencyKey);
     const idempotencyKey = submission.key;
     // Remembered BEFORE the request, so a failure that never returns a response
     // still leaves the key bound to the query it was actually sent with.
-    pendingKey.current = b2bPendingSubmission(submission);
+    pendingKeys.current = b2bRememberSubmission(pendingKeys.current, submission);
     try {
       const data = await api<CampaignDetail & { created: boolean }>(
         scoped("/b2b/campaigns"), {
@@ -347,7 +351,7 @@ export function B2bWorkspace({ api, workspaceId }: {
       setDetailState("ready");
       setSection("results");
       setNotice(data.created ? "Search finished." : "This search had already been run.");
-      pendingKey.current = null;
+      pendingKeys.current = b2bForgetSubmission(pendingKeys.current, submission);
       setCampaignsState("idle");
       setOverviewState("idle");
     } catch (failure) {

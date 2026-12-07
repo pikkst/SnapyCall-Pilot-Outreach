@@ -65,19 +65,11 @@ export function canonicalDigest(domain: string, parts: readonly CanonicalPart[])
     .digest("hex");
 }
 
-/**
- * Normalize free text for comparison and canonicalization: NFKC, collapsed
- * whitespace, trimmed. Returns null when the input cannot be used, so callers
- * must decide explicitly rather than silently canonicalizing an empty string.
- */
-export function comparableText(value: unknown, maxLength = 400): string | null {
-  if (typeof value !== "string") return null;
-  const text = value.normalize("NFKC").replace(/\s+/g, " ").trim();
-  if (!text || text.length > maxLength ||
-      // Control characters and markup indicate the value was never plain text.
-      /[\u0000-\u001f\u007f-\u009f<>]/.test(text)) return null;
-  return text;
-}
+// The text fold itself now lives in a module with no digest and so no
+// node:crypto, because the browser needs the same definition of "comparable
+// text" and cannot import this one. Re-exported here so every existing caller
+// keeps its import unchanged.
+export { comparableText } from "./registry-text.ts";
 
 /** A lowercase, accent-folded comparison key. Never an identity key on its own. */
 export function comparisonKey(value: string): string {

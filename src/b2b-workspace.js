@@ -242,7 +242,7 @@ export function b2bFunnelRows(funnel) {
 }
 
 // ---------------------------------------------------------------------------
-// The pending idempotency key, and the query it identifies.
+// Pending idempotency keys, and the queries they identify.
 //
 // WHY A KEY IS REMEMBERED AT ALL. A submission that fails may have reached the
 // server: a campaign may exist even though the partner saw an error. Retrying
@@ -250,58 +250,109 @@ export function b2bFunnelRows(funnel) {
 // cannot start a second bounded run against the source. That is the whole
 // reason the browser holds a key across a failure.
 //
-// WHY IT IS BOUND TO A QUERY. The server binds a key to the query digest it
+// WHY A MAP AND NOT ONE SLOT. The server binds a key to the query digest it
 // first saw, and refuses the pair with `B2B_IDEMPOTENCY_CONFLICT` if the key
-// comes back carrying a different query. So a key is only reusable for the
-// query it was issued for. Keeping it after the partner edits the search box
-// turns the next, entirely legitimate search into a 409 the partner can neither
-// understand nor clear. The fix is to remember WHICH query the key identifies
-// and reuse it only for that one.
+// comes back carrying a different query. So a key is only reusable for the query
+// it was issued for. One slot was not enough to express that: a partner who
+// tried query A, then B, then went back to A would find A's key overwritten by
+// B's, mint a third key for A and open a DUPLICATE campaign for a search that
+// already had one. Real partners do exactly that — a failed search, a different
+// phrasing, then back to the first.
 //
-// Comparison uses the server's own fold, imported rather than reimplemented, so
-// "the same query" cannot come to mean two different things.
+// So the workspace remembers a small, bounded set of (query, key) pairs and
+// reuses the key belonging to whichever query is submitted. It is bounded
+// because it is a convenience, not a ledger: beyond
+// `MAX_B2B_PENDING_SUBMISSIONS` the oldest unresolved search is forgotten, and
+// forgetting one costs at most one extra campaign for a search nobody has
+// returned to in eight attempts.
+//
+// Comparison uses the server's own normalization, imported rather than
+// reimplemented, so "the same query" cannot come to mean two different things.
+// The set is per-component and the component is keyed by workspace and clears
+// it on a workspace change, so no key can ever cross a tenant boundary.
+
+/**
+ * How many unresolved submissions a workspace remembers at once. Small on
+ * purpose: this is a correctness aid for a partner retrying a handful of
+ * searches, not a cache.
+ */
+export const MAX_B2B_PENDING_SUBMISSIONS = 8;
+
+/** Nothing pending. A shared frozen value, so a reset cannot alias live state. */
+export const B2B_NO_PENDING_SUBMISSIONS = Object.freeze([]);
 
 /**
  * The comparison identity of a raw query string, or `null` if it has none.
- * Re-exported so the component and its tests never reach past this module.
+ * The server's own canonical form, read off the server's own normalization.
  */
 export const b2bQueryComparison = organizationQueryComparison;
+
+/** Only a well-formed (query, key) pair is ever trusted. */
+function usablePending(entry) {
+  return Boolean(entry) && typeof entry === "object" &&
+    typeof entry.key === "string" && entry.key.length > 0 &&
+    typeof entry.comparison === "string" && entry.comparison.length > 0;
+}
+
+function pendingList(pending) {
+  return Array.isArray(pending) ? pending.filter(usablePending) : [];
+}
 
 /**
  * Which idempotency key a submission of `query` must use.
  *
- * `pending` is what a previous submission left behind, or `null`. `mintKey` is
- * called only when a new key is actually needed, so a reused submission does
- * not consume one.
+ * `mintKey` is called only when no remembered key belongs to this query, so a
+ * resubmission does not consume one.
  *
- * A query with no comparison identity — empty, punctuation only, or past the
- * contract's bounds — never reuses and is never reusable. The server refuses
+ * A query with no comparison identity — empty, punctuation only, or outside the
+ * contract's bounds — never reuses and is never remembered. The server refuses
  * such a query without creating a campaign, so a fresh key cannot duplicate
  * anything, and reusing one across two queries we cannot even compare would be
  * guessing.
  */
 export function b2bSubmissionKey(pending, query, mintKey) {
   const comparison = b2bQueryComparison(query);
-  const reusable = comparison !== null && pending !== null &&
-    typeof pending === "object" && typeof pending.key === "string" &&
-    pending.comparison === comparison;
+  const remembered = comparison === null ? undefined
+    : pendingList(pending).find(entry => entry.comparison === comparison);
   return Object.freeze({
-    key: reusable ? pending.key : mintKey(),
+    key: remembered ? remembered.key : mintKey(),
     comparison,
-    reused: reusable,
+    reused: Boolean(remembered),
   });
 }
 
 /**
- * What to remember while a submission is in flight or after it failed.
+ * Remember a submission while it is in flight, newest first.
  *
- * Recorded BEFORE the request goes out, so a failure mid-flight — including one
- * where the response never arrives — still leaves the key bound to the query it
- * was sent with. A submission whose query has no comparison identity is not
- * remembered at all: there would be nothing to compare it to later.
+ * Called BEFORE the request goes out, so a failure mid-flight — including one
+ * whose response never arrives — still leaves the key bound to the query it was
+ * sent with. A submission whose query has no comparison identity is not
+ * remembered: there would be nothing to compare it to later.
  */
-export function b2bPendingSubmission(submission) {
-  if (!submission || typeof submission !== "object") return null;
-  if (typeof submission.key !== "string" || submission.comparison === null) return null;
-  return Object.freeze({ key: submission.key, comparison: submission.comparison });
+export function b2bRememberSubmission(pending, submission) {
+  const existing = pendingList(pending);
+  if (!submission || typeof submission !== "object" ||
+      typeof submission.key !== "string" || submission.comparison === null ||
+      typeof submission.comparison !== "string") {
+    return Object.freeze(existing);
+  }
+  const entry = Object.freeze({ key: submission.key, comparison: submission.comparison });
+  // Re-inserted at the front rather than left in place, so the set forgets the
+  // searches a partner has stopped returning to and not the one they are on.
+  const rest = existing.filter(other => other.comparison !== entry.comparison);
+  return Object.freeze([entry, ...rest].slice(0, MAX_B2B_PENDING_SUBMISSIONS));
+}
+
+/**
+ * Forget one submission, because it resolved.
+ *
+ * Only that query's entry: another query's unresolved search is still
+ * unresolved, and its key is still the one that would make its retry idempotent.
+ */
+export function b2bForgetSubmission(pending, submission) {
+  const existing = pendingList(pending);
+  const comparison = submission && typeof submission === "object"
+    ? submission.comparison : null;
+  if (typeof comparison !== "string") return Object.freeze(existing);
+  return Object.freeze(existing.filter(entry => entry.comparison !== comparison));
 }

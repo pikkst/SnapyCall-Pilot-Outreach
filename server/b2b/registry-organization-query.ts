@@ -34,14 +34,15 @@
 //
 // This module performs no I/O and holds no state.
 import { canonicalDigest, comparableText } from "./registry-canonical.ts";
-// The fold itself lives in a crypto-free sibling, because the browser needs the
-// same definition of "the same query" and cannot import a module that digests.
-// This module is still the only place that says what a normalized query IS.
+// The whole normalization — every bound, every refusal and the canonical form —
+// lives in a crypto-free sibling, because the browser needs the same definition
+// of "the same query" and cannot import a module that digests. This module adds
+// the digest and the candidate-name matching on top of it, and nothing else
+// decides what a query means.
 import {
-  MAX_ORGANIZATION_QUERY_LENGTH,
-  MAX_ORGANIZATION_QUERY_TOKENS,
-  MIN_ORGANIZATION_QUERY_LENGTH,
+  normalizeOrganizationQueryText,
   organizationQueryTokens,
+  type OrganizationQueryRefusal,
 } from "./registry-organization-query-text.ts";
 
 export const ORGANIZATION_QUERY_VERSION = "b2b-organization-name-query-v1" as const;
@@ -51,27 +52,15 @@ export {
   MAX_ORGANIZATION_QUERY_LENGTH,
   MAX_ORGANIZATION_QUERY_TOKENS,
   MIN_ORGANIZATION_QUERY_LENGTH,
+  ORGANIZATION_QUERY_REFUSALS,
   organizationQueryComparison,
+  type OrganizationQueryRefusal,
 } from "./registry-organization-query-text.ts";
 
 /** The longest candidate name this contract will read. The index's own bound. */
 export const MAX_ORGANIZATION_NAME_LENGTH = 200;
 /** Tokens read from one candidate name. Beyond this a name is not matched further. */
 export const MAX_ORGANIZATION_NAME_TOKENS = 32;
-
-/**
- * Why a query string was refused. Bounded and allowlisted, so a refusal can be
- * counted and returned without echoing what the partner typed.
- */
-export const ORGANIZATION_QUERY_REFUSALS = Object.freeze([
-  "QUERY_NOT_TEXT",
-  "QUERY_TOO_SHORT",
-  "QUERY_TOO_LONG",
-  "QUERY_NO_USABLE_TOKEN",
-  "QUERY_TOO_MANY_TOKENS",
-] as const);
-
-export type OrganizationQueryRefusal = (typeof ORGANIZATION_QUERY_REFUSALS)[number];
 
 export interface NormalizedOrganizationQuery {
   readonly queryVersion: typeof ORGANIZATION_QUERY_VERSION;
@@ -90,39 +79,19 @@ export type OrganizationQueryResult =
 
 
 /**
- * Normalize a partner's company-name query, or refuse it with a reason.
+ * Normalize a partner's company-name query, or refuse it with a reason, and
+ * identify the result with a digest.
  *
- * Refusal is a first-class outcome rather than an exception: the caller is an
- * HTTP route answering a person, and "that query has no letters or digits in it"
- * is information, not a server error.
+ * Every bound and every refusal belongs to `normalizeOrganizationQueryText`.
+ * This adds the digest, which is the only step that needs crypto and therefore
+ * the only reason the browser cannot call this function directly. Because the
+ * browser reads its comparison form out of the SAME normalization, the two
+ * sides cannot disagree about what one query is.
  */
 export function normalizeOrganizationQuery(value: unknown): OrganizationQueryResult {
-  if (typeof value !== "string") return { ok: false, refusal: "QUERY_NOT_TEXT" };
-  if (value.length > MAX_ORGANIZATION_QUERY_LENGTH * 4) {
-    // Bounded before normalization, which is the only step whose cost grows
-    // with the input, so an oversized string is refused without being folded.
-    return { ok: false, refusal: "QUERY_TOO_LONG" };
-  }
-  const text = comparableText(value, MAX_ORGANIZATION_QUERY_LENGTH);
-  if (text === null) {
-    // `comparableText` refuses control characters, markup and over-length text
-    // alike. Distinguish the one case a partner can act on from the rest.
-    const collapsed = typeof value === "string" ? value.trim() : "";
-    if (collapsed.length > MAX_ORGANIZATION_QUERY_LENGTH) {
-      return { ok: false, refusal: "QUERY_TOO_LONG" };
-    }
-    return { ok: false, refusal: "QUERY_NOT_TEXT" };
-  }
-  if (text.length < MIN_ORGANIZATION_QUERY_LENGTH) {
-    return { ok: false, refusal: "QUERY_TOO_SHORT" };
-  }
-  const allTokens = organizationQueryTokens(text, MAX_ORGANIZATION_QUERY_TOKENS + 1);
-  if (allTokens.length === 0) return { ok: false, refusal: "QUERY_NO_USABLE_TOKEN" };
-  if (allTokens.length > MAX_ORGANIZATION_QUERY_TOKENS) {
-    return { ok: false, refusal: "QUERY_TOO_MANY_TOKENS" };
-  }
-  const tokens = Object.freeze([...allTokens]);
-  const canonical = tokens.join(" ");
+  const folded = normalizeOrganizationQueryText(value);
+  if (!folded.ok) return folded;
+  const { text, canonical, tokens } = folded.query;
   return {
     ok: true,
     query: Object.freeze({

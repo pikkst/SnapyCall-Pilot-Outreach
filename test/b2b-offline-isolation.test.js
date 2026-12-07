@@ -69,6 +69,10 @@ test("AI99 #3a offline: the layer is a known, closed set of modules", () => {
     // already holds. The transport that fetches one lives outside this layer,
     // so the scans above keep their meaning.
     "registry-sec-edgar.ts",
+    // The free-text fold alone, with no digest and so no node:crypto, which is
+    // what lets the browser import the same definition of "comparable text".
+    // registry-canonical.ts re-exports it, so every existing caller is unchanged.
+    "registry-text.ts",
     "registry-us-state-catalogue.ts",
   ]);
   assert.ok(names.length > 0);
@@ -140,7 +144,7 @@ test("AI99 #3a offline: importing every module performs no observable work", asy
   for (const { name } of b2bModules()) {
     modules.push(await import(`../server/b2b/${name}`));
   }
-  assert.equal(modules.length, 25);
+  assert.equal(modules.length, 26);
   for (const module of modules) {
     assert.equal(typeof module, "object");
   }
