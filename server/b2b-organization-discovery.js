@@ -98,6 +98,11 @@ function emptyFunnel() {
   return {
     candidatesOffered: 0,
     candidatesSkippedByIndex: 0,
+    // Index rows that were perfectly usable and simply did not match the
+    // caller's query. Kept apart from `candidatesSkippedByIndex`, which means
+    // the row itself was unreadable: a narrow search must not be reportable as
+    // a degraded index.
+    candidatesFilteredByQuery: 0,
     candidatesConsidered: 0,
     recordsRequested: 0,
     recordsRetrieved: 0,
@@ -132,10 +137,15 @@ const countReason = (counts, code) => {
  */
 export function organizationRunDigest({
   workspaceId, ownerId, approvalId, registerCode, capabilityVersion, candidateKeys,
+  // The narrowing that chose those candidates, where there was one. Part of the
+  // run's identity because two runs over the same index that asked different
+  // questions are not the same run, even when the index was identical.
+  queryDigest = null,
 }) {
   return canonicalDigest(ORGANIZATION_RUN_DIGEST_DOMAIN, [
     ORGANIZATION_DISCOVERY_VERSION,
     workspaceId, ownerId, approvalId, registerCode, capabilityVersion,
+    typeof queryDigest === "string" ? queryDigest : null,
     contentDigest([...candidateKeys].join("\u0000")),
   ]);
 }
@@ -147,13 +157,14 @@ export function organizationRunDigest({
  * provider-sourced candidate list would arrive through.
  */
 export async function fetchSecEdgarCandidates(run, limit, options = {}) {
+  const { selects = null, ...transport } = options;
   const response = await fetchRegistryJson(run, {
     host: SEC_EDGAR_INDEX_HOST,
     path: SEC_EDGAR_INDEX_PATH,
     maxBytes: MAX_SEC_EDGAR_INDEX_BYTES,
-    ...options,
+    ...transport,
   });
-  return parseSecEdgarCandidateIndex(response.payload, limit);
+  return parseSecEdgarCandidateIndex(response.payload, limit, { selects });
 }
 
 /**
@@ -215,6 +226,13 @@ export async function discoverOrganizations({
   capability,
   maxOrganizations = MAX_PILOT_ORGANIZATIONS,
   candidates = null,
+  // An optional narrowing predicate over the index row's own published name.
+  // It selects which of the issuer's candidates a run retrieves and can do
+  // nothing else: it cannot add a candidate, cannot alter one, and is applied
+  // only to the index read. A caller-supplied `candidates` list is NOT filtered
+  // by it, because that list did not come from the index and the caller has
+  // already decided what it contains.
+  selectsCandidate = null,
   transportOptions = {},
 }) {
   // THE LEASE IS RESOLVED FIRST — before the context is validated, before the
@@ -341,12 +359,17 @@ export async function discoverOrganizations({
     const transportDependencies = { ...transportOptions };
     delete transportDependencies.signal;
     const transport = { ...transportDependencies, signal: ctx.signal };
+    // The predicate is deliberately NOT spread from `transportOptions`: the
+    // dependency seam injects a clock and a socket, and a caller must not be
+    // able to smuggle candidate selection in through it.
+    const selects = typeof selectsCandidate === "function" ? selectsCandidate : null;
     let candidateList = candidates;
     if (candidateList === null) {
       try {
-        const index = await fetchSecEdgarCandidates(run, ceiling, transport);
+        const index = await fetchSecEdgarCandidates(run, ceiling, { ...transport, selects });
         candidateList = index.candidates;
         funnel.candidatesSkippedByIndex = index.skipped;
+        funnel.candidatesFilteredByQuery = index.filtered;
       } catch (error) {
         const failure = error instanceof RegistryTransportError
           ? error.failure : null;

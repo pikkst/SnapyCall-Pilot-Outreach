@@ -54,6 +54,10 @@ test("AI99 #3a offline: the layer is a known, closed set of modules", () => {
     "registry-jurisdiction.ts",
     "registry-observation.ts",
     "registry-organization-qualification.ts",
+    // AI99 B2B workspace. The company-name query contract: what a partner typed
+    // decides which index rows a bounded run retrieves, so it is a contract,
+    // and it is pure because it only ever reads a string it is handed.
+    "registry-organization-query.ts",
     "registry-parse-ee-open-data.ts",
     "registry-person-role.ts",
     "registry-record.ts",
@@ -132,7 +136,7 @@ test("AI99 #3a offline: importing every module performs no observable work", asy
   for (const { name } of b2bModules()) {
     modules.push(await import(`../server/b2b/${name}`));
   }
-  assert.equal(modules.length, 23);
+  assert.equal(modules.length, 24);
   for (const module of modules) {
     assert.equal(typeof module, "object");
   }

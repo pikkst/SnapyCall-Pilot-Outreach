@@ -8,6 +8,9 @@ import { runApprovedCampaignBatch, ResearchPacingWait } from "../src/campaign-ba
 import { campaignStageTimeline } from "../src/campaign-stage-timeline.js";
 import { describeCampaignBudget } from "../src/campaign-budget-status.js";
 import { singleAuthorizedWorkspaceId } from "../src/partner-workspace-navigation.js";
+// AI99 B2B workspace: one additional screen rendered into this same content
+// area. It brings no second sidebar and no second application shell.
+import { B2bWorkspace } from "./b2b-workspace.js";
 
 type CampaignSummary = { id: string; query: string; targetCount: number; status: string; plannedTasks: number; uniqueSourcedCandidates: number; createdAt: string; providerCallsAuthorized: false };
 type CampaignProgress = {
@@ -123,7 +126,9 @@ type CampaignRunApprovalState = {
     worstCasePerCallCents: number; priceVersion: string };
   sendingEnabled: false;
 };
-type PartnerTab = "dashboard" | "candidates" | "discovery" | "drafts" | "profile" | "settings";
+// AI99: `b2b` is ONE new tab in the existing union. The B2C tabs, their order
+// and their workflows are unchanged.
+type PartnerTab = "dashboard" | "candidates" | "discovery" | "drafts" | "b2b" | "profile" | "settings";
 type PartnerSession = { authenticated: boolean; conflict?: boolean; userId?: string; displayName?: string | null; partners?: Array<{ id: string; name: string; role: string }> };
 type GoogleConnection = { partnerId: string; scope: string; updatedAt: string };
 type PartnerInvitation = { id: string; workspaceId: string; workspace: string;
@@ -2397,11 +2402,12 @@ function App() {
         <div className="brand">SNAPYCALL<span> / PILOT</span></div>
         <p className="sidebar-label">WORKSPACE</p>
         <nav aria-label="Workspace sections">
-          {(["dashboard", "discovery", "candidates", "drafts", "profile", "settings"] as const).map(item =>
+          {(["dashboard", "discovery", "candidates", "drafts", "b2b", "profile", "settings"] as const).map(item =>
             <button type="button" key={item} className={partnerTab === item ? "active" : ""}
               onClick={() => setPartnerTab(item)}>
               {item === "dashboard" ? "Dashboard" : item === "profile" ? "My profile" :
                 item === "settings" ? "AI settings" : item === "drafts" ? "Outreach drafts" :
+                item === "b2b" ? "B2B" :
                 item === "discovery" ? "Research" : "Candidates"}
             </button>)}
         </nav>
@@ -2415,6 +2421,7 @@ function App() {
         <header><div><span className="eyebrow">SNAPYCALL • PARTNER</span>
           <h1>{partnerTab === "dashboard" ? "Workspace dashboard" : partnerTab === "candidates" ? "Expert candidates" :
             partnerTab === "discovery" ? "Find experts" : partnerTab === "drafts" ? "Outreach drafts" :
+            partnerTab === "b2b" ? "B2B organizations" :
             partnerTab === "profile" ? "My profile" : "AI settings"}</h1>
           <p className="muted">Welcome{partnerSession.displayName ? ", " + partnerSession.displayName : ""}.
             Your access is limited to your authorized workspaces.</p>
@@ -2455,7 +2462,26 @@ function App() {
             </button>
           </form>}
         </section>}
-        {partnerTab !== "settings" && partnerTab !== "profile" && <section className="panel">
+        {/* AI99 B2B workspace. One tab, rendered into this same content area.
+            Keyed on the workspace so a switch remounts rather than carrying any
+            of the previous tenant's state across, which is the belt to the
+            component's own braces (it also discards responses whose workspace
+            no longer matches). */}
+        {partnerTab === "b2b" && (activeWorkspaceId
+          ? <B2bWorkspace key={activeWorkspaceId} api={api}
+              workspaceId={activeWorkspaceId}/>
+          : <section className="panel" aria-label="B2B organization workspace">
+            <h2>B2B organizations</h2>
+            <p className="muted">Choose the workspace to search in. Organization
+              discovery is scoped to one workspace, like every other data view
+              here.</p>
+            {(partnerSession.partners ?? []).map(p => <div key={p.id}>
+              <p><strong>{p.name}</strong> · {p.role}</p>
+              <button type="button" className="secondary" disabled={busy}
+                onClick={() => void viewWorkspace(p.id)}>Open workspace</button>
+            </div>)}
+          </section>)}
+        {partnerTab !== "settings" && partnerTab !== "profile" && partnerTab !== "b2b" && <section className="panel">
           <p className="muted">Candidate and draft data are workspace-scoped.
             You may manually save inspected AI-research candidates for further review.
             Contact verification, automated importing, AI drafting and sending

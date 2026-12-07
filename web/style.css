@@ -253,3 +253,97 @@ td button+button{margin-left:6px}
 .research-timer-running{color:#2446db;font-weight:500}
 .research-timer-note{font-size:11px;margin:8px 0 0}
 @media(max-width:680px){.research-timer-stages{grid-template-columns:1fr}.research-timer-total strong{font-size:18px}}
+
+
+/* AI99 B2B workspace. Reuses the existing panel, metric, table and status
+   vocabulary so the screen reads as the same application; the additions are the
+   section nav, the evidence field rows and the unavailable-field treatment. An
+   unanswered field is styled as text a reader must read, never as a blank. */
+.b2b-workspace{display:grid;gap:18px}
+.b2b-sections{display:grid;grid-auto-flow:column;gap:8px;overflow:auto;padding:4px;background:#eef2fa;border:1px solid #dce3f1;border-radius:12px}
+.b2b-sections button{background:#fff;color:#2c4773;border:1px solid #d9e2f4;border-radius:9px;padding:11px 14px;font-size:13px;white-space:nowrap;text-align:center}
+.b2b-sections button.active{background:#e8efff;color:#1d3c93;border-color:#3153c4;box-shadow:0 0 0 2px #e1e9ff}
+.b2b-sections button:focus-visible{outline:3px solid #5c7fe0;outline-offset:2px}
+.b2b-sections button:disabled{background:#f4f6fa;color:#8b98ac;border-style:dashed;opacity:1}
+.b2b-panel{background:#fff;border:1px solid #e1e8f2;border-radius:14px;padding:25px;box-shadow:0 2px 9px #0f294607}
+.b2b-panel h3{font-size:18px;margin:0 0 10px}
+.b2b-panel h4{font-size:15px;margin:22px 0 10px}
+.b2b-metrics{margin:18px 0 6px}
+.b2b-search{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:16px 0 8px}
+.b2b-search label{flex:1 1 320px;min-width:0}
+.b2b-search button{min-height:42px}
+.b2b-loading{display:flex;align-items:center;gap:11px;font-size:13px;color:#3f516b;margin:12px 0}
+.b2b-spinner{display:inline-block;flex:0 0 18px;width:18px;height:18px;border:2px solid #b8cbee;border-top-color:#2453de;border-radius:50%;animation:b2b-spin .9s linear infinite}
+@keyframes b2b-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.b2b-spinner{animation:none;border-style:dashed}}
+
+/* A status is a label, not a verdict in colour alone: the word is always
+   present, so the colour is reinforcement rather than the only signal. */
+.b2b-status{font-size:11px;font-weight:700;border-radius:20px;padding:4px 9px;white-space:nowrap;background:#eef2fa;color:#3f516b}
+.b2b-status-COMPLETED{background:#def4e7;color:#18663b}
+.b2b-status-PARTIAL{background:#fff0d4;color:#80551b}
+.b2b-status-RUNNING,.b2b-status-QUEUED{background:#e6edff;color:#2446db}
+.b2b-status-AMBIGUOUS{background:#fff0d4;color:#80551b}
+.b2b-status-FAILED{background:#ffebed;color:#a52c3b}
+
+.b2b-activity{list-style:none;padding:0;margin:12px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.b2b-activity li{border:1px solid #e0e8f2;background:#f9fbff;border-radius:10px;padding:14px;min-width:0;display:grid;gap:9px;align-content:start}
+.b2b-activity-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.b2b-activity-top strong{overflow-wrap:anywhere}
+.b2b-activity button{justify-self:start}
+
+.b2b-result-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:6px 0 14px;padding-bottom:14px;border-bottom:1px solid #edf0f6}
+.b2b-result-header strong{font-size:16px;overflow-wrap:anywhere}
+.b2b-result-header p{margin:6px 0 0;max-width:640px}
+
+.b2b-organizations{list-style:none;padding:0;margin:16px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.b2b-organization{border:1px solid #dce4f1;background:#fafcff;border-radius:12px;padding:16px;min-width:0}
+.b2b-organization-title{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px}
+.b2b-organization-title strong{font-size:15px;overflow-wrap:anywhere}
+
+/* The evidence field row. Both halves are always rendered: a label and either a
+   value or the stated reason there is none. */
+.b2b-field{display:grid;gap:3px;margin:9px 0;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.b2b-field-label{font-size:10px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#73829c}
+.b2b-field-value{color:#213047}
+.b2b-field-unavailable{color:#80551b;font-style:italic}
+.b2b-field a{overflow-wrap:anywhere}
+
+.b2b-unverified{font-size:11px;font-weight:700;color:#80551b;background:#fff0d4;border-radius:20px;padding:4px 8px}
+.b2b-warning{font-size:13px;line-height:1.55;margin:12px 0;padding:12px 14px;border:1px solid #efdcbc;border-left:4px solid #c7912b;border-radius:9px;background:#fffaf0;color:#6b4a14}
+.b2b-coverage{margin:20px 0 0;padding:16px;border:1px solid #d9e5f1;border-radius:12px;background:#f8fbff}
+.b2b-coverage h4{margin:0 0 8px}
+.b2b-coverage-facts{list-style:none;padding:0;margin:12px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.b2b-coverage-facts li{font-size:13px;background:#fff;border:1px solid #e3eaf5;border-radius:8px;padding:9px 11px;overflow-wrap:anywhere}
+.b2b-coverage-facts strong{display:block;font-size:10px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#73829c;margin-bottom:3px}
+.b2b-details{margin:14px 0;border:1px solid #d6dfec;border-radius:9px;padding:12px}
+.b2b-details summary{font-size:13px;font-weight:700;cursor:pointer}
+.b2b-details[open] summary{margin-bottom:10px}
+.b2b-details ul{padding-left:20px;margin:8px 0}
+.b2b-details li{font-size:12px;line-height:1.6;color:#4a5a73;overflow-wrap:anywhere}
+.b2b-details code{font-size:11px;overflow-wrap:anywhere}
+.b2b-funnel caption{text-align:left;font-size:12px;color:#6d7c94;padding-bottom:8px}
+.b2b-funnel th[scope=row]{text-transform:none;font-size:12px;color:#3f516b;letter-spacing:0;white-space:normal}
+.b2b-funnel td{font-variant-numeric:tabular-nums}
+.b2b-campaign-table td small{white-space:normal;max-width:280px}
+.b2b-footnote{margin:4px 0 0}
+
+@media(max-width:900px){
+  .b2b-activity,.b2b-organizations,.b2b-coverage-facts{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:680px){
+  .b2b-panel{padding:16px}
+  .b2b-sections{grid-auto-flow:row}
+  .b2b-sections button{width:100%}
+  .b2b-search{align-items:stretch}
+  .b2b-search button{width:100%}
+  /* Keep the campaign list readable without horizontal scrolling: the same
+     row-as-card treatment the invitation and candidate tables already use. */
+  .b2b-campaign-table,.b2b-campaign-table tbody,
+  .b2b-campaign-table tr,.b2b-campaign-table td{display:block;width:100%}
+  .b2b-campaign-table thead{position:absolute;clip:rect(0,0,0,0);width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;white-space:nowrap}
+  .b2b-campaign-table tr{margin:12px 0;padding:12px 14px;border:1px solid #d6dfec;border-radius:10px;background:#fff}
+  .b2b-campaign-table td{padding:7px 0;border:0;white-space:normal;overflow-wrap:anywhere}
+  .b2b-campaign-table td::before{content:attr(data-label);display:block;margin-bottom:3px;font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#73829c}
+  .b2b-campaign-table td small{max-width:100%}
+}

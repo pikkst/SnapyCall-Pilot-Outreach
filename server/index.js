@@ -82,6 +82,13 @@ import { googleOAuthConfig, createGoogleFlow, verifyGoogleFlow, exchangeGoogleCo
 import { googleDataConfig, googleGmailConfig, createGoogleDataFlow, verifyGoogleDataFlow,
   exchangeGoogleDataCode } from "./google-data-auth.js";
 import { requireWorkspaceMembership, lockActiveWorkspaceMembership } from "./workspace-access.js";
+// AI99 B2B workspace. A separate vertical with its own tables, its own source
+// and no person in it; it reuses this file's tenant authorization and nothing
+// of the B2C research contracts.
+import { B2bCampaignRequestError, b2bSourceCoverage, createOrFindB2bCampaign,
+  normalizeB2bCampaignRequest, publicB2bCampaign, publicB2bOrganization }
+  from "./b2b-organization-campaign.js";
+import { executeB2bCampaignRun } from "./b2b-organization-run.js";
 import { deliverPartnerInvitation, publicInvitationStatus,
   invitationEmailConfig, resetInvitationAttempt } from "./partner-invitations.js";
 
@@ -2624,6 +2631,268 @@ app.get("/api/drafts", candidateReadScope, safe(async (req, res) => {
   });
   res.json(drafts);
 }));
+
+// ---------------------------------------------------------------------------
+// AI99 B2B workspace — organization discovery.
+//
+// ONE new API surface for the B2B vertical, mounted beside the existing B2C
+// routes and sharing their tenant authorization exactly: `candidateReadScope`
+// resolves the partner's workspace, `requireOrigin` guards every write, and the
+// membership is re-locked inside the writing transaction. No B2C route,
+// contract or table is touched by any of this.
+//
+// WHY EXECUTION IS SYNCHRONOUS HERE, AND WHY THAT IS SAFE. One run is eight
+// bounded HTTP GETs to one public source at that source's documented rate, it
+// spends nothing, and the partner is waiting for the answer. A background
+// worker would add a queue, a poll endpoint and a second lease for no benefit
+// at this size. The bound is real rather than hoped for: the run carries a
+// deadline-bound AbortSignal, the campaign lease fences a stale attempt, and the
+// result is committed to the database — so a partner who closes the tab still
+// has the campaign and its organizations when they come back.
+//
+// WHAT THESE ROUTES CANNOT DO. There is no person, no mailbox, no email and no
+// send path in this surface, and `contactCollectionAuthorized` and
+// `sendingEnabled` are reported as false on every response that could be
+// mistaken for a contact list.
+const b2bEnabled = () => env.B2B_ORGANIZATION_DISCOVERY_ENABLED === "true";
+
+// A run reaches a third-party public source, so it gets its own abuse window
+// rather than sharing the B2C research budget. Two per minute is above what a
+// person searching can use and far below the source's documented rate.
+const b2bRunLimiter = rateLimit({
+  windowMs: 60_000, limit: 4,
+  standardHeaders: "draft-7", legacyHeaders: false,
+  handler: (_req, res) => res.status(429).json({
+    code: "B2B_RUN_RATE_LIMIT",
+    error: "Company discovery allows at most 4 searches per minute. No request was sent to the source.",
+  }),
+});
+
+// Every B2B route answers for exactly one workspace, and says which one, so a
+// client that switched workspaces mid-flight can discard a stale response
+// instead of rendering it under the new workspace's heading.
+async function b2bWorkspaceScope(req, res) {
+  if (!b2bEnabled()) {
+    res.status(503).json({ code: "B2B_DISCOVERY_DISABLED",
+      error: "B2B organization discovery is not enabled on this server" });
+    return null;
+  }
+  if (req.candidateScope === null) {
+    res.status(403).json({ code: "B2B_WORKSPACE_REQUIRED",
+      error: "Partner workspace required" });
+    return null;
+  }
+  if (req.query.workspaceId !== req.candidateScope) {
+    // `candidateReadScope` already derives the scope from the query parameter;
+    // this re-asserts it so a future change there cannot silently widen a B2B
+    // read to a workspace the caller did not name.
+    res.status(403).json({ code: "WORKSPACE_SCOPE_MISMATCH" });
+    return null;
+  }
+  const identity = await partnerIdentity(req);
+  if (!identity) {
+    res.status(401).json({ error: "Unauthorized" });
+    return null;
+  }
+  return { workspaceId: req.candidateScope, ownerId: identity.id };
+}
+
+app.get("/api/b2b/overview", candidateReadScope, safe(async (req, res) => {
+  const scope = await b2bWorkspaceScope(req, res);
+  if (!scope) return undefined;
+  const [campaigns, organizations, recent] = await Promise.all([
+    prisma.b2bDiscoveryCampaign.groupBy({
+      by: ["status"], _count: { _all: true },
+      where: { workspaceId: scope.workspaceId, ownerId: scope.ownerId },
+    }),
+    prisma.b2bOrganizationObservation.count({
+      where: { workspaceId: scope.workspaceId, ownerId: scope.ownerId },
+    }),
+    prisma.b2bDiscoveryCampaign.findMany({
+      where: { workspaceId: scope.workspaceId, ownerId: scope.ownerId },
+      orderBy: { createdAt: "desc" }, take: 5,
+    }),
+  ]);
+  const byStatus = {};
+  let total = 0;
+  for (const group of campaigns) {
+    byStatus[group.status] = group._count._all;
+    total += group._count._all;
+  }
+  res.set("Cache-Control", "no-store");
+  return res.json({
+    workspaceId: scope.workspaceId,
+    campaigns: { total, byStatus },
+    organizationsDiscovered: organizations,
+    sourceCoverage: b2bSourceCoverage(),
+    recentActivity: recent.map(publicB2bCampaign),
+  });
+}));
+
+app.post("/api/b2b/campaigns", candidateReadScope, requireOrigin, b2bRunLimiter,
+  safe(async (req, res) => {
+    const scope = await b2bWorkspaceScope(req, res);
+    if (!scope) return undefined;
+    let request;
+    try {
+      request = normalizeB2bCampaignRequest(req.body);
+    } catch (error) {
+      if (error instanceof B2bCampaignRequestError) {
+        return res.status(400).json({ code: error.code,
+          error: "The company search query could not be used" });
+      }
+      throw error;
+    }
+    const created = await prisma.$transaction(async tx => {
+      if (!await lockActiveWorkspaceMembership(tx, {
+        workspaceId: scope.workspaceId, userId: scope.ownerId,
+      })) return null;
+      return createOrFindB2bCampaign(tx, { ...scope, request });
+    });
+    if (!created) return res.status(403).json({ code: "B2B_MEMBERSHIP_REVOKED",
+      error: "Workspace membership revoked" });
+    if (created.conflict) return res.status(409).json({
+      code: "B2B_IDEMPOTENCY_CONFLICT",
+      error: "That idempotency key was already used for a different search",
+    });
+    const outcome = await runB2bCampaignForResponse(res, {
+      ...scope, campaignId: created.campaign.id,
+    });
+    if (!outcome) return undefined;
+    return res.status(created.created ? 201 : 200).json({
+      ...outcome, created: created.created,
+    });
+  }));
+
+// An explicit, separate retry. An AMBIGUOUS or retryable campaign is never
+// replayed by repeating the create request: the partner asks for another
+// attempt, bounded by the campaign's own attempt ceiling.
+app.post("/api/b2b/campaigns/:id/retry", candidateReadScope, requireOrigin,
+  b2bRunLimiter, safe(async (req, res) => {
+    const scope = await b2bWorkspaceScope(req, res);
+    if (!scope) return undefined;
+    const outcome = await runB2bCampaignForResponse(res, {
+      ...scope, campaignId: req.params.id,
+    });
+    if (!outcome) return undefined;
+    return res.json({ ...outcome, created: false });
+  }));
+
+/**
+ * Execute one attempt and project it for the wire, or write the right HTTP
+ * refusal and return null. Shared by create and retry so the two cannot drift
+ * apart on what a refusal means.
+ */
+async function runB2bCampaignForResponse(res, { workspaceId, ownerId, campaignId }) {
+  const run = await executeB2bCampaignRun({
+    db: prisma, campaignId, workspaceId, ownerId,
+  });
+  if (run.refusal === "CAMPAIGN_NOT_FOUND") {
+    res.status(404).json({ code: "B2B_CAMPAIGN_NOT_FOUND", error: "Campaign not found" });
+    return null;
+  }
+  if (run.refusal === "MEMBERSHIP_REVOKED") {
+    res.status(403).json({ code: "B2B_MEMBERSHIP_REVOKED",
+      error: "Workspace membership revoked" });
+    return null;
+  }
+  if (run.refusal === "RUN_IN_FLIGHT") {
+    res.status(409).json({ code: "B2B_RUN_IN_FLIGHT",
+      error: "This search is already running. Its results will appear when it finishes." });
+    return null;
+  }
+  if (run.refusal === "ATTEMPTS_EXHAUSTED") {
+    res.status(409).json({ code: "B2B_ATTEMPTS_EXHAUSTED",
+      error: "This search has used all of its attempts. Start a new search instead." });
+    return null;
+  }
+  if (run.refusal === "REGISTER_BUSY") {
+    res.status(503).json({ code: "B2B_SOURCE_BUSY",
+      error: "Another search is using the source right now. Try again in a moment." });
+    return null;
+  }
+  if (run.refusal === "QUERY_CONTRACT_CHANGED") {
+    res.status(409).json({ code: "B2B_QUERY_CONTRACT_CHANGED",
+      error: "This saved search cannot be replayed under the current search contract. Start a new search." });
+    return null;
+  }
+  if (run.refusal === "LEASE_NOT_HELD") {
+    res.status(409).json({ code: "B2B_RUN_SUPERSEDED",
+      error: "A later attempt took over this search. Reload to see its result." });
+    return null;
+  }
+  return b2bCampaignResponse({ workspaceId, ownerId, campaignId });
+}
+
+/** One campaign plus its stored organizations, read back from the database. */
+async function b2bCampaignResponse({ workspaceId, ownerId, campaignId }) {
+  const campaign = await prisma.b2bDiscoveryCampaign.findFirst({
+    where: { id: campaignId, workspaceId, ownerId },
+  });
+  if (!campaign) return null;
+  const organizations = await prisma.b2bOrganizationObservation.findMany({
+    where: { campaignId, workspaceId, ownerId },
+    orderBy: [{ organizationName: "asc" }, { id: "asc" }],
+    take: 50,
+  });
+  return {
+    workspaceId,
+    campaign: publicB2bCampaign(campaign),
+    organizations: organizations.map(publicB2bOrganization),
+    sourceCoverage: b2bSourceCoverage(),
+  };
+}
+
+app.get("/api/b2b/campaigns", candidateReadScope, safe(async (req, res) => {
+  const scope = await b2bWorkspaceScope(req, res);
+  if (!scope) return undefined;
+  const rows = await prisma.b2bDiscoveryCampaign.findMany({
+    where: { workspaceId: scope.workspaceId, ownerId: scope.ownerId },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 30,
+  });
+  res.set("Cache-Control", "no-store");
+  return res.json({
+    workspaceId: scope.workspaceId,
+    campaigns: rows.map(publicB2bCampaign),
+  });
+}));
+
+app.get("/api/b2b/campaigns/:id", candidateReadScope, safe(async (req, res) => {
+  const scope = await b2bWorkspaceScope(req, res);
+  if (!scope) return undefined;
+  const response = await b2bCampaignResponse({ ...scope, campaignId: req.params.id });
+  if (!response) return res.status(404).json({ code: "B2B_CAMPAIGN_NOT_FOUND",
+    error: "Campaign not found" });
+  res.set("Cache-Control", "no-store");
+  return res.json(response);
+}));
+
+app.get("/api/b2b/campaigns/:id/organizations", candidateReadScope,
+  safe(async (req, res) => {
+    const scope = await b2bWorkspaceScope(req, res);
+    if (!scope) return undefined;
+    // The campaign is resolved under the tenant filter first, so a cross-tenant
+    // identifier is a 404 and never a read of another workspace's rows.
+    const campaign = await prisma.b2bDiscoveryCampaign.findFirst({
+      where: { id: req.params.id, workspaceId: scope.workspaceId,
+        ownerId: scope.ownerId }, select: { id: true },
+    });
+    if (!campaign) return res.status(404).json({ code: "B2B_CAMPAIGN_NOT_FOUND",
+      error: "Campaign not found" });
+    const rows = await prisma.b2bOrganizationObservation.findMany({
+      where: { campaignId: campaign.id, workspaceId: scope.workspaceId,
+        ownerId: scope.ownerId },
+      orderBy: [{ organizationName: "asc" }, { id: "asc" }], take: 50,
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      workspaceId: scope.workspaceId,
+      organizations: rows.map(publicB2bOrganization),
+      contactCollectionAuthorized: false,
+      sendingEnabled: false,
+    });
+  }));
+
 
 // No send endpoint exists. Drafts may only be copied/reviewed manually.
 app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));
