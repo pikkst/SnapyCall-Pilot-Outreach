@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-: "\${DATABASE_URL:?DATABASE_URL must point to the disposable app-ci PostgreSQL database}"
+: "${DATABASE_URL:?DATABASE_URL must point to the disposable app-ci PostgreSQL database}"
 source scripts/staging-prisma-snapshot.sh
 work="$(mktemp -d)"
 role="staging_snapshot_probe"
