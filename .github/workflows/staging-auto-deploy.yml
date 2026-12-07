@@ -1,6 +1,18 @@
 name: Staging auto deploy
 
 on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Exact current main SHA approved for migration
+        required: true
+        type: string
+      defer_three_cents:
+        description: Preserve the known historical 3-cent reservation without settlement
+        required: true
+        type: boolean
+        default: true
+  pull_request:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -17,20 +29,26 @@ concurrency:
 jobs:
   deploy:
     if: >-
-      ${{ github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.head_branch == 'main' }}
+      ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+          (github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_branch == 'main') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 90
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'staging-migration' || 'staging-auto' }}
     env:
       REPOSITORY: ${{ github.repository }}
-      TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+      TARGET_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || github.event.workflow_run.head_sha }}
       RENDER_SERVICE_ID: srv-dbpbv3on74is73dh4ep0
     steps:
       - name: Check out the exact CI-tested commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || github.event.workflow_run.head_sha }}
           fetch-depth: 0
+
+      - name: Validate release shell syntax
+        shell: bash
+        run: bash -n scripts/staging-prisma-release.sh
 
       - name: Validate deployment configuration
         env:
@@ -40,6 +58,9 @@ jobs:
           set -euo pipefail
           test -n "$RENDER_API_KEY" || { echo "::error::Missing repository secret RENDER_API_KEY"; exit 1; }
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid target commit SHA"; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$TARGET_SHA" == "$GITHUB_SHA" && "$GITHUB_RUN_ATTEMPT" == 1 ]] || { echo '::error::Manual release must match dispatch SHA and cannot be rerun'; exit 1; }
+          fi
 
       - name: Validate jq release-gate predicates
         shell: bash
@@ -155,7 +176,7 @@ jobs:
         run: |
           set -euo pipefail
           live_sha="${{ steps.live.outputs.live_sha }}"
-          if [[ "$live_sha" == "$TARGET_SHA" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$live_sha" == "$TARGET_SHA" ]]; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "The exact target commit is already live."
             echo "## Staging deploy skipped" >> "$GITHUB_STEP_SUMMARY"
@@ -164,9 +185,13 @@ jobs:
           fi
 
           changed="$(git diff --name-only "$live_sha" "$TARGET_SHA")"
-          if grep -Eq '^(prisma/|supabase/migrations/|database/migrations/)|\.sql$' <<<"$changed"; then
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Database contract changes exist since the last live deployment. Separate migration release is required."
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo 'deploy=false' >> "$GITHUB_OUTPUT"
+            echo 'migration=true' >> "$GITHUB_OUTPUT"
+          elif grep -Eq '^(prisma/|supabase/migrations/|database/migrations/)|\.sql$' <<<"$changed"; then
+            echo 'deploy=false' >> "$GITHUB_OUTPUT"
+            echo 'migration=true' >> "$GITHUB_OUTPUT"
+            echo "::notice::Database contract changes detected; running the single-approved staging migration gate."
             {
               echo "## Staging deploy blocked by database migration gate"
               echo
@@ -181,8 +206,39 @@ jobs:
             echo "deploy=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Set up Node for controlled migration
+        if: steps.migration_gate.outputs.migration == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install migration dependencies
+        if: steps.migration_gate.outputs.migration == 'true'
+        run: npm ci
+
+      - name: Install PostgreSQL client for direct migration and parity checks
+        if: steps.migration_gate.outputs.migration == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+
+      - name: Execute authorized staging migration
+        if: steps.migration_gate.outputs.migration == 'true'
+        id: migrate
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DIRECT_URL }}
+          DIRECT_URL: ${{ secrets.STAGING_MIGRATION_DIRECT_URL }}
+          STAGING_RUNTIME_DIRECT_URL: ${{ secrets.STAGING_RUNTIME_DIRECT_URL }}
+          NEON_RELEASE_API_KEY: ${{ secrets.NEON_RELEASE_API_KEY }}
+          RENDER_MAINTENANCE_API_KEY: ${{ secrets.RENDER_MAINTENANCE_API_KEY }}
+          APPROVED_MIGRATION: 20261207120000_ai99_b2b_organization_discovery
+          APPROVED_CHECKSUM: ${{ hashFiles('prisma/migrations/20261207120000_ai99_b2b_organization_discovery/migration.sql') }}
+          DEFER_THREE_CENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.defer_three_cents || github.event_name == 'workflow_run' }}
+        run: bash scripts/staging-prisma-release.sh
+
       - name: Trigger Render deploy for the exact CI-tested SHA
-        if: steps.migration_gate.outputs.deploy == 'true'
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
         id: trigger
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
@@ -201,7 +257,7 @@ jobs:
           echo "Render deploy created: $deploy_id"
 
       - name: Wait for Render deployment to become live
-        if: steps.migration_gate.outputs.deploy == 'true'
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         shell: bash
@@ -236,22 +292,22 @@ jobs:
           fi
 
       - name: Set up Node for read-only staging smoke
-        if: steps.migration_gate.outputs.deploy == 'true'
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
 
       - name: Install smoke dependencies
-        if: steps.migration_gate.outputs.deploy == 'true'
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
         run: npm ci
 
       - name: Verify health, readiness, anonymous session and auth boundary
-        if: steps.migration_gate.outputs.deploy == 'true'
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
         run: node scripts/staging-readonly-smoke.mjs
 
       - name: Record deployment result
-        if: steps.migration_gate.outputs.deploy == 'true'
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
         shell: bash
         run: |
           {

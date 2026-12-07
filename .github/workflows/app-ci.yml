@@ -36,6 +36,10 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - name: Validate controlled staging release shell
+        run: bash -n scripts/staging-prisma-release.sh
+      - name: Test staging recovery snapshot fingerprints
+        run: bash scripts/staging-prisma-snapshot-selftest.sh
       - run: npm run check
       - run: npm test
       - run: npm run typecheck
