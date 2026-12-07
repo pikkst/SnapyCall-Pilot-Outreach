@@ -22,10 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     env:
-      GH_TOKEN: ${{ github.token }}
       REPOSITORY: ${{ github.repository }}
       TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
-      RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
       RENDER_SERVICE_ID: srv-dbpbv3on74is73dh4ep0
     steps:
       - name: Check out the exact CI-tested commit
@@ -35,6 +33,8 @@ jobs:
           fetch-depth: 0
 
       - name: Validate deployment configuration
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -42,6 +42,8 @@ jobs:
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid target commit SHA"; exit 1; }
 
       - name: Wait for all main-push CI workflows on this exact SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -106,6 +108,8 @@ jobs:
       - name: Read latest successful Render deployment
         if: steps.freshness.outputs.deploy == 'true'
         id: live
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -164,6 +168,8 @@ jobs:
       - name: Trigger Render deploy for the exact CI-tested SHA
         if: steps.migration_gate.outputs.deploy == 'true'
         id: trigger
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -180,6 +186,8 @@ jobs:
 
       - name: Wait for Render deployment to become live
         if: steps.migration_gate.outputs.deploy == 'true'
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
