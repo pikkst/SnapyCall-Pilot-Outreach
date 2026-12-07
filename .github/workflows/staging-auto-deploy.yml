@@ -45,6 +45,10 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
+      - name: Validate release shell syntax
+        shell: bash
+        run: bash -n scripts/staging-prisma-release.sh
+
       - name: Validate deployment configuration
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
