@@ -217,7 +217,7 @@ acl_snapshot "$recovery_owner" "$work/acl-recovery"
 cmp -s "$work/schema-before" "$work/schema-recovery" || fail 'Recovery schema parity failed'
 cmp -s "$work/data-before" "$work/data-recovery" || fail 'Recovery data parity failed'
 cmp -s "$work/acl-before" "$work/acl-recovery" || fail 'Recovery role/ACL parity failed'
-[[ "$(psql "$recovery_runtime" -X -v ON_ERROR_STOP=1 -At -c 'SELECT current_database() || '':' '|| current_user || '':' '|| session_user')" == snapycall_pilot:ai98_staging_runtime:ai98_staging_runtime ]] || fail 'Recovery runtime identity mismatch'
+[[ "$(psql "$recovery_runtime" -X -v ON_ERROR_STOP=1 -At -c "SELECT current_database() || ':' || current_user || ':' || session_user")" == snapycall_pilot:ai98_staging_runtime:ai98_staging_runtime ]] || fail 'Recovery runtime identity mismatch'
 
 fresh
 migration_started=1
