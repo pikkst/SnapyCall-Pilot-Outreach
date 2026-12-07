@@ -195,15 +195,17 @@ acl_snapshot "$DATABASE_URL" "$work/acl-before"
 
 expiry="$(date -u -d '+24 hours' +%FT%TZ)"
 recovery_name="staging-release-recovery-$GITHUB_RUN_ID"
-body="$(jq -nc --arg name "$recovery_name" --arg parent "$staging" --arg expires "$expiry" '{branch:{name:$name,parent_id:$parent,expires_at:$expires},endpoints:[{type:"read_write"}]}')"
+body="$(jq -nc --arg name "$recovery_name" --arg parent "$staging" '{branch:{name:$name,parent_id:$parent},endpoints:[{type:"read_write"}]}')"
 recovery="$(neon -X POST -H 'Content-Type: application/json' --data "$body" "$project/branches" | jq -er '.branch.id')"
 [[ "$recovery" =~ ^br-[a-z0-9-]+$ && "$recovery" != "$staging" ]] || fail 'Invalid recovery branch ID'
+expiry_body="$(jq -nc --arg expires "$expiry" '{branch:{expires_at:$expires}}')"
+neon -X PATCH -H 'Content-Type: application/json' --data "$expiry_body" "$project/branches/$recovery" >/dev/null
 printf 'Recovery branch: %s (requested expiry %s)\n' "$recovery" "$expiry" >> "$GITHUB_STEP_SUMMARY"
 for i in {1..30}; do
-  if neon "$project/branches/$recovery" | jq -e --arg parent "$staging" '.branch.parent_id == $parent and .branch.current_state == "ready" and (.branch.parent_lsn != null)' >/dev/null; then break; fi
+  if neon "$project/branches/$recovery" | jq -e --arg parent "$staging" --arg expires "$expiry" '.branch.parent_id == $parent and .branch.current_state == "ready" and (.branch.parent_lsn != null) and (.branch.expires_at != null)' >/dev/null; then break; fi
   sleep 5
 done
-neon "$project/branches/$recovery" | jq -e --arg parent "$staging" '.branch.parent_id == $parent and .branch.current_state == "ready" and (.branch.parent_lsn != null)' >/dev/null || fail 'Recovery checkpoint is not ready or lacks parent LSN'
+neon "$project/branches/$recovery" | jq -e --arg parent "$staging" '.branch.parent_id == $parent and .branch.current_state == "ready" and (.branch.parent_lsn != null) and (.branch.expires_at != null)' >/dev/null || fail 'Recovery checkpoint is not ready, lacks parent LSN, or has no TTL'
 
 recovery_owner="$(neon "$project/connection_uri?branch_id=$recovery&database_name=snapycall_pilot&role_name=ai98_staging_migration_owner&pooled=false" | jq -er '.uri')"
 recovery_runtime="$(neon "$project/connection_uri?branch_id=$recovery&database_name=snapycall_pilot&role_name=ai98_staging_runtime&pooled=false" | jq -er '.uri')"
