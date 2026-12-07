@@ -183,8 +183,136 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             echo 'deploy=false' >> "$GITHUB_OUTPUT"
             echo 'migration=true' >> "$GITHUB_OUTPUT"
-          elif grep -Eq '^(prisma/|supabase/migrations/|database/migrations/)|\.sql$' <<<"$changed"; then
-            echo "::notice::Database contract changes exist since the last live deployment. Separate migration release is required."
+          elif grep -Eq '^(prisma/|supabase/migrations/|database/migrations/)|\.sql
+            {
+              echo "## Staging deploy blocked by database migration gate"
+              echo
+              printf -- '- Last live commit: \`%s\`\n' "$live_sha"
+              printf -- '- CI-tested target: \`%s\`\n' "$TARGET_SHA"
+              echo "- Changed database files:"
+              grep -E '^(prisma/|supabase/migrations/|database/migrations/)|\.sql$' <<<"$changed" | sed 's/^/- /'
+              echo
+              echo "Run the separately authorized staging migration procedure, then deploy this exact main SHA. Once that deployment is live, automatic staging deploys resume for subsequent commits."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node for controlled migration
+        if: steps.migration_gate.outputs.migration == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install migration dependencies
+        if: steps.migration_gate.outputs.migration == 'true'
+        run: npm ci
+
+      - name: Install PostgreSQL client for direct migration and parity checks
+        if: steps.migration_gate.outputs.migration == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+
+      - name: Execute authorized staging migration
+        if: steps.migration_gate.outputs.migration == 'true'
+        id: migrate
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DIRECT_URL }}
+          DIRECT_URL: ${{ secrets.STAGING_MIGRATION_DIRECT_URL }}
+          STAGING_RUNTIME_DIRECT_URL: ${{ secrets.STAGING_RUNTIME_DIRECT_URL }}
+          NEON_RELEASE_API_KEY: ${{ secrets.NEON_RELEASE_API_KEY }}
+          RENDER_MAINTENANCE_API_KEY: ${{ secrets.RENDER_MAINTENANCE_API_KEY }}
+          APPROVED_MIGRATION: 20261207120000_ai99_b2b_organization_discovery
+          APPROVED_CHECKSUM: ${{ hashFiles('prisma/migrations/20261207120000_ai99_b2b_organization_discovery/migration.sql') }}
+          DEFER_THREE_CENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.defer_three_cents || github.event_name == 'workflow_run' }}
+        run: bash scripts/staging-prisma-release.sh
+
+      - name: Trigger Render deploy for the exact CI-tested SHA
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
+        id: trigger
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          response="$(curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header "Authorization: Bearer $RENDER_API_KEY" \
+            --header "Content-Type: application/json" \
+            --data "{\"commitId\":\"$TARGET_SHA\",\"clearCache\":\"do_not_clear\"}" \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys")"
+          deploy_id="$(jq -r '.id // empty' <<<"$response")"
+          [[ -n "$deploy_id" ]] || { echo "::error::Render did not return a deploy ID."; exit 1; }
+          echo "deploy_id=$deploy_id" >> "$GITHUB_OUTPUT"
+          echo "Render deploy created: $deploy_id"
+
+      - name: Wait for Render deployment to become live
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          deploy_id="${{ steps.trigger.outputs.deploy_id }}"
+          deadline=$((SECONDS + 2400))
+          status=""
+          while (( SECONDS < deadline )); do
+            response="$(curl --fail-with-body --silent --show-error \
+              --header "Authorization: Bearer $RENDER_API_KEY" \
+              --header "Accept: application/json" \
+              "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys/$deploy_id")"
+            status="$(jq -r '.status // empty' <<<"$response")"
+            deployed_sha="$(jq -r '.commit.id // empty' <<<"$response")"
+            if [[ "$deployed_sha" != "$TARGET_SHA" ]]; then
+              echo "::error::Render deploy SHA mismatch: expected $TARGET_SHA, got $deployed_sha."
+              exit 1
+            fi
+            case "$status" in
+              live) echo "Render deployment is live."; break ;;
+              build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
+                echo "::error::Render deployment ended with status $status."
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          if [[ "$status" != "live" ]]; then
+            echo "::error::Timed out waiting for Render deployment."
+            exit 1
+          fi
+
+      - name: Set up Node for read-only staging smoke
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install smoke dependencies
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
+        run: npm ci
+
+      - name: Verify health, readiness, anonymous session and auth boundary
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
+        run: node scripts/staging-readonly-smoke.mjs
+
+      - name: Record deployment result
+        if: steps.migration_gate.outputs.deploy == 'true' || steps.migrate.outputs.deploy == 'true'
+        shell: bash
+        run: |
+          {
+            echo "## Staging deployment successful"
+            echo
+            printf -- '- Commit: \`%s\`\n' "$TARGET_SHA"
+            printf -- '- Deploy: \`%s\`\n' "${{ steps.trigger.outputs.deploy_id }}"
+            echo "- Read-only staging smoke: PASS"
+          } >> "$GITHUB_STEP_SUMMARY"
+ <<<"$changed"; then
+            echo 'deploy=false' >> "$GITHUB_OUTPUT"
+            echo 'migration=true' >> "$GITHUB_OUTPUT"
+            echo "::notice::Database contract changes detected; running the single-approved staging migration gate."
             {
               echo "## Staging deploy blocked by database migration gate"
               echo
