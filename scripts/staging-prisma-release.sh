@@ -103,6 +103,9 @@ drain() {
   local balance
   balance="$(owner -c "SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status = 'RESERVED'")"
   [[ "$balance" == 0:0 || ( "$balance" == 1:3 && "${DEFER_THREE_CENTS:-}" == true ) ]] || fail 'Unexpected financial reservation; expected only the approved 3-cent deferral'
+  local outbox
+  outbox="$(owner -c "SELECT count(*) || ':' || coalesce(sum(\"estimatedHeldCents\"),0) FROM \"ResearchReconciliationOutbox\" WHERE status = 'PENDING'")"
+  [[ "$outbox" == 0:0 || ( "$outbox" == 1:3 && "${DEFER_THREE_CENTS:-}" == true ) ]] || fail 'Unexpected reconciliation outbox state'
 }
 drain
 fresh
@@ -123,8 +126,8 @@ drain
 
 # Persist immutable before-state evidence for non-B2B table contents and the
 # existing financial hold. The known reservation is retained, never settled.
-owner -c "SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status='RESERVED'" > "$work/reservation-before"
-[[ "$(cat "$work/reservation-before")" == 1:3 ]] || fail 'The approved 3-cent reservation state changed'
+owner -c "SELECT (SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status='RESERVED') || ':' || (SELECT count(*) || ':' || coalesce(sum(\"estimatedHeldCents\"),0) FROM \"ResearchReconciliationOutbox\" WHERE status='PENDING')" > "$work/financial-before"
+[[ "$(cat "$work/financial-before")" == 1:3:1:3 ]] || fail 'The approved 3-cent reservation/outbox state changed'
 
 schema_snapshot() {
   local url="$1" out="$2"
@@ -222,8 +225,8 @@ npm run db:deploy
 
 [[ "$(owner -c "SELECT count(*) FROM _prisma_migrations WHERE migration_name='$APPROVED_MIGRATION' AND finished_at IS NOT NULL AND rolled_back_at IS NULL AND checksum='$APPROVED_CHECKSUM'")" == 1 ]] || fail 'Canonical migration is not recorded as successfully applied'
 [[ "$(owner -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN ('B2bDiscoveryCampaign','B2bOrganizationObservation')")" == 2 ]] || fail 'B2B tables missing after migration'
-[[ "$(owner -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN ('B2bDiscoveryCampaign','B2bOrganizationObservation') AND (has_table_privilege('ai98_staging_runtime',c.oid,'SELECT') OR has_table_privilege('ai98_staging_runtime',c.oid,'INSERT') OR has_table_privilege('ai98_staging_runtime',c.oid,'UPDATE') OR has_table_privilege('ai98_staging_runtime',c.oid,'DELETE') OR has_table_privilege('ai98_staging_runtime',c.oid,'TRUNCATE') OR has_table_privilege('ai98_staging_runtime',c.oid,'TRIGGER') OR has_table_privilege('ai98_staging_runtime',c.oid,'REFERENCES'))")" == 0 ]] || fail 'Restricted runtime unexpectedly has B2B table privileges'
-[[ "$(owner -c "SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status='RESERVED'")" == "$(cat "$work/reservation-before")" ]] || fail 'Approved financial reservation changed during migration'
+[[ "$(owner -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN pg_roles r WHERE n.nspname='public' AND c.relname IN ('B2bDiscoveryCampaign','B2bOrganizationObservation') AND r.rolname IN ('ai98_staging_runtime','ai98_runtime_login') AND (has_table_privilege(r.rolname,c.oid,'SELECT') OR has_table_privilege(r.rolname,c.oid,'INSERT') OR has_table_privilege(r.rolname,c.oid,'UPDATE') OR has_table_privilege(r.rolname,c.oid,'DELETE') OR has_table_privilege(r.rolname,c.oid,'TRUNCATE') OR has_table_privilege(r.rolname,c.oid,'TRIGGER') OR has_table_privilege(r.rolname,c.oid,'REFERENCES') OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND (has_column_privilege(r.rolname,c.oid,a.attnum,'SELECT') OR has_column_privilege(r.rolname,c.oid,a.attnum,'INSERT') OR has_column_privilege(r.rolname,c.oid,a.attnum,'UPDATE') OR has_column_privilege(r.rolname,c.oid,a.attnum,'REFERENCES'))))")" == 0 ]] || fail 'Restricted runtime unexpectedly has B2B table or column privileges'
+[[ "$(owner -c "SELECT (SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status='RESERVED') || ':' || (SELECT count(*) || ':' || coalesce(sum(\"estimatedHeldCents\"),0) FROM \"ResearchReconciliationOutbox\" WHERE status='PENDING')")" == "$(cat "$work/financial-before")" ]] || fail 'Approved financial reservation/outbox changed during migration'
 
 # The migration is additive. Existing application table contents and ACLs must
 # remain byte-for-byte equivalent; the two new B2B tables are excluded.
