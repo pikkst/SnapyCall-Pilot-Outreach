@@ -49,7 +49,10 @@ We do not create a second API or move the Prisma backend into another runtime.
      **Deploys: Run** only; do not use an account-wide key with service/config
      write permissions.
    The workflow waits for CI, Pilot app CI, Staging read-only smoke and every
-   other main-push workflow present for the exact SHA. It verifies that the SHA
+   other main-push workflow present for the exact SHA. A failed pre-deploy
+   staging smoke against the old version is advisory only; the same read-only
+   smoke must pass against the newly deployed version before the release job
+   succeeds. It verifies that the SHA
    is still main HEAD, reads the latest successful Render deploy, and compares
    every intervening file. If `prisma/**`, SQL files or migration directories
    changed since that live deploy, it skips automatic deployment and reports
