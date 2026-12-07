@@ -151,8 +151,8 @@ jobs:
             {
               echo "## Staging deploy blocked by database migration gate"
               echo
-              echo "- Last live commit: `$live_sha`"
-              echo "- CI-tested target: `$TARGET_SHA`"
+              printf -- '- Last live commit: \`%s\`\n' "$live_sha"
+              printf -- '- CI-tested target: \`%s\`\n' "$TARGET_SHA"
               echo "- Changed database files:"
               grep -E '^(prisma/|supabase/migrations/|database/migrations/)|\.sql$' <<<"$changed" | sed 's/^/- /'
               echo
@@ -179,7 +179,40 @@ jobs:
           echo "deploy_id=$deploy_id" >> "$GITHUB_OUTPUT"
           echo "Render deploy created: $deploy_id"
 
-      - name: Run read-only staging smoke against the newly deployed app
+      - name: Wait for Render deployment to become live
+        if: steps.migration_gate.outputs.deploy == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deploy_id="${{ steps.trigger.outputs.deploy_id }}"
+          deadline=$((SECONDS + 2400))
+          status=""
+          while (( SECONDS < deadline )); do
+            response="$(curl --fail-with-body --silent --show-error \
+              --header "Authorization: Bearer $RENDER_API_KEY" \
+              --header "Accept: application/json" \
+              "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys/$deploy_id")"
+            status="$(jq -r '.status // empty' <<<"$response")"
+            deployed_sha="$(jq -r '.commit.id // empty' <<<"$response")"
+            if [[ "$deployed_sha" != "$TARGET_SHA" ]]; then
+              echo "::error::Render deploy SHA mismatch: expected $TARGET_SHA, got $deployed_sha."
+              exit 1
+            fi
+            case "$status" in
+              live) echo "Render deployment is live."; break ;;
+              build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
+                echo "::error::Render deployment ended with status $status."
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          if [[ "$status" != "live" ]]; then
+            echo "::error::Timed out waiting for Render deployment."
+            exit 1
+          fi
+
+      - name: Set up Node for read-only staging smoke
         if: steps.migration_gate.outputs.deploy == 'true'
         uses: actions/setup-node@v4
         with:
@@ -201,7 +234,7 @@ jobs:
           {
             echo "## Staging deployment successful"
             echo
-            echo "- Commit: `$TARGET_SHA`"
-            echo "- Deploy: `${{ steps.trigger.outputs.deploy_id }}`"
+            printf -- '- Commit: \`%s\`\n' "$TARGET_SHA"
+            printf -- '- Deploy: \`%s\`\n' "${{ steps.trigger.outputs.deploy_id }}"
             echo "- Read-only staging smoke: PASS"
           } >> "$GITHUB_STEP_SUMMARY"
