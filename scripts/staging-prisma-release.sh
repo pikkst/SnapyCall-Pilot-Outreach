@@ -168,12 +168,20 @@ schema_snapshot() {
 data_snapshot() {
   local url="$1" out="$2" query_file="$work/data-queries.sql"
   psql "$url" -X -v ON_ERROR_STOP=1 -At -c "
-    SELECT format(
-      'SELECT %L || chr(9) || count(*)::text || chr(9) || md5(coalesce(string_agg(md5(to_jsonb(t)::text), %s ORDER BY md5(to_jsonb(t)::text)), %s)) FROM %I.%I t;',
-      schemaname || '.' || tablename, quote_literal(''), quote_literal(''), schemaname, tablename)
-    FROM pg_tables
-    WHERE schemaname='public' AND tablename <> '_prisma_migrations'
-    ORDER BY schemaname, tablename
+    SELECT statement
+    FROM (
+      SELECT format(
+        'SELECT %L || chr(9) || count(*)::text || chr(9) || md5(coalesce(string_agg(md5(to_jsonb(t)::text), %s ORDER BY md5(to_jsonb(t)::text)), %s)) FROM %I.%I t;',
+        schemaname || '.' || tablename, quote_literal(''), quote_literal(''), schemaname, tablename) AS statement
+      FROM pg_tables
+      WHERE schemaname='public' AND tablename <> '_prisma_migrations'
+      UNION ALL
+      SELECT format(
+        'SELECT %L || chr(9) || coalesce(last_value::text, %s) FROM pg_sequences WHERE schemaname=%L AND sequencename=%L;',
+        schemaname || '.' || sequencename, quote_literal('NULL'), schemaname, sequencename) AS statement
+      FROM pg_sequences
+    ) snapshots
+    ORDER BY statement
   " > "$query_file"
   psql "$url" -X -v ON_ERROR_STOP=1 -At -f "$query_file" | LC_ALL=C sort > "$out"
 }
@@ -192,6 +200,28 @@ acl_snapshot() {
     UNION ALL
     SELECT 'schema_acl', nspname, coalesce(nspacl::text,''), '', '', '', '', '', ''
       FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema') AND nspname NOT LIKE 'pg_toast%'
+    UNION ALL
+    SELECT 'column_acl', n.nspname, c.relname, a.attname || ':' || coalesce(a.attacl::text,''), '', '', '', '', ''
+      FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+      JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE a.attnum>0 AND NOT a.attisdropped AND a.attacl IS NOT NULL
+        AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+    UNION ALL
+    SELECT 'database_acl', datname, coalesce(datacl::text,''), '', '', '', '', '', ''
+      FROM pg_database WHERE datname=current_database()
+    UNION ALL
+    SELECT 'database_effective', r.rolname, current_database(),
+      has_database_privilege(r.rolname,current_database(),'CONNECT')::text,
+      has_database_privilege(r.rolname,current_database(),'CREATE')::text,
+      has_database_privilege(r.rolname,current_database(),'TEMP')::text, '', '', ''
+      FROM pg_roles r WHERE r.rolname IN ('ai98_staging_runtime','ai98_runtime_login')
+    UNION ALL
+    SELECT 'schema_effective', r.rolname, n.nspname,
+      has_schema_privilege(r.rolname,n.oid,'USAGE')::text,
+      has_schema_privilege(r.rolname,n.oid,'CREATE')::text, '', '', '', ''
+      FROM pg_roles r CROSS JOIN pg_namespace n
+      WHERE r.rolname IN ('ai98_staging_runtime','ai98_runtime_login')
+        AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'
     UNION ALL
     SELECT 'default_acl', coalesce(defaclrole::regrole::text,''), coalesce(defaclnamespace::regnamespace::text,''), defaclobjtype::text, coalesce(defaclacl::text,''), '', '', '', ''
       FROM pg_default_acl
