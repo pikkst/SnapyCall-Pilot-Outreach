@@ -1,0 +1,251 @@
+name: Staging auto deploy
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: snapycall-staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      ${{ github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_branch == 'main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      REPOSITORY: ${{ github.repository }}
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+      RENDER_SERVICE_ID: srv-dbpbv3on74is73dh4ep0
+    steps:
+      - name: Check out the exact CI-tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Validate deployment configuration
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RENDER_API_KEY" || { echo "::error::Missing repository secret RENDER_API_KEY"; exit 1; }
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid target commit SHA"; exit 1; }
+
+      - name: Wait for all main-push CI workflows on this exact SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 2400))
+          previous_signature=""
+          stable_polls=0
+          while (( SECONDS < deadline )); do
+            response="$(gh api "repos/$REPOSITORY/actions/runs?head_sha=$TARGET_SHA&event=push&per_page=100")"
+            core_present=true
+            for required in "CI" "Pilot app CI" "Staging read-only smoke"; do
+              count="$(jq --arg name "$required" '[.workflow_runs[] | select(.name == $name)] | length' <<<"$response")"
+              if [[ "$count" -eq 0 ]]; then core_present=false; fi
+            done
+
+            failed="$(jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion != "success" and !(.name == "Staging read-only smoke" and .conclusion == "failure")) | "\(.name): \(.conclusion)"' <<<"$response")"
+            if [[ -n "$failed" ]]; then
+              echo "$failed"
+              echo "::error::A main-push workflow failed for $TARGET_SHA; staging deploy is blocked."
+              exit 1
+            fi
+
+            all_completed="$(jq '[.workflow_runs[]] | length > 0 and all(.[]; .status == "completed" and (.conclusion == "success" or (.name == "Staging read-only smoke" and .conclusion == "failure")))' <<<"$response")"
+            signature="$(jq -c '[.workflow_runs[] | {id, name, status, conclusion}] | sort_by(.id)' <<<"$response")"
+            if [[ "$core_present" == true && "$all_completed" == true ]]; then
+              if [[ "$signature" == "$previous_signature" ]]; then
+                stable_polls=$((stable_polls + 1))
+              else
+                stable_polls=0
+              fi
+              if (( stable_polls >= 2 )); then
+                echo "All required push workflows for $TARGET_SHA completed successfully."
+                smoke_conclusion="$(jq -r '[.workflow_runs[] | select(.name == "Staging read-only smoke")] | .[0].conclusion // "unknown"' <<<"$response")"
+                if [[ "$smoke_conclusion" == "failure" ]]; then
+                  echo "::notice::Pre-deploy staging smoke failed against the old deployment; the same read-only smoke remains mandatory after the new deployment."
+                fi
+                break
+              fi
+              previous_signature="$signature"
+            else
+              stable_polls=0
+              previous_signature="$signature"
+            fi
+            sleep 10
+          done
+
+          if (( SECONDS >= deadline )); then
+            echo "::error::Timed out waiting for all main-push workflows; staging deploy is blocked."
+            exit 1
+          fi
+
+      - name: Ignore stale CI completion if main has advanced
+        id: freshness
+        shell: bash
+        run: |
+          set -euo pipefail
+          current_main="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          if [[ "$current_main" != "$TARGET_SHA" ]]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Main advanced to $current_main; refusing to deploy stale commit $TARGET_SHA."
+            echo "## Staging deploy skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "The CI-tested SHA is no longer the current main HEAD." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Read latest successful Render deployment
+        if: steps.freshness.outputs.deploy == 'true'
+        id: live
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          response="$(curl --fail-with-body --silent --show-error \
+            --header "Authorization: Bearer $RENDER_API_KEY" \
+            --header "Accept: application/json" \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys?limit=20")"
+          live_sha="$(jq -r '[.[] | (.deploy // .) | select(.status == "live")] | .[0].commit.id // empty' <<<"$response")"
+          if [[ ! "$live_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not identify the latest successful Render commit; failing closed."
+            exit 1
+          fi
+          git cat-file -e "$live_sha^{commit}" || {
+            echo "::error::Live Render commit $live_sha is not in this checkout history."
+            exit 1
+          }
+          if ! git merge-base --is-ancestor "$live_sha" "$TARGET_SHA"; then
+            echo "::error::Live Render commit is not an ancestor of target SHA; refusing an ambiguous deploy."
+            exit 1
+          fi
+          echo "live_sha=$live_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce the separate database migration release gate
+        if: steps.freshness.outputs.deploy == 'true'
+        id: migration_gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          live_sha="${{ steps.live.outputs.live_sha }}"
+          if [[ "$live_sha" == "$TARGET_SHA" ]]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "The exact target commit is already live."
+            echo "## Staging deploy skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "Commit $TARGET_SHA is already the latest successful Render deployment." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "$live_sha" "$TARGET_SHA")"
+          if grep -Eq '^(prisma/|supabase/migrations/|database/migrations/)|\.sql$' <<<"$changed"; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Database contract changes exist since the last live deployment. Separate migration release is required."
+            {
+              echo "## Staging deploy blocked by database migration gate"
+              echo
+              printf -- '- Last live commit: \`%s\`\n' "$live_sha"
+              printf -- '- CI-tested target: \`%s\`\n' "$TARGET_SHA"
+              echo "- Changed database files:"
+              grep -E '^(prisma/|supabase/migrations/|database/migrations/)|\.sql$' <<<"$changed" | sed 's/^/- /'
+              echo
+              echo "Run the separately authorized staging migration procedure, then deploy this exact main SHA. Once that deployment is live, automatic staging deploys resume for subsequent commits."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger Render deploy for the exact CI-tested SHA
+        if: steps.migration_gate.outputs.deploy == 'true'
+        id: trigger
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          response="$(curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header "Authorization: Bearer $RENDER_API_KEY" \
+            --header "Content-Type: application/json" \
+            --data "{\"commitId\":\"$TARGET_SHA\",\"clearCache\":\"do_not_clear\"}" \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys")"
+          deploy_id="$(jq -r '.id // empty' <<<"$response")"
+          [[ -n "$deploy_id" ]] || { echo "::error::Render did not return a deploy ID."; exit 1; }
+          echo "deploy_id=$deploy_id" >> "$GITHUB_OUTPUT"
+          echo "Render deploy created: $deploy_id"
+
+      - name: Wait for Render deployment to become live
+        if: steps.migration_gate.outputs.deploy == 'true'
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          deploy_id="${{ steps.trigger.outputs.deploy_id }}"
+          deadline=$((SECONDS + 2400))
+          status=""
+          while (( SECONDS < deadline )); do
+            response="$(curl --fail-with-body --silent --show-error \
+              --header "Authorization: Bearer $RENDER_API_KEY" \
+              --header "Accept: application/json" \
+              "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys/$deploy_id")"
+            status="$(jq -r '.status // empty' <<<"$response")"
+            deployed_sha="$(jq -r '.commit.id // empty' <<<"$response")"
+            if [[ "$deployed_sha" != "$TARGET_SHA" ]]; then
+              echo "::error::Render deploy SHA mismatch: expected $TARGET_SHA, got $deployed_sha."
+              exit 1
+            fi
+            case "$status" in
+              live) echo "Render deployment is live."; break ;;
+              build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
+                echo "::error::Render deployment ended with status $status."
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          if [[ "$status" != "live" ]]; then
+            echo "::error::Timed out waiting for Render deployment."
+            exit 1
+          fi
+
+      - name: Set up Node for read-only staging smoke
+        if: steps.migration_gate.outputs.deploy == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install smoke dependencies
+        if: steps.migration_gate.outputs.deploy == 'true'
+        run: npm ci
+
+      - name: Verify health, readiness, anonymous session and auth boundary
+        if: steps.migration_gate.outputs.deploy == 'true'
+        run: node scripts/staging-readonly-smoke.mjs
+
+      - name: Record deployment result
+        if: steps.migration_gate.outputs.deploy == 'true'
+        shell: bash
+        run: |
+          {
+            echo "## Staging deployment successful"
+            echo
+            printf -- '- Commit: \`%s\`\n' "$TARGET_SHA"
+            printf -- '- Deploy: \`%s\`\n' "${{ steps.trigger.outputs.deploy_id }}"
+            echo "- Read-only staging smoke: PASS"
+          } >> "$GITHUB_STEP_SUMMARY"

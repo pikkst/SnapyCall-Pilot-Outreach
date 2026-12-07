@@ -5,7 +5,8 @@
 - **GitHub Pages** continues to serve the public, non-persistent UI demo.
 - **Render Web Service** serves the *real authenticated React admin UI and Express
   API on the same HTTPS origin*. No cross-origin credentials, browser DB URLs,
-  or public AI provider keys.
+  or public AI provider keys. Render-native auto-deploy remains off; a controlled
+  GitHub Actions workflow performs staging deploys after exact-SHA CI validation.
 - **Neon PostgreSQL**, project `shiny-forest-27088168`, database
   `snapycall_pilot`, stores candidates, encrypted AI settings, drafts and audits.
   For this pilot service, **always use the Neon `pilot-staging` branch**
@@ -20,7 +21,8 @@ We do not create a second API or move the Prisma backend into another runtime.
 1. Connect the **Render** app to ChatGPT or open the Render Dashboard, select
    **New → Blueprint**, and select this GitHub repository.
 2. Review `render.yaml` and create the staging service. It uses the Free plan,
-   Frankfurt region and **manual deployment**.
+   Frankfurt region and **Render-native auto-deploy disabled**. The repository's
+   CI-gated GitHub Actions workflow is the only automatic staging deploy path.
 3. During initial Blueprint creation provide the following secret environment
    variables in the Render Dashboard:
    - `DATABASE_URL`: Neon **pooled** PostgreSQL connection string from the
@@ -38,8 +40,27 @@ We do not create a second API or move the Prisma backend into another runtime.
    the separate authorized release procedure below. For a fresh database,
    complete the separately authorized owner-controlled bootstrap described
    below before starting the restricted web service.
-5. Trigger an explicitly authorized exact-commit staging deployment. The
-   startup command is `npm start`, with no migration or pre-deploy command.
+5. For ordinary application-only commits, the GitHub Actions staging release
+   workflow automatically deploys the exact main SHA after all applicable
+   main-push CI workflows succeed. The startup command is `npm start`, with no
+   migration or pre-deploy command. Configure the GitHub repository settings
+   before enabling the workflow:
+   - Secret `RENDER_API_KEY`: a Render API key scoped to **Deploys: Read** and
+     **Deploys: Run** only; do not use an account-wide key with service/config
+     write permissions.
+   The workflow waits for CI, Pilot app CI, Staging read-only smoke and every
+   other main-push workflow present for the exact SHA. A failed pre-deploy
+   staging smoke against the old version is advisory only; the same read-only
+   smoke must pass against the newly deployed version before the release job
+   succeeds. It verifies that the SHA
+   is still main HEAD, reads the latest successful Render deploy, and compares
+   every intervening file. If `prisma/**`, SQL files or migration directories
+   changed since that live deploy, it skips automatic deployment and reports
+   the migration gate. Apply and verify migrations through the separate
+   authorized release procedure, then manually deploy that exact main SHA.
+   That successful live deployment advances the baseline and automatically
+   re-enables deploys for subsequent application-only commits. Never bypass
+   this gate by manually deploying before migration acceptance.
 6. Confirm `GET /api/ready` returns HTTP 200 with
    `{"status":"ready"}`, and `GET /api/session` returns
    `{"authenticated":false}` for an anonymous client. Run the existing
@@ -86,7 +107,10 @@ We do not create a second API or move the Prisma backend into another runtime.
 - Require separate Founder authorization for the exact staging target, main
   commit/tree, migration inventory and file checksums. Confirm existing migration
   history, CI clean-start/upgrade, and disabled execution flags. Check external
-  deployment triggers; keep auto-deploy and Blueprint auto-sync off.
+  deployment triggers; keep Render-native auto-deploy and Blueprint auto-sync
+  off. The controlled GitHub Actions workflow must detect pending DB changes
+  against the last live deployment and skip until the separately authorized
+  migration and exact-commit deployment are complete.
 - Fence and suspend the web service, verify worker drain, active leases,
   advisory locks and financial reservations. Preserve unresolved billing as an
   explicitly approved fenced deferral, never replay or refund automatically.
@@ -130,7 +154,10 @@ Prefer rollback to a compatible restricted application build with the inert addi
 
 ## Release safeguards
 
-- `autoDeployTrigger: off`: no production changes on GitHub merge.
+- `autoDeployTrigger: off`: Render itself never deploys directly on GitHub merge.
+  The controlled GitHub Actions workflow is the only automatic staging release
+  path; it requires successful exact-SHA CI and blocks while database changes
+  remain between the latest live deploy and the target commit.
 - Keep service count to one instance; existing login rate limiting is
   process-memory based. A future multi-instance rollout needs a shared limiter.
 - Web startup and build must remain migration-free; the separate migration
