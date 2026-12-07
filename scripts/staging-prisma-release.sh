@@ -4,15 +4,15 @@ set -euo pipefail
 umask 077
 fail() { echo "::error::$1"; exit 1; }
 
-[[ "\${GITHUB_EVENT_NAME:-}" == workflow_dispatch || "\${GITHUB_EVENT_NAME:-}" == workflow_run ]] || fail 'Unsupported release event'
-[[ "\${GITHUB_REF:-}" == refs/heads/main ]] || fail 'Release must run from main'
-[[ "\${GITHUB_RUN_ATTEMPT:-}" == 1 ]] || fail 'A release attempt may not be replayed; reconcile the previous attempt'
-[[ "\${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ && "\${GITHUB_SHA:-}" == "$TARGET_SHA" ]] || fail 'Target SHA does not match the workflow event'
-[[ "\${RENDER_SERVICE_ID:-}" == srv-dbpbv3on74is73dh4ep0 ]] || fail 'Wrong Render service'
-[[ "\${APPROVED_MIGRATION:-}" == 20261207120000_ai99_b2b_organization_discovery ]] || fail 'Migration is outside the one-time release allowlist'
-[[ "\${APPROVED_CHECKSUM:-}" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing canonical migration checksum'
+[[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch || "${GITHUB_EVENT_NAME:-}" == workflow_run ]] || fail 'Unsupported release event'
+[[ "${GITHUB_REF:-}" == refs/heads/main ]] || fail 'Release must run from main'
+[[ "${GITHUB_RUN_ATTEMPT:-}" == 1 ]] || fail 'A release attempt may not be replayed; reconcile the previous attempt'
+[[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ && "${GITHUB_SHA:-}" == "$TARGET_SHA" ]] || fail 'Target SHA does not match the workflow event'
+[[ "${RENDER_SERVICE_ID:-}" == srv-dbpbv3on74is73dh4ep0 ]] || fail 'Wrong Render service'
+[[ "${APPROVED_MIGRATION:-}" == 20261207120000_ai99_b2b_organization_discovery ]] || fail 'Migration is outside the one-time release allowlist'
+[[ "${APPROVED_CHECKSUM:-}" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing canonical migration checksum'
 for name in DATABASE_URL DIRECT_URL STAGING_RUNTIME_DIRECT_URL NEON_RELEASE_API_KEY RENDER_MAINTENANCE_API_KEY; do
-  [[ -n "\${!name:-}" ]] || fail "Missing release secret: $name"
+  [[ -n "${!name:-}" ]] || fail "Missing release secret: $name"
 done
 [[ "$DATABASE_URL" == "$DIRECT_URL" ]] || fail 'Direct migration-owner URL required'
 command -v psql >/dev/null || fail 'PostgreSQL client missing'
@@ -31,7 +31,7 @@ for (const [key, role] of expected) {
       decodeURIComponent(u.username) !== role ||
       !['require', 'verify-full'].includes(u.searchParams.get('sslmode')) ||
       u.searchParams.has('options')) {
-    throw new Error(\`Unapproved staging connection for \${key}\`);
+    throw new Error(\`Unapproved staging connection for ${key}\`);
   }
 }
 JS
@@ -102,7 +102,7 @@ drain() {
   [[ "$(owner -c "SELECT count(*) FROM \"ResearchPersonSourceJob\" WHERE status = 'RUNNING' AND (\"leaseUntil\" IS NULL OR \"leaseUntil\" > now())")" == 0 ]] || fail 'Active person-source job'
   local balance
   balance="$(owner -c "SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status = 'RESERVED'")"
-  [[ "$balance" == 0:0 || ( "$balance" == 1:3 && "\${DEFER_THREE_CENTS:-}" == true ) ]] || fail 'Unexpected financial reservation; expected only the approved 3-cent deferral'
+  [[ "$balance" == 0:0 || ( "$balance" == 1:3 && "${DEFER_THREE_CENTS:-}" == true ) ]] || fail 'Unexpected financial reservation; expected only the approved 3-cent deferral'
 }
 drain
 fresh
@@ -205,7 +205,7 @@ neon "$project/branches/$recovery" | jq -e --arg parent "$staging" '.branch.pare
 recovery_owner="$(neon "$project/connection_uri?branch_id=$recovery&database_name=snapycall_pilot&role_name=ai98_staging_migration_owner&pooled=false" | jq -er '.uri')"
 recovery_runtime="$(neon "$project/connection_uri?branch_id=$recovery&database_name=snapycall_pilot&role_name=ai98_staging_runtime&pooled=false" | jq -er '.uri')"
 for spec in "$recovery_owner:ai98_staging_migration_owner" "$recovery_runtime:ai98_staging_runtime"; do
-  uri="\${spec%:*}"; role="\${spec##*:}"
+  uri="${spec%:*}"; role="${spec##*:}"
   node -e 'const u=new URL(process.argv[1]); if (!["postgres:","postgresql:"].includes(u.protocol) || decodeURIComponent(u.username)!==process.argv[2] || u.pathname!=="/snapycall_pilot" || u.searchParams.get("sslmode")!=="require") process.exit(1)' "$uri" "$role" || fail 'Recovery connection identity mismatch'
 done
 schema_snapshot "$recovery_owner" "$work/schema-recovery"
