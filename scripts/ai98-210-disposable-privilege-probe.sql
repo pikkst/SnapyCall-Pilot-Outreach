@@ -34,8 +34,16 @@ BEGIN
     OR EXISTS (SELECT 1 FROM pg_database WHERE datdba=(SELECT oid FROM pg_roles WHERE rolname=current_user)) THEN
     RAISE EXCEPTION 'Runtime owns database objects';
   END IF;
+  -- 34 AI98 relations + the 2 AI99 B2B relations. Reviewed on 2026-12-07 as
+  -- this tripwire requires: "B2bDiscoveryCampaign" and
+  -- "B2bOrganizationObservation" are deliberately absent from `reads`,
+  -- `full_updates` and `deletes`, so the loop below now asserts that the AI98
+  -- research runtime login has NO privilege of any kind on either of them. It
+  -- has no reason to read B2B organization data, the grants script issues no
+  -- wildcard future grant, and its ALTER DEFAULT PRIVILEGES already revokes
+  -- all from this login, so the correct ACL for a new table is none.
   IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND c.relkind IN ('r','p')) <> 34 THEN
+      WHERE n.nspname='public' AND c.relkind IN ('r','p')) <> 36 THEN
     RAISE EXCEPTION 'Unexpected relation inventory; review before changing ACL';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace

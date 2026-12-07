@@ -264,20 +264,48 @@ export function isOfficialSecEdgarLocator(locator: unknown): boolean {
  * a source-cited fact rather than a model assertion or a search snippet. A
  * candidate is still only a candidate: it carries no evidence and no identity
  * until the per-organization request is independently retrieved and projected.
+ *
+ * `selects` NARROWS the index and nothing else. It is an optional predicate over
+ * the row's own published name, applied after that name has been normalized and
+ * after the per-organization deduplication, and it can only remove rows. Three
+ * properties make it safe to pass a partner's search query in through it:
+ *
+ *   - It cannot add, rename, reorder or rewrite a candidate. A selected row is
+ *     byte-for-byte the row an unfiltered read would have produced.
+ *   - A predicate that throws is treated as "does not select", so a caller
+ *     cannot turn a bad predicate into a broken index read.
+ *   - Rows it removes are counted in `filtered`, SEPARATELY from `skipped`.
+ *     That separation is the point: `skipped` means the index row was unusable
+ *     and is a data-quality signal, while `filtered` means the row was fine and
+ *     simply not asked for. Folding a search's misses into `skipped` would make
+ *     every narrow search look like a corrupt index.
+ *
+ * Without a predicate the scan still stops at the ceiling, exactly as before.
+ * With one it must read on past non-matching rows to find the ceiling's worth of
+ * matches, which is bounded by the response byte cap the transport enforces.
  */
 export function parseSecEdgarCandidateIndex(
   payload: unknown,
   limit: number = MAX_SEC_EDGAR_CANDIDATES,
-): { readonly candidates: readonly SecEdgarCandidate[]; readonly skipped: number } {
+  { selects = null }: {
+    readonly selects?: ((candidateName: string) => boolean) | null;
+  } = {},
+): {
+  readonly candidates: readonly SecEdgarCandidate[];
+  readonly skipped: number;
+  readonly filtered: number;
+} {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return { candidates: Object.freeze([]), skipped: 0 };
+    return { candidates: Object.freeze([]), skipped: 0, filtered: 0 };
   }
   const ceiling = Number.isInteger(limit) && limit > 0
     ? Math.min(limit, MAX_SEC_EDGAR_CANDIDATES)
     : MAX_SEC_EDGAR_CANDIDATES;
+  const select = typeof selects === "function" ? selects : null;
   const candidates: SecEdgarCandidate[] = [];
   const seen = new Set<string>();
   let skipped = 0;
+  let filtered = 0;
   let position = 0;
   for (const entry of Object.values(payload as Record<string, unknown>)) {
     if (candidates.length >= ceiling) break;
@@ -304,13 +332,25 @@ export function parseSecEdgarCandidateIndex(
       continue;
     }
     seen.add(reference.normalizedValue);
+    if (select !== null) {
+      let selected = false;
+      try {
+        selected = select(sourceName) === true;
+      } catch {
+        selected = false;
+      }
+      if (!selected) {
+        filtered += 1;
+        continue;
+      }
+    }
     candidates.push(Object.freeze({
       cik: reference.normalizedValue,
       sourceName,
       indexPosition: position,
     }));
   }
-  return { candidates: Object.freeze(candidates), skipped };
+  return { candidates: Object.freeze(candidates), skipped, filtered };
 }
 
 export interface SecEdgarProjectionInput {

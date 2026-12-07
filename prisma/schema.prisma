@@ -114,6 +114,7 @@ model Partner {
   memberships PartnerMembership[]
   candidates Candidate[]
   researchCampaigns ResearchCampaign[]
+  b2bDiscoveryCampaigns B2bDiscoveryCampaign[]
   drafts OutreachDraft[]
   candidateEvidence CandidateEvidence[]
   directEmailObservations CandidateDirectEmailObservation[]
@@ -655,4 +656,119 @@ model ResearchCampaignRun {
   updatedAt DateTime @updatedAt
   @@index([status, approvedAt])
   @@index([workspaceId, ownerId])
+}
+
+// AI99 B2B workspace — the first persisted organization discovery slice.
+//
+// A campaign is ONE bounded, owner-triggered pass over one permitted public
+// organization source. It is not a B2C research campaign and shares no table
+// with one: the two have different evidence contracts, different sources and
+// different ceilings, and merging them would make either contract unreadable.
+//
+// NOTHING HERE AUTHORIZES CONTACT. There is no person, no mailbox, no email and
+// no send state in either table, by design. Discovering an organization is not
+// permission to contact anyone at it (AGENTS.md §4.5).
+model B2bDiscoveryCampaign {
+  id String @id @default(cuid())
+  workspaceId String
+  workspace Partner @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  ownerId String
+  // Client-supplied, so a retried POST is recognizably the same request.
+  idempotencyKey String
+  // The query as typed, its comparison form, and the digest of that form. All
+  // three, because the partner must see what they asked, the run must select
+  // deterministically, and a stored result must be tied to the exact question.
+  queryText String
+  queryCanonical String
+  queryDigest String @db.Char(64)
+  queryVersion String
+  // The source and the exact contract versions that produced the result. A
+  // later contract revision must not silently reinterpret a stored run.
+  registerCode String
+  capabilityVersion String
+  discoveryVersion String
+  maxOrganizations Int
+  // QUEUED, RUNNING, COMPLETED, PARTIAL, FAILED, AMBIGUOUS. An AMBIGUOUS run
+  // may or may not have reached the source and is never replayed automatically.
+  status String @default("QUEUED")
+  attempt Int @default(0)
+  // A fencing token: a stale executor must not commit a result.
+  runLeaseToken String?
+  runLeaseUntil DateTime?
+  // Bounded allowlisted codes from the discovery vocabulary. Never a host, a
+  // path, a header or any value read from the source.
+  failureCode String?
+  refusalCode String?
+  retryClass String?
+  runDigest String? @db.Char(64)
+  // Stage denominators and rejection-reason counts: integers keyed by codes
+  // from the two allowlists. An uninstrumented stage stays absent, never zero.
+  funnel Json?
+  reasonCounts Json?
+  organizationsFound Int @default(0)
+  // Real traffic the source saw, access-policy reads included.
+  httpRequestsIssued Int @default(0)
+  startedAt DateTime?
+  completedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  organizations B2bOrganizationObservation[]
+  @@unique([workspaceId, ownerId, idempotencyKey])
+  @@index([workspaceId, ownerId, createdAt])
+  @@index([status, runLeaseUntil])
+}
+
+// One organization a bounded run retrieved, projected and qualified, with the
+// provenance needed to re-derive it. A row exists only for an outcome
+// `mayPresentToReviewer` accepts, so every row carries a verified name.
+model B2bOrganizationObservation {
+  id String @id @default(cuid())
+  campaignId String
+  campaign B2bDiscoveryCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  // Denormalized tenant columns, so a cross-tenant read is refused by the row
+  // filter itself and not only by a join the caller must remember to write.
+  workspaceId String
+  ownerId String
+  registerCode String
+  jurisdiction String
+  // Present because the qualifier refuses an unverified name outright. The
+  // field status is stored anyway, so the contract is readable from the row.
+  organizationName String
+  organizationNameFieldStatus String
+  entityType String?
+  entityTypeFieldStatus String
+  registrationStatus String?
+  registrationStatusFieldStatus String
+  // The register's own bounded address parts, not a flattened guess.
+  registeredAddress Json?
+  registeredAddressFieldStatus String
+  // The source could not establish this at all; recorded rather than omitted.
+  verifiedOfficialWebsiteFieldStatus String
+  // A SUPPLEMENTARY reference. `supplementaryMayEstablishIdentity` is stored and
+  // CHECK-constrained to false for SEC_CIK so no later writer can promote it.
+  supplementaryReferenceKind String
+  supplementaryReferenceValue String
+  supplementaryMayEstablishIdentity Boolean @default(false)
+  // The identity axis, stated honestly: no state-issued identifier was observed.
+  registryIdentifier String?
+  registryIdentifierStatus String
+  registryIdentified Boolean @default(false)
+  // Provenance: where it came from, when, and digests over the exact bytes.
+  sourceUrl String @db.VarChar(2048)
+  observedAt DateTime
+  responseContentDigest String @db.Char(64)
+  evidenceDigest String @db.Char(64)
+  deduplicationKey String @db.Char(64)
+  qualificationOutcome String
+  qualificationPolicyVersion String
+  projectionPolicyVersion String
+  organizationVersion String
+  capabilityVersion String
+  stateOfIncorporationHint String?
+  createdAt DateTime @default(now())
+  // Conflict-safe dedup: the same organization cannot land twice in one
+  // campaign, so a retry that re-reaches the source is idempotent at the row.
+  @@unique([campaignId, deduplicationKey])
+  @@index([workspaceId, ownerId, campaignId])
+  @@index([campaignId, organizationName])
 }

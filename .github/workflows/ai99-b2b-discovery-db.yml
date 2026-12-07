@@ -1,0 +1,232 @@
+name: AI99 B2B organization discovery PostgreSQL integration
+
+# The slice's persisted contracts — tenant isolation, campaign idempotency, the
+# attempt bound, lease fencing and the database-level refusal to promote a
+# supplementary SEC reference into a registry identity — only hold against a real
+# PostgreSQL 17. This workflow proves them twice: on a database built from
+# nothing, and on one that already carried B2C data before the migration ran.
+#
+# Every database here is a throwaway service container. No step targets a shared
+# or deployed database, and no step performs a live third-party fetch: the
+# integration test drives the discovery engine through an injected transport.
+
+on:
+  pull_request:
+    paths:
+      - "server/b2b-organization-campaign.js"
+      - "server/b2b-organization-run.js"
+      - "server/b2b-organization-discovery.js"
+      - "server/b2b/**"
+      - "server/index.js"
+      - "src/b2b-workspace.js"
+      - "src/b2b-workspace.d.ts"
+      - "web/b2b-workspace.tsx"
+      - "web/main.tsx"
+      - "test/b2b-organization-campaign.test.js"
+      - "test/b2b-organization-persistence.postgres.integration.test.js"
+      - "test/b2b-organization-query.test.js"
+      - "test/b2b-workspace-contract.test.js"
+      - "test/b2b-workspace-ui-contract.test.js"
+      - "test/b2b-offline-isolation.test.js"
+      - "prisma/**"
+      - ".github/workflows/ai99-b2b-discovery-db.yml"
+  push:
+    branches: [main]
+    paths:
+      - "server/b2b-organization-campaign.js"
+      - "server/b2b-organization-run.js"
+      - "server/b2b-organization-discovery.js"
+      - "server/b2b/**"
+      - "server/index.js"
+      - "src/b2b-workspace.js"
+      - "src/b2b-workspace.d.ts"
+      - "web/b2b-workspace.tsx"
+      - "web/main.tsx"
+      - "test/b2b-organization-campaign.test.js"
+      - "test/b2b-organization-persistence.postgres.integration.test.js"
+      - "test/b2b-organization-query.test.js"
+      - "test/b2b-workspace-contract.test.js"
+      - "test/b2b-workspace-ui-contract.test.js"
+      - "test/b2b-offline-isolation.test.js"
+      - "prisma/**"
+      - ".github/workflows/ai99-b2b-discovery-db.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  b2b-postgres-integration:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        migration: [clean-start, upgrade]
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: snapycall_b2b_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d snapycall_b2b_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgresql://test:test@localhost:5432/snapycall_b2b_ci?schema=public
+      DIRECT_URL: postgresql://test:test@localhost:5432/snapycall_b2b_ci?schema=public
+      B2B_TEST_POSTGRES: isolated-ci
+      MIGRATION: 20261207120000_ai99_b2b_organization_discovery
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+
+      # The offline contracts first: if the pure layer leaked a transport, a
+      # filesystem read or a campaign concern, nothing below is worth running.
+      - name: Offline contracts
+        run: >-
+          node --test
+          test/b2b-offline-isolation.test.js
+          test/b2b-organization-query.test.js
+          test/b2b-organization-campaign.test.js
+          test/b2b-workspace-contract.test.js
+          test/b2b-workspace-ui-contract.test.js
+
+      - name: Canonical clean-start
+        if: matrix.migration == 'clean-start'
+        run: npx prisma migrate deploy
+
+      # UPGRADE LEG. Everything up to but excluding this slice's migration is
+      # applied first, then real B2C data is written, so the migration is proved
+      # against a populated database rather than an empty one.
+      - name: Apply every migration before this slice
+        if: matrix.migration == 'upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv "prisma/migrations/$MIGRATION" "$RUNNER_TEMP/$MIGRATION"
+          test ! -d "prisma/migrations/$MIGRATION"
+          npx prisma migrate deploy
+
+      - name: Seed pre-existing B2C data
+        if: matrix.migration == 'upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PGPASSWORD=test
+          psql -X -h localhost -U test -d snapycall_b2b_ci -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO "Partner" ("id", "name", "createdAt")
+            VALUES ('wsb2bupgrade0001', 'Upgrade fixture workspace', now());
+          INSERT INTO "ResearchCampaign"
+            ("id", "workspaceId", "ownerId", "idempotencyKey", "query",
+             "targetCount", "planVersion", "createdAt", "updatedAt")
+            VALUES ('cb2cupgrade00001', 'wsb2bupgrade0001', 'ownerb2bupgrade1',
+                    'ai99-upgrade-fixture-key', 'existing b2c campaign',
+                    5, 'upgrade-fixture-v1', now(), now());
+          SQL
+
+      # A migration that half-applies leaves a database no later migration can
+      # reason about. The whole file is one transaction, so an injected failure
+      # after the last DDL statement must leave nothing behind at all.
+      - name: Prove the migration is atomic
+        if: matrix.migration == 'upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PGPASSWORD=test
+          db=(psql -X -h localhost -U test -d snapycall_b2b_ci -v ON_ERROR_STOP=1)
+          sed '/^COMMIT;$/i SELECT 1/0;' "$RUNNER_TEMP/$MIGRATION/migration.sql" \
+            > "$RUNNER_TEMP/b2b-rollback.sql"
+          if "${db[@]}" -f "$RUNNER_TEMP/b2b-rollback.sql" > "$RUNNER_TEMP/b2b-rollback.log" 2>&1; then
+            echo "Expected the injected transaction failure"; exit 1
+          fi
+          grep -F 'division by zero' "$RUNNER_TEMP/b2b-rollback.log"
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('B2bDiscoveryCampaign','B2bOrganizationObservation')")" = 0
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'B2b%_check'")" = 0
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM \"_prisma_migrations\" WHERE migration_name='$MIGRATION'")" = 0
+          echo "An injected post-DDL failure rolled this migration back whole"
+
+      - name: Canonical upgrade
+        if: matrix.migration == 'upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv "$RUNNER_TEMP/$MIGRATION" "prisma/migrations/$MIGRATION"
+          npx prisma migrate deploy
+
+      - name: The upgrade preserved the pre-existing B2C row verbatim
+        if: matrix.migration == 'upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PGPASSWORD=test
+          db=(psql -X -h localhost -U test -d snapycall_b2b_ci -v ON_ERROR_STOP=1)
+          test "$("${db[@]}" -Atc "SELECT \"query\" FROM \"ResearchCampaign\" WHERE id='cb2cupgrade00001'")" = 'existing b2c campaign'
+          test "$("${db[@]}" -Atc "SELECT \"targetCount\" || '/' || \"planVersion\" || '/' || \"status\" FROM \"ResearchCampaign\" WHERE id='cb2cupgrade00001'")" = '5/upgrade-fixture-v1/QUEUED'
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM \"ResearchCampaign\"")" = 1
+          # The migration creates structure, never rows: an upgraded database
+          # must not acquire invented B2B history.
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM \"B2bDiscoveryCampaign\"")" = 0
+          test "$("${db[@]}" -Atc "SELECT count(*) FROM \"B2bOrganizationObservation\"")" = 0
+
+      # Both legs converge here: identical schema, no drift from the datamodel,
+      # and the full persisted contract suite.
+      - run: npx prisma validate
+      - run: npx prisma generate
+      - run: npx prisma migrate status
+      # Scoped to this slice on purpose. The repository already carries
+      # pre-existing drift in older AI98 tables (indexes and two `updatedAt`
+      # defaults), which is out of this slice's scope and must not be hidden by
+      # a gate here nor allowed to fail it. The diff is printed in full so a
+      # reviewer sees that drift, and only drift in the two new tables fails.
+      - name: This slice's tables do not drift from the datamodel
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx prisma migrate diff \
+            --from-url "$DATABASE_URL" \
+            --to-schema-datamodel prisma/schema.prisma \
+            --exit-code > "$RUNNER_TEMP/b2b-drift.txt" && drift=0 || drift=$?
+          cat "$RUNNER_TEMP/b2b-drift.txt"
+          if [ "$drift" != 0 ] && grep -qiE 'B2b(DiscoveryCampaign|OrganizationObservation)' "$RUNNER_TEMP/b2b-drift.txt"; then
+            echo "This slice's tables drifted from the schema"; exit 1
+          fi
+
+      - name: Persisted contracts
+        run: node --test test/b2b-organization-persistence.postgres.integration.test.js
+
+      - name: The two new tables are structurally identical on both legs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PGPASSWORD=test
+          psql -X -h localhost -U test -d snapycall_b2b_ci -Atc "
+            SELECT table_name || '.' || column_name || ':' || data_type || ':' || is_nullable
+            FROM information_schema.columns
+            WHERE table_schema='public'
+              AND table_name IN ('B2bDiscoveryCampaign','B2bOrganizationObservation')
+            ORDER BY table_name, column_name" > "$RUNNER_TEMP/b2b-columns.txt"
+          psql -X -h localhost -U test -d snapycall_b2b_ci -Atc "
+            SELECT conname || ':' || contype::text FROM pg_constraint
+            WHERE conrelid::regclass::text IN ('\"B2bDiscoveryCampaign\"','\"B2bOrganizationObservation\"')
+            ORDER BY conname" >> "$RUNNER_TEMP/b2b-columns.txt"
+          sha256sum "$RUNNER_TEMP/b2b-columns.txt"
+          cat "$RUNNER_TEMP/b2b-columns.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          # Schema shape and constraint names only: no row data, no query text
+          # and no third-party response is written to this file.
+          name: ai99-b2b-schema-${{ matrix.migration }}
+          path: ${{ runner.temp }}/b2b-columns.txt
+          if-no-files-found: ignore
+          retention-days: 7
