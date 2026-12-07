@@ -58,14 +58,14 @@ jobs:
               if [[ "$count" -eq 0 ]]; then core_present=false; fi
             done
 
-            failed="$(jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion != "success") | "\(.name): \(.conclusion)"' <<<"$response")"
+            failed="$(jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion != "success" and !(.name == "Staging read-only smoke" and .conclusion == "failure")) | "\(.name): \(.conclusion)"' <<<"$response")"
             if [[ -n "$failed" ]]; then
               echo "$failed"
               echo "::error::A main-push workflow failed for $TARGET_SHA; staging deploy is blocked."
               exit 1
             fi
 
-            all_completed="$(jq '[.workflow_runs[]] | length > 0 and all(.[]; .status == "completed" and .conclusion == "success")' <<<"$response")"
+            all_completed="$(jq '[.workflow_runs[]] | length > 0 and all(.[]; .status == "completed" and (.conclusion == "success" or (.name == "Staging read-only smoke" and .conclusion == "failure")))' <<<"$response")"
             signature="$(jq -c '[.workflow_runs[] | {id, name, status, conclusion}] | sort_by(.id)' <<<"$response")"
             if [[ "$core_present" == true && "$all_completed" == true ]]; then
               if [[ "$signature" == "$previous_signature" ]]; then
@@ -74,7 +74,11 @@ jobs:
                 stable_polls=0
               fi
               if (( stable_polls >= 2 )); then
-                echo "All push workflows for $TARGET_SHA completed successfully."
+                echo "All required push workflows for $TARGET_SHA completed successfully."
+                smoke_conclusion="$(jq -r '[.workflow_runs[] | select(.name == "Staging read-only smoke")] | .[0].conclusion // "unknown"' <<<"$response")"
+                if [[ "$smoke_conclusion" == "failure" ]]; then
+                  echo "::notice::Pre-deploy staging smoke failed against the old deployment; the same read-only smoke remains mandatory after the new deployment."
+                fi
                 break
               fi
               previous_signature="$signature"
