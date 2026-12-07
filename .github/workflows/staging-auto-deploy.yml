@@ -57,7 +57,7 @@ jobs:
               if [[ "$count" -eq 0 ]]; then core_present=false; fi
             done
 
-            failed="$(jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion != "success") | "(.name): (.conclusion)"' <<<"$response")"
+            failed="$(jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion != "success") | "\(.name): \(.conclusion)"' <<<"$response")"
             if [[ -n "$failed" ]]; then
               echo "$failed"
               echo "::error::A main-push workflow failed for $TARGET_SHA; staging deploy is blocked."
