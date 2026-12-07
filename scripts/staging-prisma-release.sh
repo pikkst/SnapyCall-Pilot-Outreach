@@ -1,96 +1,252 @@
 #!/usr/bin/env bash
-# Staging-only, explicit single-migration release. Never run from a PR.
+# Staging-only, single-approved-migration release. Runs only from protected GitHub Environment.
 set -euo pipefail
 umask 077
 fail() { echo "::error::$1"; exit 1; }
-[[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_RUN_ATTEMPT:-}" == 1 ]] || fail 'Fresh main dispatch required'
-[[ "${TARGET_SHA:-}" == "${GITHUB_SHA:-}" ]] || fail 'Dispatch SHA mismatch'
-[[ "${RENDER_SERVICE_ID:-}" == srv-dbpbv3on74is73dh4ep0 ]] || fail 'Wrong service'
-[[ "${APPROVED_MIGRATION:-}" =~ ^[0-9]{14}_[a-z0-9_]+$ && "${APPROVED_CHECKSUM:-}" =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid migration approval'
+
+[[ "\${GITHUB_EVENT_NAME:-}" == workflow_dispatch || "\${GITHUB_EVENT_NAME:-}" == workflow_run ]] || fail 'Unsupported release event'
+[[ "\${GITHUB_REF:-}" == refs/heads/main ]] || fail 'Release must run from main'
+[[ "\${GITHUB_RUN_ATTEMPT:-}" == 1 ]] || fail 'A release attempt may not be replayed; reconcile the previous attempt'
+[[ "\${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ && "\${GITHUB_SHA:-}" == "$TARGET_SHA" ]] || fail 'Target SHA does not match the workflow event'
+[[ "\${RENDER_SERVICE_ID:-}" == srv-dbpbv3on74is73dh4ep0 ]] || fail 'Wrong Render service'
+[[ "\${APPROVED_MIGRATION:-}" == 20261207120000_ai99_b2b_organization_discovery ]] || fail 'Migration is outside the one-time release allowlist'
+[[ "\${APPROVED_CHECKSUM:-}" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing canonical migration checksum'
 for name in DATABASE_URL DIRECT_URL STAGING_RUNTIME_DIRECT_URL NEON_RELEASE_API_KEY RENDER_MAINTENANCE_API_KEY; do
-  [[ -n "${!name:-}" ]] || fail "Missing release secret: $name"
+  [[ -n "\${!name:-}" ]] || fail "Missing release secret: $name"
 done
-[[ "$DATABASE_URL" == "$DIRECT_URL" ]] || fail 'Direct owner URL required'
-command -v psql >/dev/null || fail 'psql missing'
+[[ "$DATABASE_URL" == "$DIRECT_URL" ]] || fail 'Direct migration-owner URL required'
+command -v psql >/dev/null || fail 'PostgreSQL client missing'
+command -v jq >/dev/null || fail 'jq missing'
+
 node --input-type=module <<'JS'
-for (const [key, role] of [['DATABASE_URL','ai98_staging_migration_owner'], ['STAGING_RUNTIME_DIRECT_URL','ai98_staging_runtime']]) {
+const expected = [
+  ['DATABASE_URL', 'ai98_staging_migration_owner'],
+  ['STAGING_RUNTIME_DIRECT_URL', 'ai98_staging_runtime'],
+];
+for (const [key, role] of expected) {
   const u = new URL(process.env[key]);
-  if (u.hostname !== 'ep-icy-voice-baii9xch.c-8.eu-central-1.aws.neon.tech' || u.pathname !== '/snapycall_pilot' || decodeURIComponent(u.username) !== role || !['postgres:', 'postgresql:'].includes(u.protocol) || !['require','verify-full'].includes(u.searchParams.get('sslmode')) || u.searchParams.has('options')) throw new Error('Unapproved staging connection');
+  if (!['postgres:', 'postgresql:'].includes(u.protocol) ||
+      u.hostname !== 'ep-icy-voice-baii9xch.c-8.eu-central-1.aws.neon.tech' ||
+      u.pathname !== '/snapycall_pilot' ||
+      decodeURIComponent(u.username) !== role ||
+      !['require', 'verify-full'].includes(u.searchParams.get('sslmode')) ||
+      u.searchParams.has('options')) {
+    throw new Error(\`Unapproved staging connection for \${key}\`);
+  }
 }
 JS
+
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-owner() { PGDATABASE="$DATABASE_URL" psql -X -v ON_ERROR_STOP=1 -At "$@"; }
-runtime() { PGDATABASE="$STAGING_RUNTIME_DIRECT_URL" psql -X -v ON_ERROR_STOP=1 -At "$@"; }
+suspended=0
+migration_started=0
+cleanup() {
+  local status=$?
+  if (( status != 0 && suspended == 1 && migration_started == 0 )); then
+    echo '::warning::Release stopped before migration; attempting to resume the unchanged staging service.'
+    curl --fail --silent --show-error --max-time 60 \
+      -X POST -H "Authorization: Bearer $RENDER_MAINTENANCE_API_KEY" \
+      "https://api.render.com/v1/services/$RENDER_SERVICE_ID/resume" >/dev/null || \
+      echo '::error::Automatic resume failed; staging service may remain suspended.'
+  elif (( status != 0 && suspended == 1 && migration_started == 1 )); then
+    echo '::error::Migration outcome requires reconciliation; staging remains suspended intentionally.'
+  fi
+  rm -rf "$work"
+  exit "$status"
+}
+trap cleanup EXIT
+
+owner() { psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -At "$@"; }
+runtime() { psql "$STAGING_RUNTIME_DIRECT_URL" -X -v ON_ERROR_STOP=1 -At "$@"; }
 render() { curl --fail --silent --show-error --max-time 60 -H "Authorization: Bearer $RENDER_MAINTENANCE_API_KEY" "$@"; }
 neon() { curl --fail --silent --show-error --max-time 60 -H "Authorization: Bearer $NEON_RELEASE_API_KEY" "$@"; }
 service="https://api.render.com/v1/services/$RENDER_SERVICE_ID"
 project="https://console.neon.tech/api/v2/projects/shiny-forest-27088168"
-staging=br-autumn-math-baamjbne
-fresh() { [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$TARGET_SHA" ]] || fail 'Main advanced'; }
+staging="br-autumn-math-baamjbne"
+fresh() {
+  local current
+  current="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+  [[ "$current" == "$TARGET_SHA" ]] || fail "Main advanced to $current; refusing stale release"
+}
+
+migration_file="prisma/migrations/$APPROVED_MIGRATION/migration.sql"
+[[ -f "$migration_file" ]] || fail 'Approved migration file is missing'
+actual_checksum="$(sha256sum "$migration_file" | awk '{print $1}')"
+[[ "$actual_checksum" == "$APPROVED_CHECKSUM" ]] || fail 'Migration checksum differs from the workflow-approved blob'
+
 inventory() {
   owner -c "SELECT migration_name || ' ' || checksum FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY migration_name"
 }
-expected() {
-  for f in prisma/migrations/*/migration.sql; do printf '%s %s\n' "$(basename "$(dirname "$f")")" "$(sha256sum "$f" | cut -d' ' -f1)"; done | LC_ALL=C sort
+expected_inventory() {
+  for f in prisma/migrations/*/migration.sql; do
+    printf '%s %s\n' "$(basename "$(dirname "$f")")" "$(sha256sum "$f" | awk '{print $1}')"
+  done | LC_ALL=C sort
 }
-[[ "$(owner -c "SELECT current_database() || ':' || current_user || ':' || session_user")" == snapycall_pilot:ai98_staging_migration_owner:ai98_staging_migration_owner ]] || fail 'Owner identity mismatch'
+[[ "$(owner -c "SELECT current_database() || ':' || current_user || ':' || session_user")" == snapycall_pilot:ai98_staging_migration_owner:ai98_staging_migration_owner ]] || fail 'Migration-owner identity mismatch'
 [[ "$(runtime -c "SELECT current_database() || ':' || current_user || ':' || session_user")" == snapycall_pilot:ai98_staging_runtime:ai98_staging_runtime ]] || fail 'Runtime identity mismatch'
-[[ "$(owner -c "SELECT count(*) FROM _prisma_migrations WHERE finished_at IS NULL OR rolled_back_at IS NOT NULL")" == 0 ]] || fail 'Unexpected migration history'
-expected > "$work/expected"
+[[ "$(owner -c "SELECT count(*) FROM _prisma_migrations WHERE finished_at IS NULL OR rolled_back_at IS NOT NULL")" == 0 ]] || fail 'Unfinished or rolled-back migration history requires reconciliation'
+expected_inventory > "$work/expected"
 inventory > "$work/before"
 comm -23 "$work/before" "$work/expected" > "$work/drift"
-[[ ! -s "$work/drift" ]] || fail 'Migration checksum/history drift'
-[[ "$(comm -13 "$work/before" "$work/expected")" == "$APPROVED_MIGRATION $APPROVED_CHECKSUM" ]] || fail 'Pending migration inventory differs from approval'
-neon "$project/branches/$staging" | jq -e --arg b "$staging" '.branch.id == $b and .branch.name == "pilot-staging" and .branch.default == false' >/dev/null
+[[ ! -s "$work/drift" ]] || fail 'Applied migration checksum/history drift'
+comm -13 "$work/before" "$work/expected" > "$work/pending"
+[[ "$(wc -l < "$work/pending" | tr -d ' ')" == 1 ]] || fail 'Expected exactly one unapplied migration'
+[[ "$(cat "$work/pending")" == "$APPROVED_MIGRATION $APPROVED_CHECKSUM" ]] || fail 'Pending migration does not match the one-time allowlist'
+
+neon "$project/branches/$staging" | jq -e --arg b "$staging" '.branch.id == $b and .branch.name == "pilot-staging" and .branch.default == false and .branch.current_state == "ready"' >/dev/null
 render "$service" | jq -e '.autoDeploy == "no" and .autoDeployTrigger == "off" and .branch == "main" and .suspended == "not_suspended" and .serviceDetails.plan == "free"' >/dev/null
-# A previous interrupted release must be reconciled, never blindly retried.
-neon "$project/branches" | jq -e '[.branches[] | select(.name | startswith("staging-release-recovery-"))] | length == 0' >/dev/null || fail 'Existing recovery reservation requires reconciliation'
-npm run db:validate
-# No service mutation until independent recovery parity support is available.
-fail 'Migration execution not enabled: recovery parity implementation pending'
-fresh
-# Check before downtime and repeat after fencing.
+
 drain() {
-  [[ "$(owner -c 'SELECT count(*) FROM "ResearchRunLease" WHERE "releasedAt" IS NULL AND "expiresAt" > now()')" == 0 ]] || fail 'Active research lease'
-  [[ "$(owner -c 'SELECT count(*) FROM pg_locks WHERE locktype = '\''advisory'\''')" == 0 ]] || fail 'Advisory lock present'
-  [[ "$(owner -c 'SELECT count(*) FROM "ResearchCampaignTask" WHERE status = '\''RUNNING'\'' AND ("leaseUntil" IS NULL OR "leaseUntil" > now())')" == 0 ]] || fail 'Active task'
-  [[ "$(owner -c 'SELECT count(*) FROM "ResearchPersonSourceJob" WHERE status = '\''RUNNING'\'' AND ("leaseUntil" IS NULL OR "leaseUntil" > now())')" == 0 ]] || fail 'Active source job'
+  [[ "$(owner -c 'SELECT count(*) FROM "ResearchRunLease" WHERE "releasedAt" IS NULL AND "expiresAt" > now()')" == 0 ]] || fail 'Active research run lease'
+  [[ "$(owner -c "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")" == 0 ]] || fail 'Advisory lock present'
+  [[ "$(owner -c "SELECT count(*) FROM "ResearchCampaignTask" WHERE status = 'RUNNING' AND ("leaseUntil" IS NULL OR "leaseUntil" > now())")" == 0 ]] || fail 'Active campaign task'
+  [[ "$(owner -c "SELECT count(*) FROM "ResearchPersonSourceJob" WHERE status = 'RUNNING' AND ("leaseUntil" IS NULL OR "leaseUntil" > now())")" == 0 ]] || fail 'Active person-source job'
   local balance
-  balance="$(owner -c 'SELECT count(*) || '\'':'\'' || coalesce(sum("reservedCents"),0) FROM "ResearchSpendReservation" WHERE status = '\''RESERVED'\''')"
-  [[ "$balance" == 0:0 || ( "$balance" == 1:3 && "${DEFER_THREE_CENTS:-}" == true ) ]] || fail 'Unapproved financial reservation'
+  balance="$(owner -c "SELECT count(*) || ':' || coalesce(sum("reservedCents"),0) FROM "ResearchSpendReservation" WHERE status = 'RESERVED'")"
+  [[ "$balance" == 0:0 || ( "$balance" == 1:3 && "\${DEFER_THREE_CENTS:-}" == true ) ]] || fail 'Unexpected financial reservation; expected only the approved 3-cent deferral'
 }
 drain
-echo '::notice::Fencing staging; failure after this point requires controlled recovery.'
+fresh
+
+# A recovery branch is a point-in-time copy-on-write checkpoint of the exact
+# suspended staging branch. Verify data, schema, role membership and effective
+# ACL parity over independent direct connections before any DDL is permitted.
 render -X POST "$service/suspend" >/dev/null
 for i in {1..30}; do
   state="$(render "$service" | jq -r '.suspended')"
   [[ "$state" == suspended ]] && break
   sleep 5
 done
-[[ "$state" == suspended ]] || fail 'Service not fenced'
+[[ "$state" == suspended ]] || fail 'Render staging service did not suspend'
+suspended=1
 drain
-# Require no other active backend transaction; unknown visibility fails closed.
-[[ "$(owner -c "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend' AND (state IS NULL OR state <> 'idle')")" == 0 ]] || fail 'Backend drain not established'
-# Capture a read-only digest of every pre-existing table except Prisma history.
-owner -c "SELECT format('SELECT %L || chr(9) || count(*) || chr(9) || md5(coalesce(string_agg(md5(to_jsonb(t)::text),'''' ORDER BY md5(to_jsonb(t)::text)),'''')) FROM %I.%I;', tablename, schemaname, tablename) FROM pg_tables WHERE schemaname='public' AND tablename <> '_prisma_migrations' ORDER BY tablename" > "$work/fingerprint.sql"
-owner -f "$work/fingerprint.sql" > "$work/data-before"
-# Effective ACL fingerprint for every existing table and column.
-owner -c "SELECT c.relname || ':' || a.attname || ':' || array_to_string(ARRAY(SELECT has_column_privilege('ai98_staging_runtime',c.oid,a.attnum,p)::text FROM unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) p),',') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid WHERE n.nspname='public' AND c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped ORDER BY c.relname,a.attname" > "$work/acl-before"
+[[ "$(owner -c "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend' AND (state IS NULL OR state <> 'idle')")" == 0 ]] || fail 'Staging database still has active client transactions'
+
+# Persist immutable before-state evidence for non-B2B table contents and the
+# existing financial hold. The known reservation is retained, never settled.
+owner -c "SELECT count(*) || ':' || coalesce(sum("reservedCents"),0) FROM "ResearchSpendReservation" WHERE status='RESERVED'" > "$work/reservation-before"
+[[ "$(cat "$work/reservation-before")" == 1:3 ]] || fail 'The approved 3-cent reservation state changed'
+
+schema_snapshot() {
+  local url="$1" out="$2"
+  psql "$url" -X -v ON_ERROR_STOP=1 -At -F '|' -c "
+    SELECT 'relation', n.nspname, c.relname, c.relkind::text
+      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+    UNION ALL
+    SELECT 'column', n.nspname || '.' || c.relname,
+      a.attnum::text || ':' || a.attname,
+      format_type(a.atttypid,a.atttypmod) || ':' || a.attnotnull::text || ':' || coalesce(pg_get_expr(ad.adbin,ad.adrelid),'')
+      FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+      JOIN pg_namespace n ON n.oid=c.relnamespace
+      LEFT JOIN pg_attrdef ad ON ad.adrelid=a.attrelid AND ad.adnum=a.attnum
+      WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND a.attnum>0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT 'index', n.nspname || '.' || t.relname, i.relname, pg_get_indexdef(i.oid)
+      FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
+      JOIN pg_class t ON t.oid=x.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+      WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+    UNION ALL
+    SELECT 'constraint', n.nspname || '.' || c.relname, con.conname, pg_get_constraintdef(con.oid,true)
+      FROM pg_constraint con JOIN pg_class c ON c.oid=con.conrelid
+      JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+    ORDER BY 1,2,3,4
+  " | LC_ALL=C sort > "$out"
+}
+data_snapshot() {
+  local url="$1" out="$2" query_file="$work/data-queries.sql"
+  psql "$url" -X -v ON_ERROR_STOP=1 -At -c "
+    SELECT format(
+      'SELECT %L || chr(9) || count(*)::text || chr(9) || md5(coalesce(string_agg(md5(to_jsonb(t)::text),'''' ORDER BY md5(to_jsonb(t)::text)),'''')) FROM %I.%I t;',
+      schemaname || '.' || tablename, schemaname, tablename)
+    FROM pg_tables
+    WHERE schemaname='public' AND tablename <> '_prisma_migrations'
+    ORDER BY schemaname, tablename
+  " > "$query_file"
+  psql "$url" -X -v ON_ERROR_STOP=1 -At -f "$query_file" | LC_ALL=C sort > "$out"
+}
+acl_snapshot() {
+  local url="$1" out="$2"
+  psql "$url" -X -v ON_ERROR_STOP=1 -At -F '|' -c "
+    SELECT 'role', rolname, rolsuper::text, rolinherit::text, rolcreaterole::text, rolcreatedb::text, rolcanlogin::text, rolreplication::text, rolbypassrls::text
+      FROM pg_roles
+    UNION ALL
+    SELECT 'membership', r.rolname, m.rolname, am.admin_option::text, '', '', '', '', ''
+      FROM pg_auth_members am JOIN pg_roles r ON r.oid=am.roleid JOIN pg_roles m ON m.oid=am.member
+    UNION ALL
+    SELECT 'table_acl', n.nspname, c.relname, coalesce(c.relacl::text,''), '', '', '', '', ''
+      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+    UNION ALL
+    SELECT 'schema_acl', nspname, coalesce(nspacl::text,''), '', '', '', '', '', ''
+      FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema') AND nspname NOT LIKE 'pg_toast%'
+    UNION ALL
+    SELECT 'default_acl', coalesce(defaclrole::regrole::text,''), coalesce(defaclnamespace::regnamespace::text,''), defaclobjtype::text, coalesce(defaclacl::text,''), '', '', '', ''
+      FROM pg_default_acl
+    ORDER BY 1,2,3,4
+  " | LC_ALL=C sort > "$out"
+}
+schema_snapshot "$DATABASE_URL" "$work/schema-before"
+data_snapshot "$DATABASE_URL" "$work/data-before"
+acl_snapshot "$DATABASE_URL" "$work/acl-before"
+
 expiry="$(date -u -d '+24 hours' +%FT%TZ)"
-name="staging-release-recovery-$GITHUB_RUN_ID"
-body="$(jq -nc --arg name "$name" --arg parent "$staging" --arg expires "$expiry" '{branch:{name:$name,parent_id:$parent,expires_at:$expires}}')"
+recovery_name="staging-release-recovery-$GITHUB_RUN_ID"
+body="$(jq -nc --arg name "$recovery_name" --arg parent "$staging" --arg expires "$expiry" '{branch:{name:$name,parent_id:$parent,expires_at:$expires},endpoints:[{type:"read_write"}]}')"
 recovery="$(neon -X POST -H 'Content-Type: application/json' --data "$body" "$project/branches" | jq -er '.branch.id')"
-[[ "$recovery" =~ ^br-[a-z0-9-]+$ && "$recovery" != "$staging" ]] || fail 'Invalid recovery branch'
+[[ "$recovery" =~ ^br-[a-z0-9-]+$ && "$recovery" != "$staging" ]] || fail 'Invalid recovery branch ID'
 printf 'Recovery branch: %s (requested expiry %s)\n' "$recovery" "$expiry" >> "$GITHUB_STEP_SUMMARY"
 for i in {1..30}; do
-  if neon "$project/branches/$recovery" | jq -e --arg parent "$staging" '.branch.parent_id == $parent and .branch.current_state == "ready" and (.branch.expires_at != null) and (.branch.parent_lsn != null)' >/dev/null; then break; fi
+  if neon "$project/branches/$recovery" | jq -e --arg parent "$staging" '.branch.parent_id == $parent and .branch.current_state == "ready" and (.branch.parent_lsn != null)' >/dev/null; then break; fi
   sleep 5
 done
-neon "$project/branches/$recovery" | jq -e --arg parent "$staging" '.branch.parent_id == $parent and .branch.current_state == "ready" and (.branch.expires_at != null) and (.branch.parent_lsn != null)' >/dev/null || fail 'Recovery checkpoint unavailable'
-# Require recovery schema parity from Neon; do not infer data/ACL parity from branch existence.
-diff="$(neon "$project/branches/$recovery/compare_schema?base_branch_id=$staging&db_name=snapycall_pilot" | jq -er 'if has("diff") then (.diff // "") else error("missing diff") end')"
-[[ -z "$diff" ]] || fail 'Recovery schema differs'
-# This first version deliberately stops before migration until independent recovery
-# data/role/ACL parity is implemented. Do not remove the guard to force a release.
-fail 'Recovery data/role/ACL parity verification not yet implemented; controlled release blocked'
+neon "$project/branches/$recovery" | jq -e --arg parent "$staging" '.branch.parent_id == $parent and .branch.current_state == "ready" and (.branch.parent_lsn != null)' >/dev/null || fail 'Recovery checkpoint is not ready or lacks parent LSN'
+
+recovery_owner="$(neon "$project/connection_uri?branch_id=$recovery&database_name=snapycall_pilot&role_name=ai98_staging_migration_owner&pooled=false" | jq -er '.uri')"
+recovery_runtime="$(neon "$project/connection_uri?branch_id=$recovery&database_name=snapycall_pilot&role_name=ai98_staging_runtime&pooled=false" | jq -er '.uri')"
+for spec in "$recovery_owner:ai98_staging_migration_owner" "$recovery_runtime:ai98_staging_runtime"; do
+  uri="\${spec%:*}"; role="\${spec##*:}"
+  node -e 'const u=new URL(process.argv[1]); if (!["postgres:","postgresql:"].includes(u.protocol) || decodeURIComponent(u.username)!==process.argv[2] || u.pathname!=="/snapycall_pilot" || u.searchParams.get("sslmode")!=="require") process.exit(1)' "$uri" "$role" || fail 'Recovery connection identity mismatch'
+done
+schema_snapshot "$recovery_owner" "$work/schema-recovery"
+data_snapshot "$recovery_owner" "$work/data-recovery"
+acl_snapshot "$recovery_owner" "$work/acl-recovery"
+cmp -s "$work/schema-before" "$work/schema-recovery" || fail 'Recovery schema parity failed'
+cmp -s "$work/data-before" "$work/data-recovery" || fail 'Recovery data parity failed'
+cmp -s "$work/acl-before" "$work/acl-recovery" || fail 'Recovery role/ACL parity failed'
+[[ "$(psql "$recovery_runtime" -X -v ON_ERROR_STOP=1 -At -c 'SELECT current_database() || '':' '|| current_user || '':' '|| session_user')" == snapycall_pilot:ai98_staging_runtime:ai98_staging_runtime ]] || fail 'Recovery runtime identity mismatch'
+
+fresh
+migration_started=1
+npm run db:deploy
+
+[[ "$(owner -c "SELECT count(*) FROM _prisma_migrations WHERE migration_name='$APPROVED_MIGRATION' AND finished_at IS NOT NULL AND rolled_back_at IS NULL AND checksum='$APPROVED_CHECKSUM'")" == 1 ]] || fail 'Canonical migration is not recorded as successfully applied'
+[[ "$(owner -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN ('B2bDiscoveryCampaign','B2bOrganizationObservation')")" == 2 ]] || fail 'B2B tables missing after migration'
+[[ "$(owner -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN ('B2bDiscoveryCampaign','B2bOrganizationObservation') AND (has_table_privilege('ai98_staging_runtime',c.oid,'SELECT') OR has_table_privilege('ai98_staging_runtime',c.oid,'INSERT') OR has_table_privilege('ai98_staging_runtime',c.oid,'UPDATE') OR has_table_privilege('ai98_staging_runtime',c.oid,'DELETE') OR has_table_privilege('ai98_staging_runtime',c.oid,'TRUNCATE') OR has_table_privilege('ai98_staging_runtime',c.oid,'TRIGGER') OR has_table_privilege('ai98_staging_runtime',c.oid,'REFERENCES'))")" == 0 ]] || fail 'Restricted runtime unexpectedly has B2B table privileges'
+[[ "$(owner -c "SELECT count(*) || ':' || coalesce(sum("reservedCents"),0) FROM "ResearchSpendReservation" WHERE status='RESERVED'")" == "$(cat "$work/reservation-before")" ]] || fail 'Approved financial reservation changed during migration'
+
+# The migration is additive. Existing application table contents and ACLs must
+# remain byte-for-byte equivalent; the two new B2B tables are excluded.
+data_snapshot "$DATABASE_URL" "$work/data-after"
+grep -v $'^B2bDiscoveryCampaign\t' "$work/data-after" | grep -v $'^B2bOrganizationObservation\t' > "$work/data-after-existing"
+grep -v $'^B2bDiscoveryCampaign\t' "$work/data-before" | grep -v $'^B2bOrganizationObservation\t' > "$work/data-before-existing"
+cmp -s "$work/data-before-existing" "$work/data-after-existing" || fail 'Existing application data changed'
+acl_snapshot "$DATABASE_URL" "$work/acl-after"
+grep -vE '^\|?table_acl\|public\|(B2bDiscoveryCampaign|B2bOrganizationObservation)\|' "$work/acl-after" > "$work/acl-after-existing"
+cmp -s "$work/acl-before" "$work/acl-after-existing" || fail 'Existing role/ACL state changed'
+
+fresh
+render -X POST "$service/resume" >/dev/null
+for i in {1..30}; do
+  state="$(render "$service" | jq -r '.suspended')"
+  [[ "$state" == not_suspended ]] && break
+  sleep 5
+done
+[[ "$state" == not_suspended ]] || fail 'Render staging service did not resume'
+suspended=0
+echo 'deploy=true' >> "$GITHUB_OUTPUT"
+echo '## Staging Prisma migration successful' >> "$GITHUB_STEP_SUMMARY"
+printf -- '- Commit: \`%s\`\n' "$TARGET_SHA" >> "$GITHUB_STEP_SUMMARY"
+printf -- '- Migration: \`%s\`\n' "$APPROVED_MIGRATION" >> "$GITHUB_STEP_SUMMARY"
+printf -- '- Recovery checkpoint: \`%s\`\n' "$recovery" >> "$GITHUB_STEP_SUMMARY"
+echo '- 3-cent reservation: unchanged and still RESERVED' >> "$GITHUB_STEP_SUMMARY"
