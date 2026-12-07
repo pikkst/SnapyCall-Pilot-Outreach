@@ -183,7 +183,10 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             echo 'deploy=false' >> "$GITHUB_OUTPUT"
             echo 'migration=true' >> "$GITHUB_OUTPUT"
-          elif grep -Eq '^(prisma/|supabase/migrations/|database/migrations/)|\.sql
+          elif grep -Eq '^(prisma/|supabase/migrations/|database/migrations/)|\.sql$' <<<"$changed"; then
+            echo 'deploy=false' >> "$GITHUB_OUTPUT"
+            echo 'migration=true' >> "$GITHUB_OUTPUT"
+            echo "::notice::Database contract changes detected; running the single-approved staging migration gate."
             {
               echo "## Staging deploy blocked by database migration gate"
               echo
