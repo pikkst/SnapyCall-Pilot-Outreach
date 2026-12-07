@@ -98,10 +98,10 @@ render "$service" | jq -e '.autoDeploy == "no" and .autoDeployTrigger == "off" a
 drain() {
   [[ "$(owner -c 'SELECT count(*) FROM "ResearchRunLease" WHERE "releasedAt" IS NULL AND "expiresAt" > now()')" == 0 ]] || fail 'Active research run lease'
   [[ "$(owner -c "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")" == 0 ]] || fail 'Advisory lock present'
-  [[ "$(owner -c "SELECT count(*) FROM "ResearchCampaignTask" WHERE status = 'RUNNING' AND ("leaseUntil" IS NULL OR "leaseUntil" > now())")" == 0 ]] || fail 'Active campaign task'
-  [[ "$(owner -c "SELECT count(*) FROM "ResearchPersonSourceJob" WHERE status = 'RUNNING' AND ("leaseUntil" IS NULL OR "leaseUntil" > now())")" == 0 ]] || fail 'Active person-source job'
+  [[ "$(owner -c "SELECT count(*) FROM \"ResearchCampaignTask\" WHERE status = 'RUNNING' AND (\"leaseUntil\" IS NULL OR \"leaseUntil\" > now())")" == 0 ]] || fail 'Active campaign task'
+  [[ "$(owner -c "SELECT count(*) FROM \"ResearchPersonSourceJob\" WHERE status = 'RUNNING' AND (\"leaseUntil\" IS NULL OR \"leaseUntil\" > now())")" == 0 ]] || fail 'Active person-source job'
   local balance
-  balance="$(owner -c "SELECT count(*) || ':' || coalesce(sum("reservedCents"),0) FROM "ResearchSpendReservation" WHERE status = 'RESERVED'")"
+  balance="$(owner -c "SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status = 'RESERVED'")"
   [[ "$balance" == 0:0 || ( "$balance" == 1:3 && "\${DEFER_THREE_CENTS:-}" == true ) ]] || fail 'Unexpected financial reservation; expected only the approved 3-cent deferral'
 }
 drain
@@ -123,7 +123,7 @@ drain
 
 # Persist immutable before-state evidence for non-B2B table contents and the
 # existing financial hold. The known reservation is retained, never settled.
-owner -c "SELECT count(*) || ':' || coalesce(sum("reservedCents"),0) FROM "ResearchSpendReservation" WHERE status='RESERVED'" > "$work/reservation-before"
+owner -c "SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status='RESERVED'" > "$work/reservation-before"
 [[ "$(cat "$work/reservation-before")" == 1:3 ]] || fail 'The approved 3-cent reservation state changed'
 
 schema_snapshot() {
@@ -223,16 +223,16 @@ npm run db:deploy
 [[ "$(owner -c "SELECT count(*) FROM _prisma_migrations WHERE migration_name='$APPROVED_MIGRATION' AND finished_at IS NOT NULL AND rolled_back_at IS NULL AND checksum='$APPROVED_CHECKSUM'")" == 1 ]] || fail 'Canonical migration is not recorded as successfully applied'
 [[ "$(owner -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN ('B2bDiscoveryCampaign','B2bOrganizationObservation')")" == 2 ]] || fail 'B2B tables missing after migration'
 [[ "$(owner -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN ('B2bDiscoveryCampaign','B2bOrganizationObservation') AND (has_table_privilege('ai98_staging_runtime',c.oid,'SELECT') OR has_table_privilege('ai98_staging_runtime',c.oid,'INSERT') OR has_table_privilege('ai98_staging_runtime',c.oid,'UPDATE') OR has_table_privilege('ai98_staging_runtime',c.oid,'DELETE') OR has_table_privilege('ai98_staging_runtime',c.oid,'TRUNCATE') OR has_table_privilege('ai98_staging_runtime',c.oid,'TRIGGER') OR has_table_privilege('ai98_staging_runtime',c.oid,'REFERENCES'))")" == 0 ]] || fail 'Restricted runtime unexpectedly has B2B table privileges'
-[[ "$(owner -c "SELECT count(*) || ':' || coalesce(sum("reservedCents"),0) FROM "ResearchSpendReservation" WHERE status='RESERVED'")" == "$(cat "$work/reservation-before")" ]] || fail 'Approved financial reservation changed during migration'
+[[ "$(owner -c "SELECT count(*) || ':' || coalesce(sum(\"reservedCents\"),0) FROM \"ResearchSpendReservation\" WHERE status='RESERVED'")" == "$(cat "$work/reservation-before")" ]] || fail 'Approved financial reservation changed during migration'
 
 # The migration is additive. Existing application table contents and ACLs must
 # remain byte-for-byte equivalent; the two new B2B tables are excluded.
 data_snapshot "$DATABASE_URL" "$work/data-after"
-grep -v $'^B2bDiscoveryCampaign\t' "$work/data-after" | grep -v $'^B2bOrganizationObservation\t' > "$work/data-after-existing"
-grep -v $'^B2bDiscoveryCampaign\t' "$work/data-before" | grep -v $'^B2bOrganizationObservation\t' > "$work/data-before-existing"
+grep -vE '^public\.(B2bDiscoveryCampaign|B2bOrganizationObservation)[[:space:]]' "$work/data-after" > "$work/data-after-existing"
+grep -vE '^public\.(B2bDiscoveryCampaign|B2bOrganizationObservation)[[:space:]]' "$work/data-before" > "$work/data-before-existing"
 cmp -s "$work/data-before-existing" "$work/data-after-existing" || fail 'Existing application data changed'
 acl_snapshot "$DATABASE_URL" "$work/acl-after"
-grep -vE '^\|?table_acl\|public\|(B2bDiscoveryCampaign|B2bOrganizationObservation)\|' "$work/acl-after" > "$work/acl-after-existing"
+grep -vE '^table_acl\|public\|B2b' "$work/acl-after" > "$work/acl-after-existing"
 cmp -s "$work/acl-before" "$work/acl-after-existing" || fail 'Existing role/ACL state changed'
 
 fresh
