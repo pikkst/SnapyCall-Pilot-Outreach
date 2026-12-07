@@ -160,8 +160,8 @@ data_snapshot() {
   local url="$1" out="$2" query_file="$work/data-queries.sql"
   psql "$url" -X -v ON_ERROR_STOP=1 -At -c "
     SELECT format(
-      'SELECT %L || chr(9) || count(*)::text || chr(9) || md5(coalesce(string_agg(md5(to_jsonb(t)::text),'''' ORDER BY md5(to_jsonb(t)::text)),'''')) FROM %I.%I t;',
-      schemaname || '.' || tablename, schemaname, tablename)
+      'SELECT %L || chr(9) || count(*)::text || chr(9) || md5(coalesce(string_agg(md5(to_jsonb(t)::text), %s ORDER BY md5(to_jsonb(t)::text)), %s)) FROM %I.%I t;',
+      schemaname || '.' || tablename, quote_literal(''), quote_literal(''), schemaname, tablename)
     FROM pg_tables
     WHERE schemaname='public' AND tablename <> '_prisma_migrations'
     ORDER BY schemaname, tablename
