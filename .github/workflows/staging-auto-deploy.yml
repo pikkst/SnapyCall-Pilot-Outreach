@@ -41,6 +41,18 @@ jobs:
           test -n "$RENDER_API_KEY" || { echo "::error::Missing repository secret RENDER_API_KEY"; exit 1; }
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid target commit SHA"; exit 1; }
 
+      - name: Validate jq release-gate predicates
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed_fixture='{"workflow_runs":[{"name":"CI","status":"completed","conclusion":"success"},{"name":"AI98","status":"completed","conclusion":"failure"},{"name":"Staging read-only smoke","status":"completed","conclusion":"failure"}]}'
+          failed="$(jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion != "success" and (.name != "Staging read-only smoke" or .conclusion != "failure")) | .name' <<<"$failed_fixture")"
+          [[ "$failed" == "AI98" ]] || { echo "::error::Failed workflow predicate regression"; exit 1; }
+
+          smoke_fixture='{"workflow_runs":[{"name":"CI","status":"completed","conclusion":"success"},{"name":"Pilot app CI","status":"completed","conclusion":"success"},{"name":"Staging read-only smoke","status":"completed","conclusion":"failure"}]}'
+          all_completed="$(jq '[.workflow_runs[]] | length > 0 and all(.[]; .status == "completed" and (.conclusion == "success" or (.name == "Staging read-only smoke" and .conclusion == "failure")))' <<<"$smoke_fixture")"
+          [[ "$all_completed" == "true" ]] || { echo "::error::Pre-deploy smoke exception regression"; exit 1; }
+
       - name: Wait for all main-push CI workflows on this exact SHA
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,7 +70,7 @@ jobs:
               if [[ "$count" -eq 0 ]]; then core_present=false; fi
             done
 
-            failed="$(jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion != "success" and !(.name == "Staging read-only smoke" and .conclusion == "failure")) | "\(.name): \(.conclusion)"' <<<"$response")"
+            failed="$(jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion != "success" and (.name != "Staging read-only smoke" or .conclusion != "failure")) | "\(.name): \(.conclusion)"' <<<"$response")"
             if [[ -n "$failed" ]]; then
               echo "$failed"
               echo "::error::A main-push workflow failed for $TARGET_SHA; staging deploy is blocked."
