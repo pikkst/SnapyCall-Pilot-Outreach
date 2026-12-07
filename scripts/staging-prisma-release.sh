@@ -41,14 +41,15 @@ suspended=0
 migration_started=0
 cleanup() {
   local status=$?
-  if (( status != 0 && suspended == 1 && migration_started == 0 )); then
-    echo '::warning::Release stopped before migration; attempting to resume the unchanged staging service.'
+  if (( status != 0 && suspended == 1 )); then
+    echo '::warning::Release failed. The migration is additive and transactional; restoring the previous application service while retaining the recovery checkpoint.'
     curl --fail --silent --show-error --max-time 60 \
       -X POST -H "Authorization: Bearer $RENDER_MAINTENANCE_API_KEY" \
       "https://api.render.com/v1/services/$RENDER_SERVICE_ID/resume" >/dev/null || \
       echo '::error::Automatic resume failed; staging service may remain suspended.'
-  elif (( status != 0 && suspended == 1 && migration_started == 1 )); then
-    echo '::error::Migration outcome requires reconciliation; staging remains suspended intentionally.'
+    if (( migration_started == 1 )); then
+      echo '::error::Migration attempt requires Prisma history reconciliation before another release; no automatic migration retry was attempted.'
+    fi
   fi
   rm -rf "$work"
   exit "$status"
@@ -89,8 +90,16 @@ inventory > "$work/before"
 comm -23 "$work/before" "$work/expected" > "$work/drift"
 [[ ! -s "$work/drift" ]] || fail 'Applied migration checksum/history drift'
 comm -13 "$work/before" "$work/expected" > "$work/pending"
-[[ "$(wc -l < "$work/pending" | tr -d ' ')" == 1 ]] || fail 'Expected exactly one unapplied migration'
-[[ "$(cat "$work/pending")" == "$APPROVED_MIGRATION $APPROVED_CHECKSUM" ]] || fail 'Pending migration does not match the one-time allowlist'
+pending_count="$(wc -l < "$work/pending" | tr -d ' ')"
+if [[ "$pending_count" == 1 ]]; then
+  [[ "$(cat "$work/pending")" == "$APPROVED_MIGRATION $APPROVED_CHECKSUM" ]] || fail 'Pending migration does not match the one-time allowlist'
+  migration_required=1
+elif [[ "$pending_count" == 0 ]]; then
+  [[ "$(owner -c "SELECT count(*) FROM _prisma_migrations WHERE migration_name='$APPROVED_MIGRATION' AND finished_at IS NOT NULL AND rolled_back_at IS NULL AND checksum='$APPROVED_CHECKSUM'")" == 1 ]] || fail 'No pending migration exists but the approved migration is not recorded as applied'
+  migration_required=0
+else
+  fail 'More than one unapplied migration; refusing an unreviewed migration batch'
+fi
 
 neon "$project/branches/$staging" | jq -e --arg b "$staging" '.branch.id == $b and .branch.name == "pilot-staging" and .branch.default == false and .branch.current_state == "ready"' >/dev/null
 render "$service" | jq -e '.autoDeploy == "no" and .autoDeployTrigger == "off" and .branch == "main" and .suspended == "not_suspended" and .serviceDetails.plan == "free"' >/dev/null
@@ -222,8 +231,10 @@ cmp -s "$work/acl-before" "$work/acl-recovery" || fail 'Recovery role/ACL parity
 [[ "$(psql "$recovery_runtime" -X -v ON_ERROR_STOP=1 -At -c "SELECT current_database() || ':' || current_user || ':' || session_user")" == snapycall_pilot:ai98_staging_runtime:ai98_staging_runtime ]] || fail 'Recovery runtime identity mismatch'
 
 fresh
-migration_started=1
-npm run db:deploy
+if (( migration_required == 1 )); then
+  migration_started=1
+  npm run db:deploy
+fi
 
 [[ "$(owner -c "SELECT count(*) FROM _prisma_migrations WHERE migration_name='$APPROVED_MIGRATION' AND finished_at IS NOT NULL AND rolled_back_at IS NULL AND checksum='$APPROVED_CHECKSUM'")" == 1 ]] || fail 'Canonical migration is not recorded as successfully applied'
 [[ "$(owner -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN ('B2bDiscoveryCampaign','B2bOrganizationObservation')")" == 2 ]] || fail 'B2B tables missing after migration'
